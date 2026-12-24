@@ -6,7 +6,8 @@ import logging
 from typing import Dict, Optional, Union, List
 
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,13 @@ class CoppockCurveStrategy(BaseStrategy):
     - Risk-managed cumulative return ('rm_cumulative_return')
     - Risk management exit reason ('rm_action')
     """
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Coppock Curve Strategy.
 
@@ -111,7 +118,9 @@ class CoppockCurveStrategy(BaseStrategy):
                        logger.warning(f"Could not convert param '{p_key}' to int. Using default: {default_params[p_key]}")
                        params[p_key] = int(default_params[p_key])
 
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger = logging.getLogger(self.__class__.__name__)
 
         # Strategy-specific parameters
@@ -331,7 +340,7 @@ class CoppockCurveStrategy(BaseStrategy):
             min_periods = min_periods_indicator + signal_method_buffer + self.strength_window + 21 + 5 # Extra buffer
 
             # Retrieve historical price data using BaseStrategy method
-            data = self.get_historical_prices(
+            data = self.price_repo.get_historical_prices(
                 tickers=ticker,
                 from_date=start_date,
                 to_date=end_date,

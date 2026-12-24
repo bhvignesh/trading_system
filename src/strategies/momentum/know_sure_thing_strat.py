@@ -68,7 +68,8 @@ import numpy as np
 import logging
 from typing import Dict, Optional, Union, List
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -81,7 +82,13 @@ class KSTStrategy(BaseStrategy):
     """
 
     # __init__ and _validate_parameters methods remain unchanged from the previous version
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the KSTStrategy with database settings and hyperparameters.
 
@@ -110,7 +117,9 @@ class KSTStrategy(BaseStrategy):
         merged_params.update(params) # User params override defaults
 
         # Call BaseStrategy __init__
-        super().__init__(db_config, merged_params) # Pass merged params
+        super().__init__(db_config=db_config, params=merged_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         # Validate and store strategy-specific parameters
         # Ensure list types if passed as tuples or other iterables
@@ -288,7 +297,7 @@ class KSTStrategy(BaseStrategy):
             min_lookback = max_roc + max_sma + self.params['signal_period'] + 2 # Add buffer for shifts/calcs
 
             # Retrieve historical price data using BaseStrategy method
-            data = self.get_historical_prices(
+            data = self.price_repo.get_historical_prices(
                 ticker,
                 lookback=min_lookback if latest_only else None,
                 from_date=start_date,

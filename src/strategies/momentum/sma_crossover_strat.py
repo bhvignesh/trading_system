@@ -6,7 +6,8 @@ import logging
 from typing import Dict, Optional, Union, List
 
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager # Ensure correct import path
 
 # Configure logger for this module
@@ -24,15 +25,23 @@ class SMAStrategy(BaseStrategy):
     Compatibility: (Same as before)
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
-        """ Initializes the SMA strategy (Identical to previous version). """
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
+        """ Initializes the SMA strategy. """
         default_params = {
             'short_window': 20, 'long_window': 50, 'stop_loss_pct': 0.05,
             'take_profit_pct': 0.10, 'trailing_stop_pct': 0.0, 'slippage_pct': 0.001,
             'transaction_cost_pct': 0.001, 'long_only': True
         }
         merged_params = {**default_params, **(params or {})}
-        super().__init__(db_config, merged_params)
+        super().__init__(db_config=db_config, params=merged_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         try:
             self.short_window = int(self.params.get('short_window'))
@@ -78,7 +87,7 @@ class SMAStrategy(BaseStrategy):
             if latest_only:
                 # (Keeping the previous latest_only logic as it was reasonably efficient)
                 logger.debug(f"Generating latest signal only for {ticker} with lookback {lookback_required}")
-                data = self.get_historical_prices(ticker, lookback=lookback_required)
+                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_required)
                 if data.empty: return pd.DataFrame()
 
                 latest_signal_cols = ['signal', 'strength', 'close', 'short_sma', 'long_sma']
@@ -121,7 +130,7 @@ class SMAStrategy(BaseStrategy):
                     return pd.DataFrame()
 
                 # Fetch data including the buffer
-                data = self.get_historical_prices(ticker, from_date=fetch_start_date, to_date=end_date)
+                data = self.price_repo.get_historical_prices(ticker, from_date=fetch_start_date, to_date=end_date)
                 if data.empty:
                      logger.warning(f"No data retrieved for backtest: {ticker} [{fetch_start_date}-{end_date}]")
                      return pd.DataFrame()

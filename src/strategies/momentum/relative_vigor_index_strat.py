@@ -6,7 +6,8 @@ import logging
 from typing import Dict, Optional, Union, List, Tuple
 
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 
 # Initialize module logger
@@ -66,7 +67,13 @@ class RVIStrategy(BaseStrategy):
         - 'transaction_cost_pct' (float): Estimated transaction cost per transaction. Default: 0.001.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the RVIStrategy.
 
@@ -74,7 +81,9 @@ class RVIStrategy(BaseStrategy):
             db_config (DatabaseConfig): Database configuration object.
             params (dict, optional): Strategy hyperparameters. Defaults are used if not provided.
         """
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         # Set default parameters if not provided
         self.params.setdefault('lookback', 10)
         self.params.setdefault('signal_strength_window', 20)
@@ -161,11 +170,11 @@ class RVIStrategy(BaseStrategy):
             # --- Multi-Ticker Processing ---
             self.logger.debug(f"Processing multiple tickers: {len(ticker)}")
             if latest_only:
-                 prices_df = self.get_historical_prices(
+                 prices_df = self.price_repo.get_historical_prices(
                      ticker, lookback=required_periods, data_source='yfinance'
                  )
             else:
-                 prices_df = self.get_historical_prices(
+                 prices_df = self.price_repo.get_historical_prices(
                      ticker, from_date=start_date, to_date=end_date, data_source='yfinance'
                  )
 
@@ -241,9 +250,9 @@ class RVIStrategy(BaseStrategy):
             self.logger.debug(f"Processing single ticker: {ticker_name}")
             try:
                 if latest_only:
-                    prices_df = self.get_historical_prices(ticker_name, lookback=required_periods, data_source='yfinance')
+                    prices_df = self.price_repo.get_historical_prices(ticker_name, lookback=required_periods, data_source='yfinance')
                 else:
-                    prices_df = self.get_historical_prices(
+                    prices_df = self.price_repo.get_historical_prices(
                         ticker_name, from_date=start_date, to_date=end_date, data_source='yfinance'
                     )
 

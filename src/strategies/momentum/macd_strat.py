@@ -6,7 +6,8 @@ import logging
 from typing import Dict, Optional, Union, List
 
 # Assuming BaseStrategy and DatabaseConfig are correctly imported
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig # Assuming this exists
 
 # Assuming RiskManager is correctly imported from its location
@@ -63,7 +64,13 @@ class MACDStrategy(BaseStrategy):
         params (Optional[Dict]): Strategy hyperparameters (see __init__ defaults).
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the MACD strategy.
 
@@ -88,7 +95,9 @@ class MACDStrategy(BaseStrategy):
         if params:
             resolved_params.update(params)
 
-        super().__init__(db_config, resolved_params) # Pass final params to base
+        super().__init__(db_config=db_config, params=resolved_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger = logging.getLogger(self.__class__.__name__)
 
         # Validate and store core strategy parameters, ensuring correct type
@@ -241,11 +250,11 @@ class MACDStrategy(BaseStrategy):
             lookback_buffer = max(self.slow_period * 3, 60) + self.smooth_period + 30 # Heuristic
             if latest_only:
                  self.logger.debug(f"Latest only mode: Using lookback={lookback_buffer} bars.")
-                 data = self.get_historical_prices(ticker, lookback=lookback_buffer)
+                 data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
             else:
                  # Fetch data for the range, BaseStrategy handles buffer if dates are None
                  self.logger.debug(f"Fetching data for {ticker} from {start_date} to {end_date} with lookback buffer.")
-                 data = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
+                 data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
 
             if data.empty:
                 self.logger.warning(f"No historical data retrieved for ticker(s): {ticker}. Parameters: start={start_date}, end={end_date}, latest={latest_only}")

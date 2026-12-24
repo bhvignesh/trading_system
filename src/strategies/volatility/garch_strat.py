@@ -103,14 +103,18 @@ def _generate_signal_for_ticker_static(
     col_idx_signal = result_df.columns.get_loc('signal')
     
     fit_failures = 0
+    refit_every = max(1, int(params.get('refit_every', 1)))
+    use_warm_start = bool(params.get('use_warm_start', False))
+    last_fit_result = None
+    last_fitted_params = None
+
     if len(returns) < window_size:
         logger.warning(f"[{ticker_symbol}] Returns series length ({len(returns)}) is less than window size ({window_size}). No GARCH models will be fit.")
         result_df = result_df.dropna(subset=['forecast_volatility']) 
         return result_df if not result_df.empty else pd.DataFrame(columns=result_df.columns)
 
-    for i in range(window_size, len(returns)):
+    for step_idx, i in enumerate(range(window_size, len(returns))):
         current_window_returns = returns.iloc[i - window_size : i]
-        # Make sure current_window_returns is a Series, if it's already .values, np.std will work
         window_returns_values = current_window_returns.dropna().values 
 
         if len(window_returns_values) < window_size * 0.9: 
@@ -119,10 +123,20 @@ def _generate_signal_for_ticker_static(
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore") 
-                garch = arch_model(window_returns_values, vol='Garch', p=p_garch, q=q_garch, rescale=False)
-                garch_fit_result = garch.fit(disp='off', show_warning=False)
+                if last_fit_result is None or step_idx % refit_every == 0:
+                    garch = arch_model(window_returns_values, vol='Garch', p=p_garch, q=q_garch, rescale=False)
+                    if use_warm_start and last_fitted_params is not None:
+                        garch_fit_result = garch.fit(
+                            disp='off', show_warning=False, starting_values=last_fitted_params
+                        )
+                        if garch_fit_result.convergence_flag != 0:
+                            garch_fit_result = garch.fit(disp='off', show_warning=False)
+                    else:
+                        garch_fit_result = garch.fit(disp='off', show_warning=False)
+                    last_fit_result = garch_fit_result
+                    last_fitted_params = garch_fit_result.params.values
 
-            forecast = garch_fit_result.forecast(horizon=forecast_horizon, reindex=False) 
+            forecast = last_fit_result.forecast(horizon=forecast_horizon, reindex=False) 
             forecast_variance_h_step = forecast.variance.values[-1, 0] 
             forecast_vol_h_step = np.sqrt(forecast_variance_h_step)
         
@@ -136,10 +150,9 @@ def _generate_signal_for_ticker_static(
         
         result_df.iloc[i, col_idx_forecast_vol] = forecast_vol_h_step
         
-        hist_vol_val = np.nan # Renamed to avoid conflict with hist_vol parameter if it exists
+        hist_vol_val = np.nan
         if len(window_returns_values) > 1:
-            # Ensure window_returns_values is 1D array for pd.Series().std()
-            hist_vol_val = pd.Series(window_returns_values.flatten()).std() * np.sqrt(252)
+            hist_vol_val = float(np.std(window_returns_values, ddof=1) * np.sqrt(252))
 
 
         if pd.notna(hist_vol_val) and hist_vol_val != 0:
@@ -268,7 +281,9 @@ class GARCHModel(BaseStrategy): # GARCHModel still inherits from BaseStrategy
             'take_profit_pct': 0.10, 'slippage_pct': 0.001, 'trailing_stop_pct': 0.00,
             'transaction_cost_pct': 0.001, 'long_only': True,
             'default_lookback_days': 500, 'min_additional_records': 50,
-            'data_source': 'yfinance'
+            'data_source': 'yfinance',
+            'refit_every': 1,
+            'use_warm_start': False,
         }
         if params:
             default_params.update(params)

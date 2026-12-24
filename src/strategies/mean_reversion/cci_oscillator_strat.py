@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -152,37 +152,38 @@ class CCIStrategy(BaseStrategy):
             pd.DataFrame: DataFrame containing price data, CCI, raw and risk-managed signals,
                           realized returns, cumulative returns, and exit types for risk management.
         """
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
         try:
+            tickers_list = normalize_tickers(ticker)
+            if not tickers_list:
+                return pd.DataFrame(index=empty_index)
+
             if self.params['long_only'] and initial_position not in {0, 1}:
                 raise ValueError("Long-only strategy requires initial_position ∈ {0, 1}")
-            
-            hist_data = self._get_data(ticker, start_date, end_date, latest_only)
+
+            hist_data = self._get_data(tickers_list, start_date, end_date, latest_only)
             if hist_data.empty:
-                return pd.DataFrame()
-            
-            # Process for a single ticker
-            if isinstance(ticker, str):
-                signals = self._calculate_cci_signals(hist_data)
+                return pd.DataFrame(index=empty_index)
+
+            frames = []
+            keys = []
+            for t, group in hist_data.groupby(level='ticker', sort=False):
+                group_dt = group.droplevel('ticker')
+                signals = self._calculate_cci_signals(group_dt)
                 risk_managed = self.risk_manager.apply(signals, initial_position)
-                return risk_managed[-1:] if latest_only else risk_managed
-            # Process for multiple tickers
-            else:
-                frames = []
-                for t, group in hist_data.groupby(level=0):
-                    group = group.droplevel(0)
-                    signals = self._calculate_cci_signals(group)
-                    risk_managed = self.risk_manager.apply(signals, initial_position)
-                    risk_managed['ticker'] = t
-                    if latest_only:
-                        risk_managed = risk_managed.iloc[[-1]]
-                    frames.append(risk_managed)
-                result_df = pd.concat(frames)
-                result_df = result_df.reset_index().set_index(['ticker', 'date']).sort_index()
-                return result_df
-        
+                if latest_only and not risk_managed.empty:
+                    risk_managed = risk_managed.iloc[[-1]]
+                frames.append(risk_managed)
+                keys.append(t)
+
+            if not frames:
+                return pd.DataFrame(index=empty_index)
+
+            return pd.concat(frames, keys=keys, names=['ticker', 'date']).sort_index()
+
         except Exception as e:
             self.logger.error(f"Signal generation failed: {e}")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
     
     def _get_data(self, ticker: Union[str, List[str]], start_date: Optional[str],
                   end_date: Optional[str], latest_only: bool) -> pd.DataFrame:

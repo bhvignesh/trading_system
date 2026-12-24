@@ -5,7 +5,7 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 import logging
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
 
@@ -153,46 +153,37 @@ class RSIStrategy(BaseStrategy):
                           or by a ('ticker', 'date') MultiIndex (for multiple tickers).
                           The data is sorted by index. Returns an empty DataFrame if no data.
         """
+        tickers_list = normalize_tickers(ticker)
+        if not tickers_list:
+            return pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=["ticker", "date"]))
+
         if latest_only:
-            # Fetch minimal data for the last RSI value + signal (requires 1 previous RSI for crossover)
-            # RSI period + 1 for current RSI, +1 for previous RSI value for crossover check.
-            lookback_needed = rsi_period + 2 
-            df = self.price_repo.get_historical_prices(ticker, lookback=lookback_needed)
-            return df.sort_index() # Ensure data is chronologically sorted
+            lookback_needed = rsi_period + 2
+            df = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_needed)
+            return df.sort_index()
 
         if start_date_str:
             original_start_dt = pd.to_datetime(start_date_str)
-            # Calculate an adjusted start date to fetch enough data for RSI warmup.
-            # A common heuristic is 2-3 times the indicator period.
-            buffer_days = rsi_period * 3 
+            buffer_days = rsi_period * 3
             adjusted_start_dt = original_start_dt - pd.DateOffset(days=buffer_days)
             adjusted_start_str_for_query = adjusted_start_dt.strftime('%Y-%m-%d')
-            
+
             self.logger.debug(
                 f"Original start date: {start_date_str}. Fetching data from adjusted start: {adjusted_start_str_for_query} for RSI warmup."
             )
             df_full_range = self.price_repo.get_historical_prices(
-                ticker, 
-                from_date=adjusted_start_str_for_query, 
-                to_date=end_date_str # end_date_str can be None
+                tickers_list,
+                from_date=adjusted_start_str_for_query,
+                to_date=end_date_str,
             )
-
             if df_full_range.empty:
-                self.logger.warning(f"No data retrieved between {adjusted_start_str_for_query} and {end_date_str} for {ticker}.")
+                self.logger.warning(f"No data retrieved between {adjusted_start_str_for_query} and {end_date_str} for {tickers_list}.")
                 return df_full_range
 
-            # Filter the DataFrame to begin from the original_start_dt.
-            # Data fetched before original_start_dt is used implicitly for indicator warmup.
-            if isinstance(df_full_range.index, pd.MultiIndex):
-                # Filter based on the date level (assuming it's level 1)
-                df = df_full_range[df_full_range.index.get_level_values(1) >= original_start_dt]
-            else: # Single DatetimeIndex
-                df = df_full_range[df_full_range.index >= original_start_dt]
-            return df.sort_index() 
+            df = df_full_range[df_full_range.index.get_level_values(1) >= original_start_dt]
+            return df.sort_index()
         else:
-            # No start_date provided, fetch a general large history (e.g., for full backtest)
-            # Using rsi_period + (252 trading days * 2 years) as a substantial lookback.
-            df = self.price_repo.get_historical_prices(ticker, lookback=rsi_period + (252 * 2))
+            df = self.price_repo.get_historical_prices(tickers_list, lookback=rsi_period + (252 * 2))
             return df.sort_index()
 
 

@@ -258,7 +258,7 @@ class SMAStrategy(BaseStrategy):
             (df_calc['short_sma'] - df_calc['long_sma']) / df_calc['close'],
              0.0
         )
-        df_calc['strength'].fillna(0.0, inplace=True)
+        df_calc['strength'] = df_calc['strength'].fillna(0.0)
 
         # Apply long-only constraint
         if self.long_only:

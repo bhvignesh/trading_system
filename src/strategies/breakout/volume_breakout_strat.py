@@ -86,7 +86,7 @@ class VolumeBreakoutStrategy(BaseStrategy):
         result['price_change'] = result.groupby(level=0)['close'].transform(
             lambda s: s.pct_change(fill_method=None)
         )
-        result['price_change'].fillna(0.0, inplace=True)
+        result['price_change'] = result['price_change'].fillna(0.0)
 
         resistance_shifted = result.groupby(level=0)['resistance'].shift(1)
         support_shifted = result.groupby(level=0)['support'].shift(1)
@@ -131,8 +131,7 @@ class VolumeBreakoutStrategy(BaseStrategy):
             )
         else:
             result['signal_strength'] = result['price_change'].abs()
-        result['signal_strength'].replace([np.inf, -np.inf], 0.0, inplace=True)
-        result['signal_strength'].fillna(0.0, inplace=True)
+        result['signal_strength'] = result['signal_strength'].replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
         essential_cols = ['resistance', 'support', 'avg_volume', 'price_change', 'close']
         if params['use_atr_filter']:

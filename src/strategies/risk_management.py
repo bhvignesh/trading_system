@@ -382,18 +382,17 @@ class RiskManager:
             else:
                  raise TypeError("initial_position must be an int or a Dict[str, int]")
 
-            # Define the function to apply to each group (which now has DatetimeIndex)
-            def apply_logic_wrapper(group_df):
-                # Get the ticker name (consistent across the group)
-                ticker_name = group_df[group_col_name].iloc[0]
+            # Process each ticker group explicitly (avoids pandas groupby.apply deprecation).
+            parts = []
+            keys = []
+            for ticker_name, group_df in df_multi.groupby(group_col_name, sort=False):
                 ticker_initial_pos = initial_positions_dict.get(ticker_name, 0)
-                # Call the core logic function
-                # Drop the group_col_name before passing if it wasn't part of original MultiIndex levels
                 group_to_process = group_df.drop(columns=[group_col_name], errors='ignore')
-                return self._apply_logic_single_ticker(group_to_process, ticker_initial_pos)
+                parts.append(self._apply_logic_single_ticker(group_to_process, ticker_initial_pos))
+                keys.append(ticker_name)
 
-            # Apply the wrapper using groupby on the ticker column
-            all_results = df_multi.groupby(group_col_name, group_keys=True).apply(apply_logic_wrapper) # group_keys=True is default & helpful
+            date_level_name = input_index.names[1] if is_multi_index and input_index.names[1] else 'date'
+            all_results = pd.concat(parts, keys=keys, names=[group_col_name, date_level_name])
 
             # --- Reconstruct original index if needed ---
             # The result 'all_results' will have a MultiIndex [ticker, date]

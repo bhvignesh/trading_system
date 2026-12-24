@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Tuple, List, Union
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -101,14 +101,19 @@ class TriangleBreakout(BaseStrategy):
         initial_position: int = 0,
         latest_only: bool = False
     ) -> pd.DataFrame:
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         if start_date or end_date:
-            price_data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
+            price_data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
         else:
-            price_data = self.price_repo.get_historical_prices(ticker, lookback=self.params['max_lookback'] + 50)
+            price_data = self.price_repo.get_historical_prices(tickers_list, lookback=self.params['max_lookback'] + 50)
 
         if price_data.empty:
-            self.logger.warning("No historical price data retrieved for ticker(s): %s.", ticker)
-            return pd.DataFrame()
+            self.logger.warning("No historical price data retrieved for ticker(s): %s.", tickers_list)
+            return pd.DataFrame(index=empty_index)
 
         def process_single_ticker(df_single_ticker: pd.DataFrame) -> pd.DataFrame:
             ticker_name = getattr(df_single_ticker, 'name', 'UnknownTicker')
@@ -235,61 +240,20 @@ class TriangleBreakout(BaseStrategy):
             return result.dropna(subset=['close'])
 
         signals_list = []
-        if isinstance(ticker, list):
-            if price_data.index.nlevels > 1:
-                groups = price_data.groupby(level=0)
-                for ticker_name, group_df in groups:
-                    group_df.name = ticker_name
-                    res_single = process_single_ticker(group_df.copy())
-                    if not res_single.empty:
-                        res_single['ticker'] = ticker_name
-                        signals_list.append(res_single)
-            else:
-                self.logger.warning(
-                    "Price data for list of tickers was not a MultiIndex. Processing may be incorrect."
-                )
-                if 'ticker' in price_data.columns and len(price_data['ticker'].unique()) > 1:
-                    groups = price_data.groupby('ticker')
-                    for ticker_name, group_df in groups:
-                        group_df.name = ticker_name
-                        res_single = process_single_ticker(group_df.copy())
-                        if not res_single.empty:
-                            res_single['ticker'] = ticker_name
-                            signals_list.append(res_single)
-                else:
-                    price_data.name = ticker[0] if ticker else "Unknown"
-                    res_single = process_single_ticker(price_data.copy())
-                    if not res_single.empty:
-                        res_single['ticker'] = price_data.name
-                        signals_list.append(res_single)
+        processed_keys = []
+        for ticker_name, group_df in price_data.groupby(level='ticker', sort=False):
+            group_dt = group_df.droplevel('ticker')
+            group_dt.name = ticker_name
+            res_single = process_single_ticker(group_dt.copy())
+            if not res_single.empty:
+                signals_list.append(res_single)
+                processed_keys.append(ticker_name)
 
-            if not signals_list:
-                return pd.DataFrame()
-            signals_df = pd.concat(signals_list)
-            if isinstance(signals_df.index, pd.MultiIndex):
-                idx_level0_name = signals_df.index.names[0] if signals_df.index.names[0] is not None else 'level_0'
-                if idx_level0_name == 'ticker' and 'ticker' in signals_df.columns:
-                    self.logger.info(
-                        "TriangleBreakout: Correcting signals_df with conflicting 'ticker' index and column by dropping column."
-                    )
-                    signals_df = signals_df.drop(columns=['ticker'])
-            elif 'ticker' not in signals_df.columns and not signals_df.empty:
-                if len(ticker) == 1:
-                    signals_df['ticker'] = ticker[0]
-        else:
-            price_data.name = ticker
-            signals_df = process_single_ticker(price_data.copy())
-            if not signals_df.empty:
-                signals_df['ticker'] = ticker
+        if not signals_list:
+            self.logger.warning("No signals generated for ticker(s): %s.", tickers_list)
+            return pd.DataFrame(index=empty_index)
 
-        if signals_df.empty:
-            self.logger.warning("No signals generated for ticker(s): %s.", ticker)
-            return pd.DataFrame()
-
-        if isinstance(signals_df.index, pd.DatetimeIndex):
-            signals_df = signals_df.sort_index()
-        elif isinstance(signals_df.index, pd.MultiIndex):
-            signals_df = signals_df.sort_index(level=[0, 1])
+        signals_df = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
 
         rm = RiskManager(
             stop_loss_pct=self.params.get("stop_loss_pct", 0.05),
@@ -298,22 +262,10 @@ class TriangleBreakout(BaseStrategy):
             slippage_pct=self.params.get("slippage_pct", 0.001),
             transaction_cost_pct=self.params.get("transaction_cost_pct", 0.001)
         )
-        signals_with_rm = rm.apply(signals_df, initial_position=initial_position)
+        signals_with_rm = rm.apply(signals_df, initial_position=initial_position).sort_index()
 
-        if latest_only:
-            if not signals_with_rm.empty:
-                if 'ticker' in signals_with_rm.columns:
-                    signals_with_rm = signals_with_rm.groupby('ticker', group_keys=False).tail(1)
-                elif (
-                    isinstance(signals_with_rm.index, pd.MultiIndex) and
-                    signals_with_rm.index.names[0] == 'ticker'
-                ):
-                    signals_with_rm = signals_with_rm.groupby(level=0, group_keys=False).tail(1)
-                else:
-                    signals_with_rm = signals_with_rm.tail(1)
-            else:
-                self.logger.warning("No signals available to select 'latest_only'.")
-                return pd.DataFrame()
+        if latest_only and not signals_with_rm.empty:
+            signals_with_rm = signals_with_rm.groupby(level='ticker', group_keys=False).tail(1)
 
         return signals_with_rm
 

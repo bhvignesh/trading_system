@@ -5,7 +5,7 @@ import pandas as pd
 from typing import Dict, Optional, Union, List
 
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -56,6 +56,11 @@ class VolumeBreakoutStrategy(BaseStrategy):
         initial_position: int = 0,
         latest_only: bool = False,
     ) -> pd.DataFrame:
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         params = self.params
         lookback = int(params['lookback_period'])
         vol_avg = int(params['volume_avg_period'])
@@ -65,15 +70,15 @@ class VolumeBreakoutStrategy(BaseStrategy):
         lookback_length = max(lookback, vol_avg, atr_period) + extra_buffer
 
         price_data = self.price_repo.get_historical_prices(
-            ticker, lookback=lookback_length, from_date=start_date, to_date=end_date
+            tickers_list, lookback=lookback_length, from_date=start_date, to_date=end_date
         )
         if price_data.empty:
             self.logger.warning(
-                f"Insufficient data for ticker(s) {ticker} to generate Volume Breakout signals."
+                f"Insufficient data for ticker(s) {tickers_list} to generate Volume Breakout signals."
             )
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
-        price_data = self._ensure_multiindex(price_data, ticker)
+        price_data = self._ensure_multiindex(price_data, tickers_list)
         indicators = self._compute_indicators(price_data, lookback, vol_avg, atr_period)
 
         result = price_data.join(indicators, how="left")

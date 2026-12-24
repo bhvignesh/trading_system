@@ -6,7 +6,9 @@ from numba import njit, prange # Added prange for potential parallel loops if be
 from typing import Optional, Dict, Union, List
 import logging
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 
 # Initialize module logger
@@ -187,7 +189,13 @@ class ADXStrategy(BaseStrategy):
         params (Dict, optional): Strategy hyperparameters (see __init__ for details).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the ADX strategy with database configuration and parameters.
         """
@@ -225,7 +233,9 @@ class ADXStrategy(BaseStrategy):
              resolved_params['trailing_stop_pct'] = float(tsl_val)
 
 
-        super().__init__(db_config, resolved_params) # Pass resolved params to BaseStrategy
+        super().__init__(db_config=db_config, params=resolved_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         # Strategy specific parameters
         self.adx_lookback = self.params['adx_lookback'] # Get from self.params now
@@ -348,7 +358,7 @@ class ADXStrategy(BaseStrategy):
         """
         try:
             # Fetch data using BaseStrategy method - includes lookback calculation
-            data = self.get_historical_prices(
+            data = self.price_repo.get_historical_prices(
                 tickers=ticker,
                 from_date=start_date,
                 to_date=end_date,

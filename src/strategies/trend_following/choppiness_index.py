@@ -7,7 +7,8 @@ from typing import Dict, Optional, Union, List
 import numba  # Added for optimization
 
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 
 
@@ -62,8 +63,16 @@ class ChoppinessIndexStrategy(BaseStrategy):
         returns, and exit types.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
-        super().__init__(db_config, params)
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.long_only = self.params.get('long_only', True)
         # Initialize RiskManager with parameters from the strategy's params
         self.risk_manager = RiskManager(
@@ -122,13 +131,13 @@ class ChoppinessIndexStrategy(BaseStrategy):
         if isinstance(ticker, list):
             if latest_only:
                 # For multi-ticker forecasting, fetch only 'data_retrieval_lookback' recent records per ticker
-                raw_prices = self.get_historical_prices(
+                raw_prices = self.price_repo.get_historical_prices(
                     tickers=ticker,
                     lookback=data_retrieval_lookback
                 )
             else:
                 # For multi-ticker backtesting, fetch data within the date range
-                raw_prices = self.get_historical_prices(
+                raw_prices = self.price_repo.get_historical_prices(
                     tickers=ticker,
                     from_date=start_date,
                     to_date=end_date
@@ -207,14 +216,14 @@ class ChoppinessIndexStrategy(BaseStrategy):
         """
         if latest_only:
             # For forecasting, fetch 2x indicator_lookback recent records
-            return self.get_historical_prices(
+            return self.price_repo.get_historical_prices(
                 tickers=ticker,
                 lookback=indicator_lookback * 2, # data_retrieval_lookback
                 from_date=None, # Ensure no date restrictions
                 to_date=None
             )
         # For backtesting, fetch data within the specified date range
-        return self.get_historical_prices(
+        return self.price_repo.get_historical_prices(
             tickers=ticker,
             from_date=start_date,
             to_date=end_date

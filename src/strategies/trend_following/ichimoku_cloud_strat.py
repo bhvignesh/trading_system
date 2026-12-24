@@ -3,6 +3,7 @@
 import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
@@ -103,7 +104,13 @@ class IchimokuCloudStrategy(BaseStrategy):
         maximum drawdown, and to provide a stable final daily signal for portfolio decisions.
     """
     
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         default_params = {
             'tenkan_period': 9,
             'kijun_period': 26,
@@ -121,7 +128,9 @@ class IchimokuCloudStrategy(BaseStrategy):
         }
         if params:
             default_params.update(params)
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
     
     def _compute_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
         """Compute Ichimoku indicators and signals on a single-ticker DataFrame with DatetimeIndex."""
@@ -254,7 +263,7 @@ class IchimokuCloudStrategy(BaseStrategy):
         
         # Retrieve historical price data; when start_date is not provided, use a lookback period (e.g., 252 trading days)
         lookback = None if start_date else (252 + extra_periods)
-        price_data = self.get_historical_prices(
+        price_data = self.price_repo.get_historical_prices(
             ticker,
             lookback=lookback,
             from_date=adjusted_start_date,

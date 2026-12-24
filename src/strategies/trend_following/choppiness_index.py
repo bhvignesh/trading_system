@@ -386,8 +386,7 @@ class ChoppinessIndexStrategy(BaseStrategy):
         # Forward-fill signals to maintain positions until a change.
         # This must be done per-ticker if df is multi-indexed.
         if 'ticker' in df.index.names:
-            # Use pd.NA for temporary missing values to work with ffill on potentially Int64 dtypes
-            temp_signal = df['raw_signal'].replace(0, pd.NA) 
+            temp_signal = df['raw_signal'].replace(0, np.nan)
             temp_signal = temp_signal.groupby(level='ticker').ffill()
             df['signal'] = temp_signal.fillna(0).astype(int)
         else: # Single ticker

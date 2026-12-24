@@ -1,10 +1,11 @@
 # trading_system/src/collectors/price_collector.py
 
 import logging
+import time
 import yfinance as yf
 import pandas as pd
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 from src.collectors.base_collector import BaseCollector
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,132 @@ class PriceCollector(BaseCollector):
         except Exception as e:
             logger.error(f"Error fetching price data for {ticker}: {e}")
             raise
+
+    @staticmethod
+    def _extract_ticker_frame(batch_df: pd.DataFrame, ticker: str) -> pd.DataFrame:
+        """Extract a single ticker's OHLCV DataFrame from a yf.download batch result."""
+        if batch_df is None or batch_df.empty:
+            return pd.DataFrame()
+
+        if isinstance(batch_df.columns, pd.MultiIndex):
+            level0 = batch_df.columns.get_level_values(0)
+            level1 = batch_df.columns.get_level_values(1)
+            if ticker in level0:
+                df = batch_df[ticker].copy()
+            elif ticker in level1:
+                df = batch_df.xs(ticker, level=1, axis=1).copy()
+            else:
+                return pd.DataFrame()
+        else:
+            df = batch_df.copy()
+
+        return df.dropna(how='all')
+
+    def fetch_and_save_batch(
+        self,
+        tickers: List[str],
+        batch_size: int = 25,
+        pause_seconds: float = 1.0,
+    ) -> Tuple[List[str], Dict[str, str]]:
+        """
+        Fetch and store price data in batches via yf.download with throttling between chunks.
+
+        Groups tickers needing full history separately from tickers needing incremental
+        updates, skips already up-to-date tickers, and isolates per-ticker errors so a
+        single bad symbol does not abort the rest of the batch.
+
+        Returns:
+            Tuple of (succeeded_tickers, errors_by_ticker).
+        """
+        if not tickers:
+            return [], {}
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+
+        table_name = "daily_prices"
+        required_columns = ['date', 'open', 'high', 'low', 'close', 'volume', 'ticker']
+        succeeded: List[str] = []
+        errors: Dict[str, str] = {}
+
+        full_history: List[str] = []
+        incremental: List[Tuple[str, datetime, datetime]] = []
+        today = datetime.now().date()
+
+        for ticker in tickers:
+            try:
+                latest_date = self._get_latest_date(table_name, ticker)
+                if latest_date is None:
+                    full_history.append(ticker)
+                    continue
+
+                start_date = latest_date + timedelta(days=1)
+                if start_date.date() > today:
+                    logger.debug(f"No new data needed for {ticker}")
+                    succeeded.append(ticker)
+                    continue
+
+                incremental.append((ticker, latest_date, start_date))
+            except Exception as e:
+                logger.error(f"Error preparing batch fetch for {ticker}: {e}")
+                errors[ticker] = str(e)
+
+        jobs = []
+        for i in range(0, len(full_history), batch_size):
+            chunk = full_history[i:i + batch_size]
+            jobs.append((chunk, {}, None))
+        for i in range(0, len(incremental), batch_size):
+            chunk_items = incremental[i:i + batch_size]
+            min_start = min(item[2] for item in chunk_items)
+            latest_map = {item[0]: item[1] for item in chunk_items}
+            chunk_tickers = [item[0] for item in chunk_items]
+            jobs.append((chunk_tickers, {'start': min_start.strftime('%Y-%m-%d')}, latest_map))
+
+        for job_idx, (chunk_tickers, dl_kwargs, latest_map) in enumerate(jobs):
+            try:
+                batch_df = yf.download(
+                    tickers=chunk_tickers,
+                    period='max' if latest_map is None else None,
+                    group_by='ticker',
+                    progress=False,
+                    threads=False,
+                    **dl_kwargs,
+                )
+            except Exception as e:
+                logger.error(f"Batch download failed for {len(chunk_tickers)} tickers: {e}")
+                for ticker in chunk_tickers:
+                    errors[ticker] = str(e)
+            else:
+                for ticker in chunk_tickers:
+                    try:
+                        data = self._extract_ticker_frame(batch_df, ticker)
+                        if latest_map is not None and not data.empty:
+                            idx = data.index
+                            if getattr(idx, 'tz', None) is not None:
+                                idx = idx.tz_localize(None)
+                            data = data[idx > latest_map[ticker]]
+
+                        if data.empty:
+                            logger.debug(f"No new price data for {ticker}")
+                            succeeded.append(ticker)
+                            continue
+
+                        processed_data = self._process_price_data(data, ticker)
+                        if processed_data.empty:
+                            logger.warning(f"No valid price data after processing for {ticker}")
+                            succeeded.append(ticker)
+                            continue
+
+                        self._ensure_table_schema(table_name, processed_data)
+                        self._save_to_database(processed_data, table_name, required_columns)
+                        succeeded.append(ticker)
+                    except Exception as e:
+                        logger.error(f"Error processing batch price data for {ticker}: {e}")
+                        errors[ticker] = str(e)
+
+            if pause_seconds > 0 and job_idx < len(jobs) - 1:
+                time.sleep(pause_seconds)
+
+        return succeeded, errors
 
     def refresh_data(self, ticker: str) -> None:
         """

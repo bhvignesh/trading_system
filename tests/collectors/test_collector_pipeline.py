@@ -69,7 +69,7 @@ def test_orchestrator_skips_double_fetch_only_for_succeeded_refreshes():
     engine = create_engine("sqlite:///:memory:")
     try:
         with patch("src.collectors.data_collector.create_db_engine", return_value=engine):
-            orchestrator = DataCollectionOrchestrator(max_workers=1)
+            orchestrator = DataCollectionOrchestrator(max_workers=1, request_delay=0.0, batch_delay=0.0)
 
         orchestrator.price_collector = MagicMock()
         orchestrator.info_collector = MagicMock()
@@ -82,6 +82,9 @@ def test_orchestrator_skips_double_fetch_only_for_succeeded_refreshes():
             "OK.NS",
             "FAIL_PRICE.NS",
         ]
+        orchestrator.price_collector.fetch_and_save_batch.side_effect = (
+            lambda tickers, batch_size, pause_seconds: (list(tickers), {})
+        )
 
         def refresh_price(ticker):
             if ticker == "FAIL_PRICE.NS":
@@ -91,9 +94,7 @@ def test_orchestrator_skips_double_fetch_only_for_succeeded_refreshes():
 
         results = orchestrator.run_collection_cycle(["OK.NS", "FAIL_PRICE.NS", "OTHER.NS"])
 
-        incremental_price_calls = [
-            call.args[0] for call in orchestrator.price_collector.fetch_and_save.call_args_list
-        ]
+        incremental_price_calls = orchestrator.price_collector.fetch_and_save_batch.call_args.args[0]
         info_fetch_calls = [
             call.args[0] for call in orchestrator.info_collector.fetch_and_save.call_args_list
         ]

@@ -17,7 +17,7 @@ from functools import partial
 from tqdm import tqdm # Optional: for progress bars
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -1085,8 +1085,9 @@ class ProphetMomentumStrategy(BaseStrategy):
                           - 'train': Empty DataFrame (model saved to file).
                           - 'forecast': DataFrame with signal(s) for the latest date.
         """
-        if isinstance(tickers, str):
-            tickers = [tickers]
+        tickers = normalize_tickers(tickers)
+        if not tickers:
+            return pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=["ticker", "date"]))
 
         # --- Mode Handling ---
         mode = self.params['mode']

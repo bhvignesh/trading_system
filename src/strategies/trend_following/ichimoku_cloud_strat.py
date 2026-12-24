@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 from numba import njit, prange
@@ -243,9 +243,10 @@ class IchimokuCloudStrategy(BaseStrategy):
             and risk management outputs (including positions and returns) ready for backtest analysis
             and downstream optimization.
         """
-        # Convert to list if a single ticker is provided
-        if isinstance(ticker, str):
-            ticker = [ticker]
+        ticker = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not ticker:
+            return pd.DataFrame(index=empty_index)
         
         # Define necessary indicator periods from parameters
         self.displacement = int(self.params['displacement'])

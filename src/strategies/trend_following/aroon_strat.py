@@ -8,7 +8,7 @@ from numba import njit
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 
 
@@ -263,27 +263,22 @@ class AroonStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: Consolidated DataFrame containing computed indicators and risk-managed outputs.
         """
-        if isinstance(ticker, list):
-            if latest_only:
-                df = self.price_repo.get_historical_prices(ticker, lookback=self.lookback)
-            else:
-                df = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
-            if df.empty:
-                return df
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
 
-            def process_group(group: pd.DataFrame) -> pd.DataFrame:
-                return self._process_single_ticker(group, initial_position, latest_only)
-
-            df_processed = df.groupby(level='ticker', group_keys=False).apply(process_group)
-
-            return df_processed
-
+        if latest_only:
+            df = self.price_repo.get_historical_prices(tickers_list, lookback=self.lookback)
         else:
-            if latest_only:
-                df = self.price_repo.get_historical_prices(ticker, lookback=self.lookback)
-            else:
-                df = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
-            return self._process_single_ticker(df, initial_position, latest_only)
+            df = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
+        if df.empty:
+            return pd.DataFrame(index=empty_index)
+
+        def process_group(group: pd.DataFrame) -> pd.DataFrame:
+            return self._process_single_ticker(group, initial_position, latest_only)
+
+        return df.groupby(level='ticker', group_keys=False).apply(process_group).sort_index()
 
     def _validate_data(self, df: pd.DataFrame, min_records: int = 1) -> bool:
         """

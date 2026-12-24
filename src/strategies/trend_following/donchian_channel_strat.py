@@ -35,7 +35,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 import numba  # Assumed to be available in the environment
@@ -135,52 +135,52 @@ class DonchianChannelStrategy(BaseStrategy):
             signals, positions, returns, and exit action types. The full historical series facilitates
             downstream performance metric calculations (Sharpe ratio, max drawdown, etc.).
         """
-        # Define the minimum number of records needed to compute the rolling channels
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         min_required = max(
             int(self.params['lookback_period']),
             int(self.params['entry_lookback']),
             int(self.params['exit_lookback'])
         ) + 10
 
-        # Retrieve price data from the database (vectorized retrieval for one or multiple tickers)
         price_data = self.price_repo.get_historical_prices(
-            ticker,
-            lookback=252,  # pulling sufficient historical data (about one trading year)
+            tickers_list,
+            lookback=252,
             from_date=start_date,
-            to_date=end_date
+            to_date=end_date,
         )
+        if price_data.empty:
+            return pd.DataFrame(index=empty_index)
 
-        # Process data for single or multiple tickers.
-        if isinstance(ticker, str):
-            if not self._validate_data(price_data, min_records=min_required):
-                self.logger.warning(f"Insufficient data for {ticker} to generate Donchian signals")
-                return pd.DataFrame()
-            signals = self._generate_signals_for_df(price_data, initial_position)
-        else:
-            # Expecting a multi-index (ticker, date)
-            def process_group(group):
-                if not self._validate_data(group, min_records=min_required):
-                    return pd.DataFrame()
-                return self._generate_signals_for_df(group, initial_position)
-            signals = price_data.groupby(level='ticker', group_keys=False).apply(process_group)
+        parts = []
+        keys = []
+        for t, group in price_data.groupby(level='ticker', sort=False):
+            group_dt = group.droplevel('ticker')
+            if not self._validate_data(group_dt, min_records=min_required):
+                self.logger.warning(f"Insufficient data for {t} to generate Donchian signals")
+                continue
+            parts.append(self._generate_signals_for_df(group_dt, initial_position))
+            keys.append(t)
 
-        # Integrate risk management adjustments.
-        # The RiskManager applies stop-loss, take-profit, slippage, and transaction cost adjustments.
+        if not parts:
+            return pd.DataFrame(index=empty_index)
+
+        signals = pd.concat(parts, keys=keys, names=['ticker', 'date']).sort_index()
+
         risk_manager = RiskManager(
             stop_loss_pct=self.params.get('stop_loss_pct', 0.05),
             take_profit_pct=self.params.get('take_profit_pct', 0.10),
             trailing_stop_pct=self.params.get('trail_stop_pct', 0.0),
             slippage_pct=self.params.get('slippage_pct', 0.001),
-            transaction_cost_pct=self.params.get('transaction_cost_pct', 0.001)
+            transaction_cost_pct=self.params.get('transaction_cost_pct', 0.001),
         )
-        signals = risk_manager.apply(signals, initial_position=initial_position)
+        signals = risk_manager.apply(signals, initial_position=initial_position).sort_index()
 
-        # If forecasting is desired (latest_only), return only the most recent signal row(s)
-        if latest_only:
-            if 'ticker' in signals.index.names:
-                signals = signals.groupby(level='ticker', group_keys=False).apply(lambda df: df.iloc[[-1]])
-            else:
-                signals = signals.iloc[[-1]]
+        if latest_only and not signals.empty:
+            signals = signals.groupby(level='ticker', group_keys=False).tail(1)
 
         return signals
 

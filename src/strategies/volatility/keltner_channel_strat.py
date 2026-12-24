@@ -1,7 +1,7 @@
 # trading_system/src/strategies/volatility/keltner_channel.py
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
 import pandas as pd
@@ -143,16 +143,20 @@ class KeltnerChannelStrategy(BaseStrategy):
         Raises:
             DataRetrievalError: If data retrieval or signal generation fails.
         """
-        self.logger.info(f"Processing ticker: {ticker} with parameters: {self.params}")
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
 
-        # Determine extra lookback period for stable indicator calculation.
+        self.logger.info(f"Processing ticker(s): {tickers_list} with parameters: {self.params}")
+
         max_lookback = max(self.params['kc_span'], self.params['atr_span'])
-        required_bars = max_lookback * 2  # Buffer period
+        required_bars = max_lookback * 2
 
         try:
-            data = self._fetch_data(ticker, start_date, end_date, required_bars, latest_only)
+            data = self._fetch_data(tickers_list, start_date, end_date, required_bars, latest_only)
             if data.empty:
-                return pd.DataFrame()
+                return pd.DataFrame(index=empty_index)
 
             # Compute technical indicators and raw signals in a vectorized manner.
             signals = self._calculate_components(data)

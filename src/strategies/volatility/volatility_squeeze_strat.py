@@ -5,7 +5,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -143,11 +143,17 @@ class VolatilitySqueezeStrategy(BaseStrategy):
             pd.DataFrame: DataFrame combining price data, indicators, signals, normalized signal strength,
                           and risk-managed trade metrics.
         """
-        # Retrieve historical price data using the base class method.
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         if start_date or end_date:
-            price_data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
+            price_data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
         else:
-            price_data = self.price_repo.get_historical_prices(ticker, lookback=252)
+            price_data = self.price_repo.get_historical_prices(tickers_list, lookback=252)
+        if price_data.empty:
+            return pd.DataFrame(index=empty_index)
 
         # Define technical indicator parameters.
         bb_period = int(self.params['bb_period'])
@@ -242,26 +248,20 @@ class VolatilitySqueezeStrategy(BaseStrategy):
             res = res.join(risk_df[['rm_strategy_return', 'rm_cumulative_return', 'rm_position', 'rm_action']])
             return res
 
-        # Process either a single ticker or a list of tickers.
-        if isinstance(ticker, str):
-            result = process_group(price_data)
-            if latest_only and not result.empty:
-                result = result.iloc[[-1]]
-        else:
-            # For multiple tickers, price_data is a MultiIndex (ticker, date).
-            results = []
-            for tick, group in price_data.groupby(level=0):
-                # Drop the ticker level for processing.
-                grp_res = process_group(group.droplevel(0))
-                if not grp_res.empty:
-                    grp_res['ticker'] = tick
-                    if latest_only:
-                        grp_res = grp_res.iloc[[-1]]
-                    results.append(grp_res)
-            result = pd.concat(results) if results else pd.DataFrame()
-            if 'ticker' in result.columns:
-                result = result.reset_index().set_index(['ticker', 'date']).sort_index()
-        return result
+        results = []
+        keys = []
+        for tick, group in price_data.groupby(level='ticker', sort=False):
+            grp_res = process_group(group.droplevel('ticker'))
+            if not grp_res.empty:
+                if latest_only:
+                    grp_res = grp_res.iloc[[-1]]
+                results.append(grp_res)
+                keys.append(tick)
+
+        if not results:
+            return pd.DataFrame(index=empty_index)
+
+        return pd.concat(results, keys=keys, names=['ticker', 'date']).sort_index()
 
     def _calculate_atr(self, price_data: pd.DataFrame, period: int = 14) -> pd.Series:
         """

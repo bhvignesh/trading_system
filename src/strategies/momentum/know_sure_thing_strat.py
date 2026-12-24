@@ -69,7 +69,7 @@ import logging
 from typing import Dict, Optional, Union, List
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -290,131 +290,81 @@ class KSTStrategy(BaseStrategy):
             DataRetrievalError: If data cannot be retrieved from the database.
             Exception: Propagates other exceptions during processing.
         """
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         try:
-            # Determine minimum required lookback based on strategy periods
             max_roc = max(self.params['roc_periods']) if self.params['roc_periods'] else 0
             max_sma = max(self.params['sma_periods']) if self.params['sma_periods'] else 0
-            min_lookback = max_roc + max_sma + self.params['signal_period'] + 2 # Add buffer for shifts/calcs
+            min_lookback = max_roc + max_sma + self.params['signal_period'] + 2
 
-            # Retrieve historical price data using BaseStrategy method
             data = self.price_repo.get_historical_prices(
-                ticker,
+                tickers_list,
                 lookback=min_lookback if latest_only else None,
                 from_date=start_date,
-                to_date=end_date
+                to_date=end_date,
             )
-
             if data.empty:
-                self.logger.warning(f"No historical price data returned for {ticker}.")
-                return pd.DataFrame()
+                self.logger.warning(f"No historical price data returned for {tickers_list}.")
+                return pd.DataFrame(index=empty_index)
 
-            # --- Process based on single vs multiple tickers ---
-            if isinstance(ticker, (list, tuple)) and len(ticker) > 1:
-                # --- Multi-Ticker Processing ---
-                if not isinstance(data.index, pd.MultiIndex):
-                     self.logger.error("Multi-ticker request did not return a MultiIndex DataFrame. Cannot proceed.")
-                     return pd.DataFrame()
+            signals_list = []
+            processed_keys = []
+            for ticker_name, group_data in data.groupby(level='ticker', sort=False):
+                group_dt = group_data.droplevel('ticker')
+                if not self._validate_data(group_dt, min_records=min_lookback):
+                    self.logger.warning(f"Insufficient data for {ticker_name} (required {min_lookback}). Skipping.")
+                    continue
 
-                signals_list = []
-                for ticker_name, group_data in data.groupby(level=0):
-                    self.logger.debug(f"Processing ticker: {ticker_name}")
-                    if not self._validate_data(group_data, min_records=min_lookback):
-                        self.logger.warning(f"Insufficient data for {ticker_name} (required {min_lookback}). Skipping.")
-                        continue
-
-                    group_data_no_ticker_idx = group_data.reset_index(level=0, drop=True)
-                    raw_signals_df = self._calculate_signals_single(group_data_no_ticker_idx)
-
-                    if raw_signals_df.empty:
-                         self.logger.warning(f"Signal calculation returned empty DataFrame for {ticker_name}. Skipping.")
-                         continue
-
-                    rm_processed_df = self.risk_manager.apply(raw_signals_df, initial_position)
-                    rm_processed_df['daily_return'] = rm_processed_df['close'].pct_change().fillna(0)
-                    rm_processed_df['strategy_return'] = rm_processed_df['daily_return'] * rm_processed_df['position'].shift(1).fillna(0)
-                    rm_processed_df.rename(columns={'return': 'rm_strategy_return',
-                                                    'cumulative_return': 'rm_cumulative_return',
-                                                    'exit_type': 'rm_action'}, inplace=True)
-                    rm_processed_df['ticker'] = ticker_name
-                    signals_list.append(rm_processed_df)
-
-                if not signals_list:
-                    self.logger.warning("No signals generated for any ticker in the list.")
-                    return pd.DataFrame()
-                signals = pd.concat(signals_list) # Has DatetimeIndex and 'ticker' column
-
-                # *** START MODIFICATION FOR OPTIMIZER COMPATIBILITY ***
-                # Add a 'date' column explicitly from the index ONLY for multi-ticker case.
-                # This allows the optimizer's `set_index(group.index.name or 'date')` to work
-                # by finding this 'date' column when group.index.name is None.
-                if not signals.empty and isinstance(signals.index, pd.DatetimeIndex):
-                    signals['date'] = signals.index
-                    self.logger.debug("Added 'date' column to multi-ticker output for optimizer compatibility.")
-                # *** END MODIFICATION ***
-
-                if latest_only:
-                    signals = signals.sort_index() # Sort by date index first
-                    signals = signals.groupby('ticker').tail(1)
-
-            else:
-                # --- Single-Ticker Processing ---
-                ticker_name = ticker if isinstance(ticker, str) else ticker[0]
-                self.logger.debug(f"Processing single ticker: {ticker_name}")
-
-                if not self._validate_data(data, min_records=min_lookback):
-                    self.logger.warning(f"Insufficient data for {ticker_name} (required {min_lookback}).")
-                    return pd.DataFrame()
-
-                raw_signals_df = self._calculate_signals_single(data)
-
+                raw_signals_df = self._calculate_signals_single(group_dt)
                 if raw_signals_df.empty:
-                     self.logger.warning(f"Signal calculation returned empty DataFrame for {ticker_name}.")
-                     return pd.DataFrame()
+                    self.logger.warning(f"Signal calculation returned empty DataFrame for {ticker_name}. Skipping.")
+                    continue
 
-                signals = self.risk_manager.apply(raw_signals_df, initial_position)
-                signals['daily_return'] = signals['close'].pct_change().fillna(0)
-                signals['strategy_return'] = signals['daily_return'] * signals['position'].shift(1).fillna(0)
-                signals.rename(columns={'return': 'rm_strategy_return',
-                                        'cumulative_return': 'rm_cumulative_return',
-                                        'exit_type': 'rm_action'}, inplace=True)
+                rm_processed_df = self.risk_manager.apply(raw_signals_df, initial_position)
+                rm_processed_df['daily_return'] = rm_processed_df['close'].pct_change().fillna(0)
+                rm_processed_df['strategy_return'] = rm_processed_df['daily_return'] * rm_processed_df['position'].shift(1).fillna(0)
+                rm_processed_df.rename(
+                    columns={
+                        'return': 'rm_strategy_return',
+                        'cumulative_return': 'rm_cumulative_return',
+                        'exit_type': 'rm_action',
+                    },
+                    inplace=True,
+                )
+                signals_list.append(rm_processed_df)
+                processed_keys.append(ticker_name)
 
-                # NOTE: No 'date' column added here, as single-ticker output is handled
-                # differently by the optimizer and doesn't hit the problematic code block.
+            if not signals_list:
+                self.logger.warning("No signals generated for any ticker in the list.")
+                return pd.DataFrame(index=empty_index)
 
-                if latest_only:
-                    signals = signals.iloc[[-1]].copy()
+            signals = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            if latest_only:
+                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
 
-            # --- Final Column Check and Ordering ---
             expected_cols = [
                 'open', 'close', 'high', 'low', 'kst', 'signal_line', 'signal',
                 'signal_strength', 'position', 'rm_strategy_return',
-                'rm_cumulative_return', 'rm_action', 'daily_return', 'strategy_return'
+                'rm_cumulative_return', 'rm_action', 'daily_return', 'strategy_return',
             ]
-            # Include 'ticker' and potentially 'date' if they exist in the final frame
-            if 'ticker' in signals.columns and 'ticker' not in expected_cols:
-                expected_cols.append('ticker')
-            if 'date' in signals.columns and 'date' not in expected_cols:
-                expected_cols.append('date')
+            for col in expected_cols:
+                if col not in signals.columns:
+                    signals[col] = np.nan
+            final_cols_ordered = expected_cols + [c for c in signals.columns if c not in expected_cols]
+            signals = signals[final_cols_ordered]
 
-            if not signals.empty:
-                for col in expected_cols:
-                    if col not in signals.columns:
-                        signals[col] = np.nan # Add missing columns if any
-
-                # Reorder columns for consistency
-                final_cols_ordered = [col for col in expected_cols if col in signals.columns] + \
-                                     [col for col in signals.columns if col not in expected_cols] # Add any unexpected extra cols at the end
-                signals = signals[final_cols_ordered]
-
-            self.logger.info(f"Successfully generated signals for {ticker}. Shape: {signals.shape}")
+            self.logger.info(f"Successfully generated signals for {tickers_list}. Shape: {signals.shape}")
             return signals
 
         except DataRetrievalError as dre:
-             self.logger.error(f"Data retrieval failed for {ticker}: {dre}")
-             raise
+            self.logger.error(f"Data retrieval failed for {ticker}: {dre}")
+            raise
         except ValueError as ve:
-             self.logger.error(f"Parameter validation or calculation error for {ticker}: {ve}")
-             raise
+            self.logger.error(f"Parameter validation or calculation error for {ticker}: {ve}")
+            raise
         except Exception as e:
             self.logger.exception(f"An unexpected error occurred generating signals for {ticker}: {e}")
             raise

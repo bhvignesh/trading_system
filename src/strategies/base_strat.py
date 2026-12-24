@@ -16,6 +16,17 @@ from typing import Any, Dict, List, Optional, Union
 import pandas as pd
 
 
+def normalize_tickers(tickers: Union[str, List[str]]) -> List[str]:
+    """Normalize a single ticker string or sequence into a list of tickers.
+
+    Lets every strategy use one uniform ``MultiIndex(['ticker', 'date'])`` code
+    path instead of duplicating ``if isinstance(ticker, list): ... else: ...``.
+    """
+    if isinstance(tickers, str):
+        return [tickers]
+    return list(tickers)
+
+
 class BaseStrategy(ABC):
     """Abstract base class defining the interface for all trading strategies.
 

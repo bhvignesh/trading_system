@@ -6,7 +6,7 @@ from typing import Dict, Optional, Union, List
 import logging
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
 
@@ -173,13 +173,17 @@ class DisparityIndexStrategy(BaseStrategy):
         Raises:
             DataRetrievalError: If insufficient data is available to meet the requirements.
         """
+        tickers_list = normalize_tickers(ticker)
+        if not tickers_list:
+            return pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=["ticker", "date"]))
+
         if latest_only:
-            prices_df = self.price_repo.get_historical_prices(ticker, lookback=required_lookback)
+            prices_df = self.price_repo.get_historical_prices(tickers_list, lookback=required_lookback)
         else:
-            prices_df = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
+            prices_df = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
         
         if not self._validate_data(prices_df, min_records=required_lookback):
-            raise DataRetrievalError(f"Insufficient data for {ticker}")
+            raise DataRetrievalError(f"Insufficient data for {tickers_list}")
             
         return prices_df
 

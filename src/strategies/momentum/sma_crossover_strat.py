@@ -7,7 +7,7 @@ from typing import Dict, Optional, Union, List
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager # Ensure correct import path
 
 # Configure logger for this module
@@ -80,183 +80,116 @@ class SMAStrategy(BaseStrategy):
         Handles single/multiple tickers and backtesting/latest signal modes.
         Calculates indicators vectorially before applying risk management.
         """
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         lookback_required = self.long_window + 1
 
         try:
-            # --- Mode 1: Latest Signal Only (Largely unchanged, already efficient) ---
+            # --- Mode 1: Latest Signal Only ---
             if latest_only:
-                # (Keeping the previous latest_only logic as it was reasonably efficient)
-                logger.debug(f"Generating latest signal only for {ticker} with lookback {lookback_required}")
-                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_required)
-                if data.empty: return pd.DataFrame()
+                logger.debug(f"Generating latest signal only for {tickers_list} with lookback {lookback_required}")
+                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_required)
+                if data.empty:
+                    return pd.DataFrame(index=empty_index)
+
+                all_signals = self._calculate_smas_and_signals_vectorized(data)
+                if all_signals.empty:
+                    return pd.DataFrame(index=empty_index)
 
                 latest_signal_cols = ['signal', 'strength', 'close', 'short_sma', 'long_sma']
+                for col in latest_signal_cols:
+                    if col not in all_signals.columns:
+                        all_signals[col] = np.nan
+                return all_signals.groupby(level='ticker', group_keys=False).tail(1)[latest_signal_cols]
 
-                if isinstance(ticker, list):
-                    all_signals = self._calculate_smas_and_signals_vectorized(data)
-                    if all_signals.empty: return pd.DataFrame()
+            # --- Mode 2: Backtesting (Full Period - Vectorized + Uniform MultiIndex) ---
+            logger.debug(f"Generating full backtest signals for {tickers_list} from {start_date} to {end_date}")
+            try:
+                buffer_days = int(lookback_required * 1.5) + 5
+                buffer_start_dt = pd.to_datetime(start_date) - pd.Timedelta(days=buffer_days)
+                fetch_start_date = buffer_start_dt.strftime('%Y-%m-%d')
+            except Exception as date_err:
+                logger.error(f"Error calculating buffer start date from {start_date}: {date_err}")
+                return pd.DataFrame(index=empty_index)
 
-                    latest_signals = all_signals.groupby(level='ticker').tail(1)
-                    # Ensure columns and add ticker column if needed
-                    latest_signals = latest_signals.reset_index() # Get ticker and date as columns
-                    for col in latest_signal_cols:
-                         if col not in latest_signals: latest_signals[col] = np.nan
-                    # Return with 'ticker' column and 'date' index seems consistent
-                    return latest_signals[['ticker', 'date'] + latest_signal_cols].set_index('date')
+            data = self.price_repo.get_historical_prices(tickers_list, from_date=fetch_start_date, to_date=end_date)
+            if data.empty:
+                logger.warning(f"No data retrieved for backtest: {tickers_list} [{fetch_start_date}-{end_date}]")
+                return pd.DataFrame(index=empty_index)
 
+            required_cols = ['open', 'high', 'low', 'close']
+            if not all(col in data.columns for col in required_cols):
+                logger.error(f"Fetched data missing required columns: {required_cols}. Cannot proceed.")
+                return pd.DataFrame(index=empty_index)
 
-                else: # Single ticker
-                    if not isinstance(data.index, pd.DatetimeIndex): return pd.DataFrame() # Basic check
-                    # For single ticker, _calculate_smas_and_signals_vectorized handles it
-                    signals_df = self._calculate_smas_and_signals_vectorized(data)
-                    if signals_df.empty: return pd.DataFrame()
+            signals_with_indicators = self._calculate_smas_and_signals_vectorized(data)
+            if signals_with_indicators.empty:
+                logger.warning("Vectorized signal calculation returned empty DataFrame.")
+                return pd.DataFrame(index=empty_index)
 
-                    latest_row = signals_df.iloc[-1:]
-                    for col in latest_signal_cols:
-                        if col not in latest_row: latest_row[col] = np.nan
-                    return latest_row[latest_signal_cols]
+            signals_list = []
+            processed_keys = []
+            for t, group_with_multi_index in signals_with_indicators.groupby(level='ticker', sort=False):
+                group = group_with_multi_index.droplevel('ticker')
+                if not isinstance(group.index, pd.DatetimeIndex):
+                    logger.error(f"Ticker {t}: Group index is not DatetimeIndex. Skipping.")
+                    continue
+                if len(group) < lookback_required:
+                    logger.warning(f"Insufficient data for {t} after buffer fetch: {len(group)} < {lookback_required}")
+                    continue
+                if not self._validate_ohlc(group):
+                    logger.warning(f"Validation failed for {t} OHLC data. Skipping.")
+                    continue
 
-            # --- Mode 2: Backtesting (Full Period - Optimized) ---
-            else:
-                logger.debug(f"Generating full backtest signals (Optimized) for {ticker} from {start_date} to {end_date}")
-
-                # Calculate buffer start date (same as before)
                 try:
-                    buffer_days = int(lookback_required * 1.5) + 5
-                    buffer_start_dt = pd.to_datetime(start_date) - pd.Timedelta(days=buffer_days)
-                    fetch_start_date = buffer_start_dt.strftime('%Y-%m-%d')
-                except Exception as date_err:
-                    logger.error(f"Error calculating buffer start date from {start_date}: {date_err}")
-                    return pd.DataFrame()
+                    risk_managed = self.risk_manager.apply(group.copy(), initial_position)
+                except Exception as rm_err:
+                    logger.error(f"RiskManager failed for ticker {t}: {rm_err}", exc_info=True)
+                    continue
 
-                # Fetch data including the buffer
-                data = self.price_repo.get_historical_prices(ticker, from_date=fetch_start_date, to_date=end_date)
-                if data.empty:
-                     logger.warning(f"No data retrieved for backtest: {ticker} [{fetch_start_date}-{end_date}]")
-                     return pd.DataFrame()
+                risk_managed['daily_return'] = risk_managed['close'].pct_change().fillna(0)
+                risk_managed['strategy_return'] = risk_managed['daily_return'] * risk_managed['position'].shift(1).fillna(0)
+                risk_managed.rename(
+                    columns={
+                        'return': 'rm_strategy_return',
+                        'cumulative_return': 'rm_cumulative_return',
+                        'exit_type': 'rm_action',
+                    },
+                    inplace=True,
+                )
+                signals_list.append(risk_managed)
+                processed_keys.append(t)
 
-                # Basic validation on the whole fetched data
-                required_cols = ['open', 'high', 'low', 'close']
-                if not all(col in data.columns for col in required_cols):
-                    logger.error(f"Fetched data missing required columns: {required_cols}. Cannot proceed.")
-                    return pd.DataFrame()
+            if not signals_list:
+                logger.warning("No signals generated for any ticker after RM application.")
+                return pd.DataFrame(index=empty_index)
 
-                # --- Step 1: Calculate Signals Vectorially on Buffered Data ---
-                logger.debug(f"Calculating signals vectorially on data shape: {data.shape}")
-                signals_with_indicators = self._calculate_smas_and_signals_vectorized(data)
-                if signals_with_indicators.empty:
-                    logger.warning("Vectorized signal calculation returned empty DataFrame.")
-                    return pd.DataFrame()
-                logger.debug(f"Vectorized signals calculated. Shape: {signals_with_indicators.shape}")
+            final_signals_unfiltered = pd.concat(
+                signals_list, keys=processed_keys, names=['ticker', 'date']
+            ).sort_index()
 
-                # --- Step 2: Apply Risk Management per Ticker ---
-                signals_list = []
-                grouping_level = 'ticker' if isinstance(signals_with_indicators.index, pd.MultiIndex) else None
+            original_start_dt = pd.to_datetime(start_date)
+            original_end_dt = pd.to_datetime(end_date)
+            date_level_values = final_signals_unfiltered.index.get_level_values('date')
+            mask = (date_level_values >= original_start_dt) & (date_level_values <= original_end_dt)
+            final_signals = final_signals_unfiltered.loc[mask]
 
-                # Need to handle both MultiIndex (multiple tickers) and DatetimeIndex (single ticker) inputs here
-                if grouping_level: # Multiple tickers
-                    for t, group_with_multi_index in signals_with_indicators.groupby(level=grouping_level, group_keys=False):
-                        # Reset index to get DatetimeIndex for RM and validation
-                        group = group_with_multi_index.reset_index(level=grouping_level, drop=True)
-                        if not isinstance(group.index, pd.DatetimeIndex):
-                             logger.error(f"Ticker {t}: Group index is not DatetimeIndex after reset. Skipping.")
-                             continue
-
-                        # Validate required length for this specific ticker's group
-                        if len(group) < lookback_required:
-                             logger.warning(f"Insufficient data for {t} after buffer fetch: {len(group)} < {lookback_required}")
-                             continue
-                        if not self._validate_ohlc(group): # Simple OHLC check
-                             logger.warning(f"Validation failed for {t} OHLC data. Skipping.")
-                             continue
-
-                        # Apply RiskManager
-                        logger.debug(f"Applying RM to ticker: {t}, shape: {group.shape}")
-                        try:
-                            risk_managed = self.risk_manager.apply(group.copy(), initial_position) # Pass copy
-                        except Exception as rm_err:
-                             logger.error(f"RiskManager failed for ticker {t}: {rm_err}", exc_info=True)
-                             continue # Skip this ticker
-
-                        # Add performance columns & rename
-                        risk_managed['daily_return'] = risk_managed['close'].pct_change().fillna(0)
-                        risk_managed['strategy_return'] = risk_managed['daily_return'] * risk_managed['position'].shift(1).fillna(0)
-                        risk_managed.rename(columns={'return': 'rm_strategy_return', 'cumulative_return': 'rm_cumulative_return', 'exit_type': 'rm_action'}, inplace=True)
-                        risk_managed['ticker'] = t
-                        signals_list.append(risk_managed)
-
-                else: # Single ticker
-                     group = signals_with_indicators # Already has DatetimeIndex
-                     if not isinstance(group.index, pd.DatetimeIndex):
-                          logger.error(f"Single ticker {ticker} has unexpected index type: {type(group.index)}")
-                          return pd.DataFrame()
-                     if len(group) < lookback_required:
-                           logger.warning(f"Insufficient data for single ticker {ticker} after buffer fetch: {len(group)} < {lookback_required}")
-                           return pd.DataFrame()
-                     if not self._validate_ohlc(group):
-                           logger.warning(f"Validation failed for single ticker {ticker} OHLC data.")
-                           return pd.DataFrame()
-
-                     logger.debug(f"Applying RM to single ticker: {ticker}, shape: {group.shape}")
-                     try:
-                          risk_managed = self.risk_manager.apply(group.copy(), initial_position)
-                     except Exception as rm_err:
-                          logger.error(f"RiskManager failed for single ticker {ticker}: {rm_err}", exc_info=True)
-                          return pd.DataFrame() # Fail single ticker if RM fails
-
-                     risk_managed['daily_return'] = risk_managed['close'].pct_change().fillna(0)
-                     risk_managed['strategy_return'] = risk_managed['daily_return'] * risk_managed['position'].shift(1).fillna(0)
-                     risk_managed.rename(columns={'return': 'rm_strategy_return', 'cumulative_return': 'rm_cumulative_return', 'exit_type': 'rm_action'}, inplace=True)
-                     # No 'ticker' column needed for single ticker return, RM output preserves index
-                     final_signals_unfiltered = risk_managed
-
-
-                # Combine if multiple tickers were processed
-                if grouping_level and signals_list:
-                     final_signals_unfiltered = pd.concat(signals_list)
-                     # Set MultiIndex before filtering
-                     final_signals_unfiltered = final_signals_unfiltered.set_index(['ticker', final_signals_unfiltered.index.rename('date')])
-                elif not grouping_level: # Single ticker already assigned above
-                     pass
-                else: # No successful signals
-                    logger.warning("No signals generated for any ticker after RM application.")
-                    return pd.DataFrame()
-
-
-                # --- Step 3: Filter Final Results to Original Date Range ---
-                original_start_dt = pd.to_datetime(start_date)
-                original_end_dt = pd.to_datetime(end_date)
-
-                if final_signals_unfiltered.empty:
-                    logger.warning("Final signals DataFrame is empty before date filtering.")
-                    return pd.DataFrame()
-
-                logger.debug(f"Filtering final results from {original_start_dt} to {original_end_dt}. Input shape: {final_signals_unfiltered.shape}")
-                if isinstance(final_signals_unfiltered.index, pd.MultiIndex):
-                     date_level_values = final_signals_unfiltered.index.get_level_values('date')
-                     mask = (date_level_values >= original_start_dt) & (date_level_values <= original_end_dt)
-                     final_signals = final_signals_unfiltered.loc[mask] # Use .loc for potential performance benefit
-                elif isinstance(final_signals_unfiltered.index, pd.DatetimeIndex): # Single ticker case
-                     final_signals = final_signals_unfiltered.loc[original_start_dt:original_end_dt]
-                else:
-                     logger.warning("Could not filter final signals by original date range due to unexpected index.")
-                     final_signals = final_signals_unfiltered
-
-                if final_signals.empty:
-                     logger.warning(f"Final signals DataFrame is empty AFTER filtering for dates {start_date} to {end_date}.")
-
-                logger.debug(f"Returning final signals. Shape: {final_signals.shape}")
-                return final_signals
+            if final_signals.empty:
+                logger.warning(f"Final signals DataFrame is empty AFTER filtering for dates {start_date} to {end_date}.")
+            return final_signals
 
         except DataRetrievalError as dre:
-             logger.error(f"Data retrieval error for {ticker}: {dre}")
-             return pd.DataFrame()
+            logger.error(f"Data retrieval error for {ticker}: {dre}")
+            return pd.DataFrame(index=empty_index)
         except ValueError as ve:
-             logger.error(f"Configuration or calculation error for SMA strategy: {ve}", exc_info=True)
-             return pd.DataFrame()
+            logger.error(f"Configuration or calculation error for SMA strategy: {ve}", exc_info=True)
+            return pd.DataFrame(index=empty_index)
         except Exception as e:
             logger.error(f"Unexpected error generating signals for {ticker}: {e}", exc_info=True)
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
 
     def _calculate_smas_and_signals_vectorized(self, df: pd.DataFrame) -> pd.DataFrame:

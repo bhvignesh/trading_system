@@ -5,7 +5,7 @@ import numpy as np
 import logging
 from typing import Dict, Optional, Tuple, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
 
@@ -117,54 +117,46 @@ class StochasticStrategy(BaseStrategy):
             pd.DataFrame: Processed DataFrame(s) containing 'close', 'high', 'low', 'signal',
                           'strength', 'return', 'cumulative_return', and 'exit_type' columns.
         """
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
         try:
-            # Ensure enough data points: need at least k_period + d_period - 1 records.
-            min_data_points = self.k_period + self.d_period - 1
+            tickers_list = normalize_tickers(ticker)
+            if not tickers_list:
+                return pd.DataFrame(index=empty_index)
 
-            # Retrieve historical price data using the base class method.
+            min_data_points = self.k_period + self.d_period - 1
             prices = self.price_repo.get_historical_prices(
-                ticker,
+                tickers_list,
                 from_date=start_date,
                 to_date=end_date,
-                lookback=min_data_points if latest_only else None
+                lookback=min_data_points if latest_only else None,
             )
-            
-            # Process multi-ticker data if ticker is a list.
-            if isinstance(ticker, list):
-                # prices has a MultiIndex of (ticker, date)
-                grouped_results = []
-                for tck, group in prices.groupby(level=0):
-                    group = group.droplevel(0)  # Work on a DataFrame indexed solely by date.
-                    if not self._validate_data(group, min_data_points):
-                        self.logger.warning("Insufficient data for ticker: %s", tck)
-                        continue
-                    df_ind = self._calculate_indicators(group)
-                    signals, strengths = self._generate_vectorized_signals(df_ind, initial_position)
-                    result = self._apply_risk_management(df_ind, signals, strengths, initial_position, latest_only)
-                    result["ticker"] = tck
-                    # Restore a multi-index: (ticker, date)
-                    result.set_index("ticker", append=True, inplace=True)
-                    grouped_results.append(result)
-                if not grouped_results:
-                    return pd.DataFrame()
-                final_result = pd.concat(grouped_results)
-                final_result = final_result.reorder_levels(['ticker', 'date'])
-                # If forecasting only, return the last row per ticker.
-                if latest_only:
-                    final_result = final_result.groupby(level=0).tail(1)
-                return final_result
-            else:
-                # Process a single ticker.
-                if not self._validate_data(prices, min_data_points):
-                    self.logger.warning("Insufficient data for ticker: %s", ticker)
-                    return pd.DataFrame()
-                df_ind = self._calculate_indicators(prices)
+            if prices.empty:
+                return pd.DataFrame(index=empty_index)
+
+            grouped_results = []
+            processed_keys = []
+            for tck, group in prices.groupby(level='ticker', sort=False):
+                group_dt = group.droplevel('ticker')
+                if not self._validate_data(group_dt, min_data_points):
+                    self.logger.warning("Insufficient data for ticker: %s", tck)
+                    continue
+                df_ind = self._calculate_indicators(group_dt)
                 signals, strengths = self._generate_vectorized_signals(df_ind, initial_position)
-                return self._apply_risk_management(df_ind, signals, strengths, initial_position, latest_only)
-                
+                result = self._apply_risk_management(df_ind, signals, strengths, initial_position, latest_only)
+                grouped_results.append(result)
+                processed_keys.append(tck)
+
+            if not grouped_results:
+                return pd.DataFrame(index=empty_index)
+
+            final_result = pd.concat(grouped_results, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            if latest_only:
+                final_result = final_result.groupby(level='ticker', group_keys=False).tail(1)
+            return final_result
+
         except Exception as e:
             self.logger.error(f"Error processing {ticker}: {str(e)}", exc_info=True)
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
     def _calculate_indicators(self, prices: pd.DataFrame) -> pd.DataFrame:
         """

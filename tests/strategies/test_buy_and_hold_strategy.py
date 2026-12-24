@@ -1,8 +1,4 @@
-"""Unit tests for BuyAndHoldStrategy using a fake PriceRepository.
-
-Notice there is NO SQLite database, NO DatabaseConfig, and NO engine cleanup
-needed here — this is the testing payoff of Dependency Injection.
-"""
+"""Unit tests for BuyAndHoldStrategy using a uniform MultiIndex PriceRepository."""
 
 import pandas as pd
 import pytest
@@ -11,7 +7,7 @@ from src.strategies.buy_and_hold_baseline import BuyAndHoldStrategy
 
 
 class _FakePriceRepository:
-    """Minimal stand-in implementing the PriceRepository method we use."""
+    """Minimal stand-in that always returns MultiIndex(['ticker', 'date'])."""
 
     def __init__(self, data: pd.DataFrame) -> None:
         self._data = data
@@ -26,6 +22,7 @@ class _FakePriceRepository:
         to_date=None,
         columns=None,
     ) -> pd.DataFrame:
+        assert isinstance(tickers, list), "Strategies should always pass a normalized list"
         self.last_call = {
             "tickers": tickers,
             "lookback": lookback,
@@ -35,23 +32,10 @@ class _FakePriceRepository:
         return self._data.copy()
 
 
-def _make_single_ticker_prices() -> pd.DataFrame:
-    dates = pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"])
-    return pd.DataFrame(
-        {
-            "open": [100.0, 102.0, 104.0],
-            "high": [103.0, 105.0, 106.0],
-            "low": [99.0, 101.0, 103.0],
-            "close": [102.0, 104.0, 105.0],
-            "volume": [1000, 1100, 1200],
-        },
-        index=pd.DatetimeIndex(dates, name="date"),
-    )
-
-
-def _make_multi_ticker_prices() -> pd.DataFrame:
+def _make_prices(tickers) -> pd.DataFrame:
     rows = []
-    for ticker, base in [("AAA.NS", 100.0), ("BBB.NS", 200.0)]:
+    for idx, ticker in enumerate(tickers):
+        base = 100.0 * (idx + 1)
         for offset, date_str in enumerate(["2024-01-01", "2024-01-02", "2024-01-03"]):
             rows.append(
                 {
@@ -67,39 +51,56 @@ def _make_multi_ticker_prices() -> pd.DataFrame:
     return pd.DataFrame(rows).set_index(["ticker", "date"]).sort_index()
 
 
-def test_single_ticker_signals_without_database():
-    repo = _FakePriceRepository(_make_single_ticker_prices())
+def test_single_string_and_single_list_return_identical_multiindex():
+    repo = _FakePriceRepository(_make_prices(["AAA.NS"]))
     strat = BuyAndHoldStrategy(price_repo=repo, params={"data_lookback": 3})
 
-    result = strat.generate_signals("AAA.NS")
+    from_str = strat.generate_signals("AAA.NS")
+    assert repo.last_call["tickers"] == ["AAA.NS"]
+
+    from_list = strat.generate_signals(["AAA.NS"])
+    assert repo.last_call["tickers"] == ["AAA.NS"]
 
     assert not hasattr(strat, "db_engine")
-    assert repo.last_call["tickers"] == "AAA.NS"
-    assert repo.last_call["lookback"] == 3
-    assert list(result["signal"]) == [1, 1, 1]
-    assert list(result["signal_strength"]) == [1.0, 0.0, 0.0]
-    assert "position" in result.columns
-    assert "cumulative_return" in result.columns
+    assert isinstance(from_str.index, pd.MultiIndex)
+    assert list(from_str.index.names) == ["ticker", "date"]
+    pd.testing.assert_frame_equal(from_str, from_list)
+    assert list(from_str["signal"]) == [1, 1, 1]
+    assert list(from_str["signal_strength"]) == [1.0, 0.0, 0.0]
 
 
 def test_multi_ticker_signals_and_latest_only():
-    repo = _FakePriceRepository(_make_multi_ticker_prices())
+    repo = _FakePriceRepository(_make_prices(["AAA.NS", "BBB.NS"]))
     strat = BuyAndHoldStrategy(price_repo=repo)
 
     result = strat.generate_signals(["AAA.NS", "BBB.NS"], latest_only=True)
 
     assert isinstance(result.index, pd.MultiIndex)
-    assert len(result) == 2  # One final row per ticker
+    assert list(result.index.names) == ["ticker", "date"]
+    assert len(result) == 2
     assert repo.last_call["lookback"] == 1
 
 
-def test_empty_prices_returns_expected_empty_columns():
+def test_empty_ticker_list_skips_repo_and_returns_multiindex():
+    repo = _FakePriceRepository(_make_prices(["AAA.NS"]))
+    strat = BuyAndHoldStrategy(price_repo=repo)
+
+    result = strat.generate_signals([])
+
+    assert result.empty
+    assert isinstance(result.index, pd.MultiIndex)
+    assert list(result.index.names) == ["ticker", "date"]
+    assert repo.last_call is None
+
+
+def test_empty_prices_returns_expected_empty_multiindex():
     repo = _FakePriceRepository(pd.DataFrame())
     strat = BuyAndHoldStrategy(price_repo=repo)
 
     result = strat.generate_signals("EMPTY.NS")
 
     assert result.empty
+    assert isinstance(result.index, pd.MultiIndex)
     assert "signal" in result.columns
     assert "position" in result.columns
 

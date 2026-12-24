@@ -50,7 +50,7 @@ except ImportError:
     HAS_SLIDING = False
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -1058,104 +1058,81 @@ class GarchXStrategyStrategy(BaseStrategy):
         initial_position: int = 0,
         latest_only: bool = False,
     ) -> pd.DataFrame:
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
         try:
+            tickers_list = normalize_tickers(ticker)
+            if not tickers_list:
+                return pd.DataFrame(index=empty_index)
+
             if self.mode not in ["train", "forecast"]:
                 raise ValueError(f"Invalid mode: {self.mode}")
 
             self.logger.info(f"Running in {self.mode} mode")
-
             lookback_buffer = max(self.forecast_lookback, self.forecast_horizon) + 50
 
             if start_date and end_date:
                 data = self.price_repo.get_historical_prices(
-                    ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer
+                    tickers_list, from_date=start_date, to_date=end_date, lookback=lookback_buffer
                 )
             else:
-                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
+                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_buffer)
 
             if data.empty:
-                self.logger.warning(f"No data retrieved for {ticker}")
-                return pd.DataFrame()
+                self.logger.warning(f"No data retrieved for {tickers_list}")
+                return pd.DataFrame(index=empty_index)
 
             data = data.sort_index()
+            available_tickers = data.index.get_level_values(0)
+            all_signals = []
+            all_keys = []
 
-            if isinstance(ticker, list):
-                all_signals = []
+            for batch_start in range(0, len(tickers_list), self.batch_size):
+                batch_tickers = tickers_list[batch_start : batch_start + self.batch_size]
+                for ticker_name in batch_tickers:
+                    if ticker_name not in available_tickers:
+                        continue
+                    group = data.loc[ticker_name]
+                    if not self._validate_price_data(group):
+                        self.logger.warning(f"Invalid data for {ticker_name}")
+                        continue
+                    if self.mode == "forecast" and self._load_ticker_model_optimized(ticker_name) is None:
+                        self.logger.warning(f"No model for {ticker_name}")
+                        continue
+                    if not self._validate_data(group, min_records=self.forecast_lookback):
+                        continue
 
-                for batch_start in range(0, len(ticker), self.batch_size):
-                    batch_end = min(batch_start + self.batch_size, len(ticker))
-                    batch_tickers = ticker[batch_start:batch_end]
+                    sig = self._calculate_signals_single_robust(group, latest_only, ticker_name)
+                    if sig.empty:
+                        continue
+                    sig = self.risk_manager.apply(sig, initial_position)
+                    # Compute daily/strategy returns per ticker so rows never bleed across tickers
+                    sig['daily_return'] = sig['close'].pct_change().fillna(0)
+                    sig['strategy_return'] = sig['daily_return'] * sig['position'].shift(1).fillna(0)
+                    sig.rename(
+                        columns={
+                            'return': 'rm_strategy_return',
+                            'cumulative_return': 'rm_cumulative_return',
+                            'exit_type': 'rm_action',
+                        },
+                        inplace=True,
+                    )
+                    all_signals.append(sig)
+                    all_keys.append(ticker_name)
 
-                    signals_list = []
-                    for ticker_name in batch_tickers:
-                        if ticker_name in data.index.get_level_values(0):
-                            group = data.loc[ticker_name]
+                if batch_start % (self.batch_size * 5) == 0:
+                    gc.collect()
 
-                            if not self._validate_price_data(group):
-                                self.logger.warning(f"Invalid data for {ticker_name}")
-                                continue
+            if not all_signals:
+                return pd.DataFrame(index=empty_index)
 
-                            if self.mode == "forecast":
-                                model_data = self._load_ticker_model_optimized(ticker_name)
-                                if model_data is None:
-                                    self.logger.warning(f"No model for {ticker_name}")
-                                    continue
-
-                            signals = self._calculate_signals_single_robust(
-                                group, latest_only, ticker_name
-                            )
-                            if not signals.empty:
-                                signals_list.append(signals)
-
-                    if signals_list:
-                        batch_signals = pd.concat(signals_list)
-                        all_signals.append(batch_signals)
-
-                    if batch_start % (self.batch_size * 5) == 0:
-                        gc.collect()
-
-                if not all_signals:
-                    return pd.DataFrame()
-
-                signals = pd.concat(all_signals)
-                if latest_only:
-                    signals = signals.groupby('ticker').tail(1)
-
-            else:
-                if not self._validate_price_data(data):
-                    self.logger.warning(f"Invalid data for {ticker}")
-                    return pd.DataFrame()
-
-                if self.mode == "forecast":
-                    model_data = self._load_ticker_model_optimized(ticker)
-                    if model_data is None:
-                        self.logger.warning(f"No model for {ticker}")
-                        return pd.DataFrame()
-
-                if not self._validate_data(data, min_records=self.forecast_lookback):
-                    return pd.DataFrame()
-
-                signals = self._calculate_signals_single_robust(data, latest_only, ticker)
-
-            if signals.empty:
-                return pd.DataFrame()
-
-            signals = self.risk_manager.apply(signals, initial_position)
-
-            signals['daily_return'] = signals['close'].pct_change().fillna(0)
-            signals['strategy_return'] = signals['daily_return'] * signals['position'].shift(1).fillna(0)
-            signals.rename(
-                columns={'return': 'rm_strategy_return',
-                         'cumulative_return': 'rm_cumulative_return',
-                         'exit_type': 'rm_action'},
-                inplace=True,
-            )
-
+            signals = pd.concat(all_signals, keys=all_keys, names=['ticker', 'date']).sort_index()
+            if latest_only:
+                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
             return signals
 
         except Exception as e:
             self.logger.error(f"Error generating signals: {str(e)}")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
     @timer_decorator
     def _calculate_signals_single_robust(

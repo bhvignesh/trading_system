@@ -7,7 +7,7 @@ from typing import Dict, Optional, List, Tuple, Union, Any
 import logging
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -140,19 +140,21 @@ class CupAndHandleStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: DataFrame with signals, prices, and risk management outputs.
         """
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         if initial_position not in [0, 1]:
             self.logger.warning("Initial position must be 0 or 1 for long-only strategy. Setting to 0.")
             initial_position = 0
 
-        # Calculate required lookback with buffer
-        required_lookback = (int(self.params['max_cup_duration']) + 
-                           int(self.params['max_handle_duration']) + 
-                           int(self.params['extrema_order']) + 20)
+        required_lookback = (int(self.params['max_cup_duration']) +
+                             int(self.params['max_handle_duration']) +
+                             int(self.params['extrema_order']) + 20)
 
-        # Handle date parameters
         effective_start = None
         lookback_for_latest = None
-
         if latest_only:
             lookback_for_latest = required_lookback
         elif start_date:
@@ -162,43 +164,30 @@ class CupAndHandleStrategy(BaseStrategy):
                 effective_start = effective_start_dt.strftime('%Y-%m-%d')
             except ValueError:
                 self.logger.error(f"Invalid start_date format: {start_date}")
-                return pd.DataFrame()
+                return pd.DataFrame(index=empty_index)
 
-        # Fetch historical data
-        self.logger.info(f"Fetching price data for {ticker}...")
+        self.logger.info(f"Fetching price data for {tickers_list}...")
         try:
             price_data = self.price_repo.get_historical_prices(
-                tickers=ticker,
+                tickers=tickers_list,
                 from_date=effective_start,
                 to_date=end_date,
-                lookback=lookback_for_latest
+                lookback=lookback_for_latest,
             )
         except DataRetrievalError as e:
-            self.logger.error(f"Data retrieval error for {ticker}: {e}")
-            return pd.DataFrame()
+            self.logger.error(f"Data retrieval error for {tickers_list}: {e}")
+            return pd.DataFrame(index=empty_index)
         except Exception as e:
-            self.logger.error(f"Unexpected error fetching data for {ticker}: {e}")
-            return pd.DataFrame()
+            self.logger.error(f"Unexpected error fetching data for {tickers_list}: {e}")
+            return pd.DataFrame(index=empty_index)
 
         if price_data.empty:
-            self.logger.warning(f"No price data retrieved for {ticker}")
-            return pd.DataFrame()
+            self.logger.warning(f"No price data retrieved for {tickers_list}")
+            return pd.DataFrame(index=empty_index)
 
-        # Standardize data structure for processing
-        is_multi_ticker = isinstance(ticker, list)
-        
-        # Ensure consistent MultiIndex structure
-        if not isinstance(price_data.index, pd.MultiIndex):
-            # Convert to MultiIndex for consistent processing
-            ticker_name = ticker if isinstance(ticker, str) else ticker[0]
-            price_data['ticker'] = ticker_name
-            price_data.index = pd.to_datetime(price_data.index)
-            price_data = price_data.set_index(['ticker', price_data.index])
-            price_data.index.names = ['ticker', 'date']
-        else:
-            # Ensure date level is DatetimeIndex
-            price_data.index = price_data.index.set_levels(
-                pd.to_datetime(price_data.index.levels[1]), level=1)
+        price_data.index = price_data.index.set_levels(
+            pd.to_datetime(price_data.index.levels[1]), level=1
+        )
 
         self.logger.info("Generating optimized C&H signals...")
 

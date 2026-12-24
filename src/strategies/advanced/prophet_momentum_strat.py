@@ -766,129 +766,89 @@ class ProphetMomentumStrategy(BaseStrategy):
             self.logger.error("No historical data found for the specified tickers and date range.")
             return pd.DataFrame()
 
-        results_list = []
-        backtest_dates = pd.date_range(start=start_date, end=end_date, freq='B') # Business days
-
-        # Determine retraining dates based on frequency
         retrain_freq = self.params.get('retrain_frequency')
-        retrain_dates = set()
-        if retrain_freq and retrain_freq != 'None':
-            # Generate dates based on frequency within the backtest range
-            retrain_schedule = pd.date_range(start=start_date, end=end_date, freq=f'{retrain_freq}S') # Start of period
-            retrain_dates = set(retrain_schedule.normalize())
+        period_freq_map = {'A': 'Y', 'Y': 'Y', 'Q': 'Q', 'M': 'M', 'W': 'W', 'D': 'D'}
+        retrain_period_freq = (
+            period_freq_map.get(str(retrain_freq).upper())
+            if retrain_freq and retrain_freq != 'None'
+            else None
+        )
+        start_ts = pd.to_datetime(start_date)
+        end_ts = pd.to_datetime(end_date)
 
-
-        # Dictionary to hold the current model for each ticker
-        ticker_models: Dict[str, Optional[Prophet]] = {ticker: None for ticker in tickers}
-        # Dictionary to hold the last signal generation date for each ticker to avoid redundant calculations
-        last_signal_date: Dict[str, Optional[pd.Timestamp]] = {ticker: None for ticker in tickers}
-
-
-        # Prepare data structure for parallel processing
-        tasks = []
-        for date in backtest_dates:
-             for ticker in tickers:
-                 # Check if data exists for this ticker/date combination
-                 if isinstance(all_data.index, pd.MultiIndex):
-                     if (ticker, date) not in all_data.index:
-                          continue # Skip if no price data for this business day
-                 elif date not in all_data.index: # Single ticker case
-                     continue
-
-
-                 # Determine if retraining is needed
-                 needs_retrain = False
-                 if retrain_freq and date.normalize() in retrain_dates:
-                      needs_retrain = True
-
-
-                 # Prepare task data
-                 tasks.append({
-                     'ticker': ticker,
-                     'date': date,
-                     'needs_retrain': needs_retrain
-                 })
-
-
-        # Function to process a single task (ticker-date)
-        def process_task(task_info):
-            ticker = task_info['ticker']
-            current_date = task_info['date']
-            needs_retrain = task_info['needs_retrain']
-
-            # Avoid reprocessing if signal already generated for this date (can happen with 'B' freq)
-            if last_signal_date.get(ticker) == current_date:
-                 return None
-
-
-            # Get historical data up to *before* current_date for training/prediction
-            hist_end_date = current_date - pd.Timedelta(days=1)
-            lookback_start = hist_end_date - pd.DateOffset(years=self.params['lookback_years'])
-
+        def run_single_ticker(ticker: str) -> List[Dict[str, Any]]:
+            """Process one ticker strictly chronologically to prevent races & lookahead."""
             if isinstance(all_data.index, pd.MultiIndex):
-                 ticker_data = all_data.loc[ticker]
+                if ticker not in all_data.index.get_level_values('ticker'):
+                    return []
+                ticker_data = all_data.xs(ticker, level='ticker').sort_index()
             else:
-                 ticker_data = all_data
+                ticker_data = all_data.sort_index()
 
+            ticker_dates = ticker_data.index[
+                (ticker_data.index >= start_ts) & (ticker_data.index <= end_ts)
+            ]
+            ticker_results: List[Dict[str, Any]] = []
+            current_model: Optional[Prophet] = None
+            last_retrain_period = None
 
-            df_hist_full = ticker_data[(ticker_data.index >= lookback_start) & (ticker_data.index <= hist_end_date)]
+            for current_date in ticker_dates:
+                hist_end_date = current_date - pd.Timedelta(days=1)
+                lookback_start = hist_end_date - pd.DateOffset(years=self.params['lookback_years'])
+                df_hist_full = ticker_data[
+                    (ticker_data.index >= lookback_start) & (ticker_data.index <= hist_end_date)
+                ]
 
+                if df_hist_full.empty or len(df_hist_full) < 252:
+                    self.logger.debug(
+                        f"Skipping {ticker} on {current_date}: Insufficient historical data ({len(df_hist_full)} days)"
+                    )
+                    continue
 
-            if df_hist_full.empty or len(df_hist_full) < 252: # Min ~1 year data
-                 self.logger.debug(f"Skipping {ticker} on {current_date}: Insufficient historical data ({len(df_hist_full)} days)")
-                 return None
+                df_prophet_hist = self._prepare_data_for_prophet(df_hist_full)
 
+                current_period = (
+                    current_date.to_period(retrain_period_freq)
+                    if retrain_period_freq is not None
+                    else None
+                )
+                needs_retrain = (
+                    current_model is None
+                    or (current_period is not None and current_period != last_retrain_period)
+                )
 
-            df_prophet_hist = self._prepare_data_for_prophet(df_hist_full)
+                if needs_retrain:
+                    self.logger.debug(f"Training/Retraining Prophet for {ticker} on {current_date}")
+                    current_model = self._train_prophet_model(ticker, df_prophet_hist)
+                    last_retrain_period = current_period
+                    if current_model is None:
+                        self.logger.warning(
+                            f"Training failed for {ticker} on {current_date}, cannot generate signal."
+                        )
+                        continue
 
-            current_model = ticker_models.get(ticker)
+                signal_result = self._generate_signal_for_date(
+                    ticker, current_date, df_prophet_hist, current_model
+                )
+                if signal_result:
+                    price_info = ticker_data.loc[current_date]
+                    signal_result['open'] = price_info['open']
+                    signal_result['high'] = price_info['high']
+                    signal_result['low'] = price_info['low']
+                    signal_result['close'] = price_info['close']
+                    signal_result['volume'] = price_info['volume']
+                    ticker_results.append(signal_result)
 
-            # Retrain if needed or if no model exists yet
-            if needs_retrain or current_model is None:
-                 self.logger.debug(f"Training/Retraining Prophet for {ticker} on {current_date}")
-                 current_model = self._train_prophet_model(ticker, df_prophet_hist)
-                 ticker_models[ticker] = current_model # Update shared model dictionary
-                 if current_model is None:
-                      self.logger.warning(f"Training failed for {ticker} on {current_date}, cannot generate signal.")
-                      return None
+            return ticker_results
 
+        # Parallelize ACROSS tickers (never across dates of the same ticker).
+        if len(tickers) > 1 and self.max_workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+                per_ticker_results = list(executor.map(run_single_ticker, tickers))
+        else:
+            per_ticker_results = [run_single_ticker(t) for t in tickers]
 
-            # Generate signal using the current model and historical data
-            signal_result = self._generate_signal_for_date(ticker, current_date, df_prophet_hist, current_model)
-
-            last_signal_date[ticker] = current_date # Mark as processed
-
-
-            # Add original price data for the signal date for RiskManager input
-            if signal_result:
-                 try:
-                     price_info_signal_date = ticker_data.loc[current_date]
-                     signal_result['open'] = price_info_signal_date['open']
-                     signal_result['high'] = price_info_signal_date['high']
-                     signal_result['low'] = price_info_signal_date['low']
-                     signal_result['close'] = price_info_signal_date['close']
-                     signal_result['volume'] = price_info_signal_date['volume']
-                     return signal_result
-                 except KeyError:
-                      self.logger.warning(f"Could not find price data for {ticker} on signal date {current_date}. Signal might be inaccurate.")
-                      # Fallback using the previous day's close? Or discard? Discard for now.
-                      return None
-            else:
-                 return None
-
-
-        # Run tasks in parallel
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-             # Use tqdm for progress bar if installed
-             if 'tqdm' in globals():
-                 futures = [executor.submit(process_task, task) for task in tasks]
-                 results_gen = [future.result() for future in tqdm(concurrent.futures.as_completed(futures), total=len(tasks), desc="Backtesting")]
-             else:
-                  results_gen = list(executor.map(process_task, tasks)) # Simpler execution without progress
-
-
-        # Filter out None results and empty dicts
-        results_list = [res for res in results_gen if res]
+        results_list = [res for ticker_res in per_ticker_results for res in ticker_res]
 
         if not results_list:
             self.logger.warning("Backtest generated no valid signals.")

@@ -169,9 +169,10 @@ class PiotroskiFScoreStrategy(BaseStrategy):
         else:
             combined = combined.ffill()
 
-        # Select only the required combined financial columns.
+        # Select only the required combined financial columns and coerce SQLite
+        # TEXT/object values to numeric so arithmetic never fails with str * float.
         required_cols = self._get_required_columns()
-        combined = combined[required_cols]
+        combined = combined[required_cols].apply(pd.to_numeric, errors='coerce')
         return combined
 
     def _get_required_columns(self) -> list:

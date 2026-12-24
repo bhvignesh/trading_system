@@ -5,9 +5,10 @@ import numpy as np
 import logging
 from typing import Dict, Optional, Union, List
 
-from src.strategies.base_strat import BaseStrategy # Assuming BaseStrategy is in this path
-# from src.database.config import DatabaseConfig # Only if you were to run this standalone for testing
-from src.strategies.risk_management import RiskManager # Assuming RiskManager is in this path
+from src.data import PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
+from src.strategies.risk_management import RiskManager
 
 class BuyAndHoldStrategy(BaseStrategy):
     """
@@ -37,17 +38,32 @@ class BuyAndHoldStrategy(BaseStrategy):
           - 'exit_type': Reason for exit (if any, via RiskManager).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the BuyAndHoldStrategy.
 
+        Preferred usage (Step 5+):
+            BuyAndHoldStrategy(price_repo=repo, params=params)
+
+        Legacy usage (kept until Step 7 updates StrategyOptimizer):
+            BuyAndHoldStrategy(db_config, params)
+
         Args:
-            db_config: A database configuration object.
+            db_config (DatabaseConfig, optional): Legacy database configuration.
             params (dict, optional): Strategy-specific parameters.
                                      Mainly used for RiskManager configuration
-                                     and 'data_lookback' from BaseStrategy.
+                                     and 'data_lookback'.
+            price_repo (PriceRepository, optional): Injected price data repository.
         """
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger.info("BuyAndHoldStrategy initialized with parameters: %s", self.params)
 
         # Initialize RiskManager with parameters from strategy params or defaults
@@ -135,9 +151,9 @@ class BuyAndHoldStrategy(BaseStrategy):
              'position', 'return', 'cumulative_return', 'exit_type'] # from RiskManager
         )))
 
-        # Retrieve historical price data using BaseStrategy method
-        # The 'lookback' argument to get_historical_prices is used if from_date/to_date are None.
-        df_prices = self.get_historical_prices(
+        # Retrieve historical price data directly from the injected PriceRepository.
+        # The 'lookback' argument is used when from_date/to_date are None.
+        df_prices = self.price_repo.get_historical_prices(
             tickers=ticker,
             lookback=effective_lookback_for_retrieval if not (start_date or end_date) else None,
             from_date=start_date,

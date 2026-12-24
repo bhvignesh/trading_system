@@ -9,7 +9,7 @@ notebooks/old/
 test_trading_system.db
 src/data/trading_system.db
 src/data/trading_system.db-journal
-data/
+/data/
 mlruns/
 cache_dir/
 hyperopt_cache/

@@ -23,7 +23,7 @@ import pandas as pd
 import statsmodels.api as sm
 from statsmodels.tsa.stattools import adfuller, coint
 from statsmodels.tsa.vector_ar.vecm import coint_johansen
-from statsmodels.stats.diagnostic import breaks_cusumolsb
+from statsmodels.stats.diagnostic import breaks_cusumolsresid
 from itertools import combinations
 from typing import List, Dict, Tuple, Optional, Union, Any
 import logging
@@ -242,7 +242,7 @@ class PairsTradingStrategy(BaseStrategy):
         Returns:
             bool: True if a structural break is detected; otherwise, False.
         """
-        test_result = breaks_cusumolsb(spread)
+        test_result = breaks_cusumolsresid(spread)
         if test_result[1] < 0.05:
             self.logger.warning("Structural break detected in spread")
             return True

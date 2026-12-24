@@ -155,9 +155,9 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
                 self.logger.warning("Incomplete financial statements for tickers: %s", tickers)
                 return pd.DataFrame()
 
-            # Prepare dataframes by resetting index (if they are MultiIndexed by 'ticker' and 'date').
+            # Prepare dataframes by resetting index so 'ticker' and 'date' are columns.
             for df in [bs, inc, cf]:
-                if isinstance(df.index, pd.MultiIndex):
+                if 'ticker' not in df.columns or 'date' not in df.columns:
                     df.reset_index(inplace=True)
 
             # Select only required columns from the financial statements.
@@ -192,6 +192,8 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
             # If company_info was retrieved as a series for a single ticker, convert it to DataFrame.
             if isinstance(comp_info, pd.Series):
                 comp_info = comp_info.to_frame().T
+            elif not comp_info.empty and 'ticker' not in comp_info.columns:
+                comp_info = comp_info.reset_index()
             if not comp_info.empty and 'heldpercentinsiders' in comp_info.columns:
                 # Keep only the required column.
                 insider = comp_info[['ticker', 'heldpercentinsiders']].copy()
@@ -209,12 +211,11 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
                 self.logger.warning("Historical price data retrieval failed.")
                 return pd.DataFrame()
 
-            # Merge the price data with the fundamentals.
-            # The merge is performed as of (backward fill) the financial statement date.
-            merged.sort_values(['ticker', 'date'], inplace=True)
-            price_data.sort_values(['ticker', 'date'], inplace=True)
+            # Merge the price data with the fundamentals (sort by date first for merge_asof).
+            merged.sort_values(['date', 'ticker'], inplace=True)
+            price_data.sort_values(['date', 'ticker'], inplace=True)
             aligned = pd.merge_asof(
-                merged.sort_values('date'),
+                merged,
                 price_data[['ticker', 'date', 'close']],
                 on='date',
                 by='ticker',

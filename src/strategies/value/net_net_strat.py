@@ -144,13 +144,11 @@ class NetNetStrategy(BaseStrategy):
                 self.logger.warning("Balance sheet data is empty for tickers: %s", tickers)
                 return pd.DataFrame()
 
-            # Reset the index if the DataFrame has a MultiIndex (e.g., from ticker/date)
-            if isinstance(bs_df.index, pd.MultiIndex):
+            # Ensure 'ticker' and 'date' are explicit columns for both single- and multi-ticker indexes.
+            if 'ticker' not in bs_df.columns or 'date' not in bs_df.columns:
                 bs_df = bs_df.reset_index()
-            else:
-                # Ensure there is a 'ticker' column for consistency.
-                if 'ticker' not in bs_df.columns:
-                    bs_df['ticker'] = tickers if isinstance(tickers, str) else np.nan
+            if 'ticker' not in bs_df.columns:
+                bs_df['ticker'] = tickers if isinstance(tickers, str) else np.nan
 
             # Ensure the 'date' column is in datetime format.
             bs_df['date'] = pd.to_datetime(bs_df['date'])
@@ -172,19 +170,18 @@ class NetNetStrategy(BaseStrategy):
                 self.logger.warning("Historical price data is empty for tickers: %s", tickers)
                 return pd.DataFrame()
 
-            # Reset the index for price data if necessary.
-            if isinstance(price_df.index, pd.MultiIndex):
+            # Ensure 'ticker' and 'date' are explicit columns for price data.
+            if 'ticker' not in price_df.columns or 'date' not in price_df.columns:
                 price_df = price_df.reset_index()
-            else:
-                if 'ticker' not in price_df.columns:
-                    price_df['ticker'] = tickers if isinstance(tickers, str) else tickers[0]
+            if 'ticker' not in price_df.columns:
+                price_df['ticker'] = tickers if isinstance(tickers, str) else tickers[0]
 
             # Ensure price 'date' column is in datetime format.
             price_df['date'] = pd.to_datetime(price_df['date'])
 
-            # Step 4: Align financial statement dates with closing prices.
-            bs_df.sort_values(by=['ticker', 'date'], inplace=True)
-            price_df.sort_values(by=['ticker', 'date'], inplace=True)
+            # Step 4: Align financial statement dates with closing prices (sort by date first for merge_asof).
+            bs_df.sort_values(by=['date', 'ticker'], inplace=True)
+            price_df.sort_values(by=['date', 'ticker'], inplace=True)
 
             aligned_df = pd.merge_asof(
                 bs_df,

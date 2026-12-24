@@ -198,7 +198,7 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
         """
         # Ensure each DataFrame has explicit 'ticker' and 'date' columns and convert 'date' to datetime.
         for df in [income_stmt, balance_sheet, cash_flow]:
-            if not isinstance(df.index, pd.MultiIndex):
+            if 'ticker' not in df.columns or 'date' not in df.columns:
                 df.reset_index(inplace=True)
             if 'ticker' not in df.columns or df['ticker'].isnull().all():
                 df['ticker'] = 'N/A'
@@ -261,9 +261,9 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
         price_df['date'] = pd.to_datetime(price_df['date'])
         merged_data['date'] = pd.to_datetime(merged_data['date'])
 
-        # Sort data for merge_asof to work correctly.
-        price_df.sort_values(['ticker', 'date'], inplace=True)
-        merged_data.sort_values(['ticker', 'date'], inplace=True)
+        # Sort by date first as required by merge_asof(on='date', by='ticker').
+        price_df.sort_values(['date', 'ticker'], inplace=True)
+        merged_data.sort_values(['date', 'ticker'], inplace=True)
 
         # Merge asof: for each financial statement date, find the latest available closing price.
         aligned = pd.merge_asof(

@@ -15,6 +15,23 @@ from src.data.exceptions import DataRetrievalError
 from src.data.executor import QueryExecutor
 
 VALID_STATEMENTS = frozenset({"balance_sheet", "income_statement", "cash_flow"})
+_FINANCIAL_METADATA_COLS = frozenset({"ticker", "date", "updated_at", "data_source"})
+
+
+def _coerce_numeric_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Coerce legacy SQLite VARCHAR financial columns to numeric float dtype.
+
+    Preserves metadata columns and genuinely textual columns whose non-null
+    values cannot be parsed as numbers.
+    """
+    for col in df.columns:
+        if col in _FINANCIAL_METADATA_COLS:
+            continue
+        if df[col].dtype == object:
+            converted = pd.to_numeric(df[col], errors="coerce")
+            if df[col].notna().sum() == 0 or converted.notna().any():
+                df[col] = converted
+    return df
 
 
 class FundamentalsRepository:
@@ -157,6 +174,7 @@ class FundamentalsRepository:
         df = self.executor.execute(query, params)
 
         if not df.empty:
+            df = _coerce_numeric_columns(df)
             df["date"] = pd.to_datetime(df["date"])
             if isinstance(tickers, list):
                 df = df.set_index(["ticker", "date"]).sort_index()

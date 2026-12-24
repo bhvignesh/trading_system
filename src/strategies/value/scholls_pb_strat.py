@@ -162,7 +162,7 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: Processed balance sheet DataFrame sorted by ticker and date.
         """
-        if not isinstance(bs.index, pd.MultiIndex):
+        if 'ticker' not in bs.columns or 'date' not in bs.columns:
             bs = bs.reset_index()
         if 'ticker' not in bs.columns:
             bs['ticker'] = 'N/A'
@@ -212,8 +212,8 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
             price_df.rename(columns={'Date': 'date'}, inplace=True)
         price_df['date'] = pd.to_datetime(price_df['date'])
 
-        price_df.sort_values(['ticker', 'date'], inplace=True)
-        fs_data.sort_values(['ticker', 'date'], inplace=True)
+        price_df.sort_values(['date', 'ticker'], inplace=True)
+        fs_data.sort_values(['date', 'ticker'], inplace=True)
 
         # Align the balance sheet dates with the most recent closing price.
         aligned = pd.merge_asof(

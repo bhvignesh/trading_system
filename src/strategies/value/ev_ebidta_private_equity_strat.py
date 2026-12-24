@@ -173,9 +173,9 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
                         'ordinary_shares_number', 'net_debt'].
         """
         # Ensure that 'ticker' and 'date' are columns (reset index if necessary).
-        if not isinstance(income_stmt.index, pd.MultiIndex):
+        if 'ticker' not in income_stmt.columns or 'date' not in income_stmt.columns:
             income_stmt = income_stmt.reset_index()
-        if not isinstance(balance_sheet.index, pd.MultiIndex):
+        if 'ticker' not in balance_sheet.columns or 'date' not in balance_sheet.columns:
             balance_sheet = balance_sheet.reset_index()
 
         # Select EBITDA measure from the income statement.
@@ -247,9 +247,9 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
         price_df['date'] = pd.to_datetime(price_df['date'])
         merged_data['date'] = pd.to_datetime(merged_data['date'])
 
-        # Sort both DataFrames by ticker and date.
-        price_df.sort_values(['ticker', 'date'], inplace=True)
-        merged_data.sort_values(['ticker', 'date'], inplace=True)
+        # Sort by date first as required by merge_asof(on='date', by='ticker').
+        price_df.sort_values(['date', 'ticker'], inplace=True)
+        merged_data.sort_values(['date', 'ticker'], inplace=True)
 
         # Align financial statement dates with the most recent available closing price (backward fill).
         aligned = pd.merge_asof(

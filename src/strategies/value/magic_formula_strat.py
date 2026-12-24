@@ -173,13 +173,19 @@ class MagicFormulaStrategy(BaseStrategy):
         # Retrieve cash flow statements; we will use 'end_cash_position' to fill missing cash data.
         cash_flow = self.fundamentals_repo.get_financials(tickers, 'cash_flow')
 
+        if income_stmt.empty or balance_sheet.empty:
+            return pd.DataFrame()
+
         # Merge income statement and balance sheet on reporting date
         merged_fp = income_stmt.merge(balance_sheet, left_index=True, right_index=True, how='inner')
 
         # If cash flow data is available, join and fill missing 'cash' values.
         if not cash_flow.empty and 'end_cash_position' in cash_flow.columns:
             merged_fp = merged_fp.join(cash_flow[['end_cash_position']], how='left')
-            merged_fp['cash'] = merged_fp['cash'].fillna(merged_fp['end_cash_position'])
+            if 'cash' in merged_fp.columns:
+                merged_fp['cash'] = merged_fp['cash'].fillna(merged_fp['end_cash_position'])
+            else:
+                merged_fp['cash'] = merged_fp['end_cash_position']
             merged_fp.drop(columns=['end_cash_position'], inplace=True)
 
         # For any missing required columns, attempt to use fallback data from company_info.
@@ -227,7 +233,7 @@ class MagicFormulaStrategy(BaseStrategy):
                 'short_term_debt': ['short_term_debt', 'current_debt'],
                 'long_term_debt': ['long_term_debt', 'noncurrent_debt'],
                 'cash': ['cash', 'cash_and_cash_equivalents'],
-                'shares_outstanding': ['shares_outstanding', 'common_stock_shares_outstanding']
+                'shares_outstanding': ['shares_outstanding', 'ordinary_shares_number', 'common_stock_shares_outstanding']
             },
             'cash_flow': {
                 'cash': ['end_cash_position']
@@ -270,8 +276,8 @@ class MagicFormulaStrategy(BaseStrategy):
         if isinstance(tickers, list):
             prices = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
             prices = prices.reset_index()
-            prices = prices.sort_values(by=['ticker', 'date'])
-            df = df.sort_values(by=['ticker', 'date'])
+            prices = prices.sort_values(by=['date', 'ticker'])
+            df = df.sort_values(by=['date', 'ticker'])
             # Use merge_asof to align each financial date with the nearest price (backward)
             merged = pd.merge_asof(df, prices, on='date', by='ticker', direction='backward')
         else:

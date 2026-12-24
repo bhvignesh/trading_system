@@ -164,15 +164,17 @@ class AcquirersMultipleStrategy(BaseStrategy):
             self.logger.warning(f"Missing balance sheet columns: {missing_balance}")
             return pd.DataFrame()
 
-        # Ensure the dataframes have a 'date' and 'ticker' column for merging.
+        # Always lift 'ticker'/'date' out of the index (works for both single and MultiIndex).
+        income_stmt = income_stmt.reset_index()
+        balance_sheet = balance_sheet.reset_index()
         for df in [income_stmt, balance_sheet]:
-            if not isinstance(df.index, pd.MultiIndex):
-                df.reset_index(inplace=True)
-            # If 'ticker' is missing, add a dummy ticker column.
             if 'ticker' not in df.columns or df['ticker'].isnull().all():
                 df['ticker'] = 'N/A'
-            # Ensure the 'date' column is datetime.
             df['date'] = pd.to_datetime(df['date'])
+
+        income_stmt[ebit_source] = pd.to_numeric(income_stmt[ebit_source], errors='coerce')
+        for col in required_balance_cols:
+            balance_sheet[col] = pd.to_numeric(balance_sheet[col], errors='coerce')
 
         # Merge the financial statements on 'ticker' and 'date'
         merged = pd.merge(
@@ -224,9 +226,9 @@ class AcquirersMultipleStrategy(BaseStrategy):
         price_df['date'] = pd.to_datetime(price_df['date'])
         merged_data['date'] = pd.to_datetime(merged_data['date'])
 
-        # Sort both dataframes for merge_asof to work properly.
-        price_df.sort_values(['ticker', 'date'], inplace=True)
-        merged_data.sort_values(['ticker', 'date'], inplace=True)
+        # pd.merge_asof requires sorting primarily by the 'on' key ('date').
+        price_df.sort_values(['date', 'ticker'], inplace=True)
+        merged_data.sort_values(['date', 'ticker'], inplace=True)
 
         # Use merge_asof to align financial statement dates with the most recent price.
         aligned = pd.merge_asof(

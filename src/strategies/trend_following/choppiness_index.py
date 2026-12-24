@@ -8,7 +8,7 @@ import numba  # Added for optimization
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 
 
@@ -126,55 +126,39 @@ class ChoppinessIndexStrategy(BaseStrategy):
         # For data retrieval, fetch a bit more (e.g., 2x) to ensure enough points after NaNs from shifts/rolling windows.
         data_retrieval_lookback = indicator_calc_lookback * 2
 
-        # Retrieve historical price data
-        raw_prices: pd.DataFrame
-        if isinstance(ticker, list):
-            if latest_only:
-                # For multi-ticker forecasting, fetch only 'data_retrieval_lookback' recent records per ticker
-                raw_prices = self.price_repo.get_historical_prices(
-                    tickers=ticker,
-                    lookback=data_retrieval_lookback
-                )
-            else:
-                # For multi-ticker backtesting, fetch data within the date range
-                raw_prices = self.price_repo.get_historical_prices(
-                    tickers=ticker,
-                    from_date=start_date,
-                    to_date=end_date
-                )
-            
-            if raw_prices.empty:
-                self.logger.error("No data retrieved for the given list of tickers.")
-                raise DataRetrievalError("No data retrieved for the given list of tickers.")
+        tickers_list = normalize_tickers(ticker)
+        if not tickers_list:
+            return self._format_output(pd.DataFrame(), latest_only=False)
 
-            # Per-ticker validation for multi-ticker data
-            valid_prices_list = []
-            if 'ticker' in raw_prices.index.names: # Check if MultiIndex with 'ticker'
-                for ticker_name, group in raw_prices.groupby(level='ticker'):
-                    # _validate_data expects a DataFrame, group is already a DataFrame
-                    if self._validate_data(group, min_records=data_retrieval_lookback):
-                        valid_prices_list.append(group)
-                    else:
-                        self.logger.warning(
-                            f"Ticker {ticker_name} has insufficient data ({len(group)} records, "
-                            f"need {data_retrieval_lookback}). Skipping."
-                        )
-                if not valid_prices_list:
-                    self.logger.error("No tickers remaining after data validation.")
-                    raise DataRetrievalError("No tickers remaining after data validation.")
-                prices = pd.concat(valid_prices_list)
-            else: # Should not happen if get_historical_prices for list returns correctly
-                 self.logger.error("Multi-ticker data retrieval did not produce a correctly indexed DataFrame.")
-                 raise DataRetrievalError("Multi-ticker data format error after retrieval.")
-
-        else: # Single ticker
-            prices = self._get_prices_with_lookback(
-                ticker, start_date, end_date, indicator_calc_lookback, latest_only
+        if latest_only:
+            raw_prices = self.price_repo.get_historical_prices(
+                tickers=tickers_list,
+                lookback=data_retrieval_lookback,
             )
-            # Validate data for the single ticker
-            if not self._validate_data(prices, min_records=data_retrieval_lookback):
-                self.logger.error(f"Insufficient data for ticker {ticker} for analysis.")
-                raise DataRetrievalError(f"Insufficient data for ticker {ticker} for analysis.")
+        else:
+            raw_prices = self.price_repo.get_historical_prices(
+                tickers=tickers_list,
+                from_date=start_date,
+                to_date=end_date,
+            )
+
+        if raw_prices.empty:
+            self.logger.error("No data retrieved for the given ticker(s).")
+            raise DataRetrievalError("No data retrieved for the given ticker(s).")
+
+        valid_prices_list = []
+        for ticker_name, group in raw_prices.groupby(level='ticker', sort=False):
+            if self._validate_data(group, min_records=data_retrieval_lookback):
+                valid_prices_list.append(group)
+            else:
+                self.logger.warning(
+                    f"Ticker {ticker_name} has insufficient data ({len(group)} records, "
+                    f"need {data_retrieval_lookback}). Skipping."
+                )
+        if not valid_prices_list:
+            self.logger.error("No tickers remaining after data validation.")
+            raise DataRetrievalError("No tickers remaining after data validation.")
+        prices = pd.concat(valid_prices_list).sort_index()
 
         if prices.empty: # Should be caught by specific validation, but as a safeguard
             self.logger.error("Price data is empty after retrieval and validation.")

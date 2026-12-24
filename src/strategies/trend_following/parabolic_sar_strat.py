@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 import numba
@@ -127,74 +127,45 @@ class ParabolicSARStrategy(BaseStrategy):
                           For multiple tickers, includes a 'ticker' column.
                           Index is DatetimeIndex ('date').
         """
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         lookback = None
-        if not (start_date or end_date): # If no date range, use lookback
-            lookback = max(252, self.min_data_len + 50) # Ensure enough data plus buffer
+        if not (start_date or end_date):
+            lookback = max(252, self.min_data_len + 50)
 
         price_data = self.price_repo.get_historical_prices(
-            ticker,
+            tickers_list,
             lookback=lookback,
             from_date=start_date,
-            to_date=end_date
+            to_date=end_date,
         )
-
         if price_data.empty:
             self.logger.warning("No price data retrieved for Parabolic SAR. Returning empty DataFrame.")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
-        # --- SINGLE TICKER PROCESSING ---
-        if isinstance(ticker, str):
-            if not self._validate_data(price_data, min_records=self.min_data_len):
-                self.logger.warning(f"Insufficient data for ticker {ticker} (need {self.min_data_len} records).")
-                return pd.DataFrame()
-            result_df = self._process_single_ticker(price_data.copy(), initial_position) # Pass copy
+        all_results_list = []
+        processed_keys = []
+        for ticker_name, group_df in price_data.groupby(level='ticker', sort=False):
+            group_dt = group_df.droplevel('ticker')
+            if not self._validate_data(group_dt, min_records=self.min_data_len):
+                self.logger.warning(f"Insufficient data for ticker {ticker_name} (need {self.min_data_len} records). Skipping.")
+                continue
 
-        # --- MULTI-TICKER PROCESSING ---
-        else:
-            all_results_list = []
-            if not isinstance(price_data.index, pd.MultiIndex):
-                self.logger.error("Price data for multiple ticker is not MultiIndexed as expected. Ticker: %s", ticker)
-                return pd.DataFrame()
+            processed_df = self._process_single_ticker(group_dt.copy(), initial_position)
+            if not processed_df.empty:
+                all_results_list.append(processed_df)
+                processed_keys.append(ticker_name)
 
-            for ticker_name, group_df in price_data.groupby(level=0): # Group by first level (ticker)
-                # group_df has DatetimeIndex, name of group_df is ticker_name
-                group_df = group_df.droplevel(0) if isinstance(group_df.index, pd.MultiIndex) else group_df # Ensure simple DatetimeIndex
+        if not all_results_list:
+            self.logger.warning("No signals generated for any ticker.")
+            return pd.DataFrame(index=empty_index)
 
-                if not self._validate_data(group_df, min_records=self.min_data_len):
-                    self.logger.warning(f"Insufficient data for ticker {ticker_name} (need {self.min_data_len} records). Skipping.")
-                    continue
-                
-                processed_df = self._process_single_ticker(group_df.copy(), initial_position) # Pass copy
-                
-                if not processed_df.empty:
-                    processed_df['ticker'] = ticker_name # Add ticker column
-                    all_results_list.append(processed_df)
-            
-            if not all_results_list:
-                self.logger.warning("No signals generated for any ticker.")
-                return pd.DataFrame()
-
-            result_df = pd.concat(all_results_list)
-            result_df.index.name = 'date' # Ensure index is named 'date'
-            
-            result_df = result_df.reset_index().set_index(['ticker', 'date']).sort_index()
-            
-            # Sort by ticker first, then date, for consistent output order, though optimizer re-groups
-            if 'ticker' in result_df.columns:
-                 result_df = result_df.sort_values(by=['ticker', 'date'])
-            else: # Should not happen if multiple tickers were processed
-                 result_df = result_df.sort_index()
-
-
-        # --- HANDLE LATEST_ONLY ---
+        result_df = pd.concat(all_results_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
         if latest_only:
-            if result_df.empty:
-                return result_df # Return empty if no results
-            if isinstance(ticker, str): # Single ticker input
-                result_df = result_df.iloc[[-1]]
-            else: # List of tickers input, result_df has 'ticker' column
-                result_df = result_df.groupby('ticker', group_keys=False).tail(1)
-        
+            result_df = result_df.groupby(level='ticker', group_keys=False).tail(1)
         return result_df
 
 

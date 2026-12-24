@@ -18,7 +18,9 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
     """
@@ -40,7 +42,14 @@ class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
             - 'min_ebit': Minimum operating earnings (EBIT) required.
     """
     
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Greenblatt Earnings Yield & Return on Capital strategy.
         
@@ -49,7 +58,14 @@ class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
             params (dict, optional): Dictionary to override default parameters.
                 Defaults are chosen with the Indian market in mind (NSE/BSE).
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.params = params or {
             'min_market_cap': 500e6,  # e.g., 500 million INR; adjust as necessary.
             'min_ebit': 25e6          # e.g., 25 million INR minimum EBIT.
@@ -94,8 +110,8 @@ class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
         """
         try:
             # Retrieve complete financial data (all available historical periods)
-            income_stmt = self.get_financials(tickers, 'income_statement', lookback=None)
-            balance_sheet = self.get_financials(tickers, 'balance_sheet', lookback=None)
+            income_stmt = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)
+            balance_sheet = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
             
             # Validate that sufficient data was retrieved.
             if income_stmt.empty or balance_sheet.empty:
@@ -214,7 +230,7 @@ class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
         # Determine the date range from financial statement data.
         min_date = merged_data['date'].min().strftime('%Y-%m-%d')
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
-        price_df = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+        price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
         if price_df.empty:
             return pd.DataFrame()
         

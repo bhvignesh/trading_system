@@ -36,7 +36,9 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
@@ -66,7 +68,14 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
         weight_val:           1.0
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Buffett's QARP strategy.
 
@@ -74,7 +83,14 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
             db_config: Database configuration settings.
             params (dict, optional): Strategy-specific parameter overrides.
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         default_params = {
             'min_roe': 0.15,
             'min_fcf_yield': 0.05,
@@ -118,9 +134,9 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
         """
         try:
             # Retrieve complete financial data for income statement, balance sheet, and cash flow.
-            income_stmt = self.get_financials(tickers, 'income_statement', lookback=None)
-            balance_sheet = self.get_financials(tickers, 'balance_sheet', lookback=None)
-            cash_flow = self.get_financials(tickers, 'cash_flow', lookback=None)
+            income_stmt = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)
+            balance_sheet = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
+            cash_flow = self.fundamentals_repo.get_financials(tickers, 'cash_flow', lookback=None)
 
             # Validate that we have sufficient data.
             if income_stmt.empty or balance_sheet.empty or cash_flow.empty:
@@ -232,7 +248,7 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data using the base strategy method.
-        price_df = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+        price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
         if price_df.empty:
             return pd.DataFrame()
 

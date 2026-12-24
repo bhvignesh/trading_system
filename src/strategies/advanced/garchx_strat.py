@@ -1194,6 +1194,9 @@ class GarchXStrategyStrategy(BaseStrategy):
                 if n_forecasts > 0:
                     successful_forecasts = 0
                     batch_size = min(50, n_forecasts)
+                    # Defer disk persistence until after the rolling loop so we don't
+                    # pickle + zlib-compress + overwrite the same file hundreds of times.
+                    self._last_trained_model_info = None
 
                     for batch_start in range(0, n_forecasts, batch_size):
                         batch_end = min(batch_start + batch_size, n_forecasts)
@@ -1209,7 +1212,7 @@ class GarchXStrategyStrategy(BaseStrategy):
                             ]
 
                             fc_ret, sig, sig_str, pos_size = self._fit_forecast_robust(
-                                train, self.forecast_horizon, ticker_name
+                                train, self.forecast_horizon, ticker_name, save_model=False
                             )
 
                             if fc_ret is not None:
@@ -1219,10 +1222,14 @@ class GarchXStrategyStrategy(BaseStrategy):
                                 df.loc[forecast_dates, "position_size"] = pos_size
                                 successful_forecasts += 1
 
+                    if self.mode == "train" and ticker_name and self._last_trained_model_info is not None:
+                        self._save_ticker_model_optimized(ticker_name, self._last_trained_model_info)
+                        self._last_trained_model_info = None
+
                     if successful_forecasts == 0:
                         self.logger.warning(f"No successful forecasts for {ticker_name}")
 
-            df.fillna(method="ffill", inplace=True)
+            df = df.ffill()
 
             cols = ["open", "high", "low", "close", "forecast_return",
                     "signal", "signal_strength", "position_size"]
@@ -1245,7 +1252,8 @@ class GarchXStrategyStrategy(BaseStrategy):
         self,
         train: pd.DataFrame,
         horizon: int,
-        ticker_name: Optional[str] = None
+        ticker_name: Optional[str] = None,
+        save_model: bool = True,
     ) -> Tuple[Optional[float], int, float, float]:
         try:
             if self.mode == "forecast" and ticker_name:
@@ -1255,7 +1263,9 @@ class GarchXStrategyStrategy(BaseStrategy):
                 else:
                     return self._forecast_with_model_robust(train, horizon, model_data)
             else:
-                return self._train_and_forecast_robust(train, horizon, ticker_name)
+                return self._train_and_forecast_robust(
+                    train, horizon, ticker_name, save_model=save_model
+                )
 
         except Exception as e:
             self.logger.error(f"Error in fit_forecast: {str(e)}")
@@ -1381,7 +1391,8 @@ class GarchXStrategyStrategy(BaseStrategy):
         self,
         train: pd.DataFrame,
         horizon: int,
-        ticker_name: Optional[str] = None
+        ticker_name: Optional[str] = None,
+        save_model: bool = True,
     ) -> Tuple[Optional[float], int, float, float]:
         try:
             exog_cols = [f"lag{l}_{feat}" for l in range(1, 6)
@@ -1579,7 +1590,10 @@ class GarchXStrategyStrategy(BaseStrategy):
                     'is_backup': is_backup,
                     'model_type': 'Backup' if is_backup else 'EGARCH-X'
                 }
-                self._save_ticker_model_optimized(ticker_name, model_info)
+                if save_model:
+                    self._save_ticker_model_optimized(ticker_name, model_info)
+                else:
+                    self._last_trained_model_info = model_info
 
             return self._calculate_signal_from_forecast(
                 cumulative_ret, forecast_vol, train, confidence_bound

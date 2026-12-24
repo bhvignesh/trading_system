@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -134,8 +134,16 @@ class VolatilityBreakout(BaseStrategy):
             pd.DataFrame: DataFrame with price data, computed technical indicators, raw signals,
             normalized signal strength, and risk-managed trading performance metrics.
         """
-        # Retrieve historical price data from the database.
-        price_data = self.price_repo.get_historical_prices(ticker, lookback=252, from_date=start_date, to_date=end_date)
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
+        price_data = self.price_repo.get_historical_prices(
+            tickers_list, lookback=252, from_date=start_date, to_date=end_date
+        )
+        if price_data.empty:
+            return pd.DataFrame(index=empty_index)
 
         # Validate that there is sufficient data for computation.
         if ("ticker" in price_data.index.names and 

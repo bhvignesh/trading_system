@@ -144,6 +144,13 @@ class PriceCollector(BaseCollector):
             'Volume': 'volume'
         }
         df = df.rename(columns=column_mapping)
+
+        # Normalize timestamps to timezone-naive so SQLite stores consistent dates
+        # without shifting local exchange calendar dates to UTC.
+        if 'date' in df.columns:
+            df['date'] = pd.to_datetime(df['date'])
+            if df['date'].dt.tz is not None:
+                df['date'] = df['date'].dt.tz_localize(None)
         
         # Add metadata
         df['ticker'] = ticker

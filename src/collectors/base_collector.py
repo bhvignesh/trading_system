@@ -1,6 +1,7 @@
 # trading_system/src/collectors/base_collector.py
 
 import logging
+import zlib
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -182,10 +183,10 @@ class BaseCollector(ABC):
         if not all_tickers:
             return []
             
-        # Group tickers into 30 buckets based on hash
+        # Group tickers into 30 buckets using a deterministic checksum across runs
         ticker_buckets = {}
         for ticker in all_tickers:
-            bucket = hash(ticker) % 30
+            bucket = zlib.crc32(ticker.encode("utf-8")) % 30
             if bucket not in ticker_buckets:
                 ticker_buckets[bucket] = []
             ticker_buckets[bucket].append(ticker)

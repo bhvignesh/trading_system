@@ -38,6 +38,17 @@ class DataCollectionOrchestrator:
         self.price_collector = PriceCollector(self.db_engine)
         self.info_collector = InfoCollector(self.db_engine)
         self.statements_collector = StatementsCollector(self.db_engine)
+
+    def close(self) -> None:
+        """Dispose of the database engine and release pooled connections."""
+        if self.db_engine is not None:
+            self.db_engine.dispose()
+
+    def __enter__(self) -> "DataCollectionOrchestrator":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
         
     def run_collection_cycle(self, all_tickers: List[str]) -> Dict[str, Any]:
         """
@@ -74,17 +85,29 @@ class DataCollectionOrchestrator:
         
         try:
             # Phase 1: Full refresh for selected tickers
+            refreshed_prices = set()
+            refreshed_info = set()
             if refresh_tickers:
                 logger.info("Phase 1: Full refresh operations")
-                self._process_full_refresh(refresh_tickers, results)
+                refreshed_prices, refreshed_info = self._process_full_refresh(
+                    refresh_tickers, results
+                )
             
-            # Phase 2: Incremental price updates for all tickers
-            logger.info("Phase 2: Incremental price updates")
-            self._process_incremental_prices(all_tickers, results)
+            # Phase 2: Incremental price updates (skip tickers refreshed in Phase 1)
+            incremental_price_tickers = [
+                ticker for ticker in all_tickers if ticker not in refreshed_prices
+            ]
+            if incremental_price_tickers:
+                logger.info("Phase 2: Incremental price updates")
+                self._process_incremental_prices(incremental_price_tickers, results)
             
-            # Phase 3: Company info updates (less frequent)
-            logger.info("Phase 3: Company info updates")
-            self._process_company_info(all_tickers, results)
+            # Phase 3: Company info updates (skip tickers refreshed in Phase 1)
+            info_tickers = [
+                ticker for ticker in all_tickers if ticker not in refreshed_info
+            ]
+            if info_tickers:
+                logger.info("Phase 3: Company info updates")
+                self._process_company_info(info_tickers, results)
             
             # Phase 4: Financial statements (quarterly updates)
             logger.info("Phase 4: Financial statements updates")
@@ -103,7 +126,9 @@ class DataCollectionOrchestrator:
         return results
     
     def _process_full_refresh(self, tickers: List[str], results: Dict):
-        """Process full refresh for selected tickers."""
+        """Process full refresh for selected tickers and return succeeded ticker sets."""
+        refreshed_prices = set()
+        refreshed_info = set()
         
         def refresh_ticker_data(ticker):
             errors = []
@@ -145,6 +170,10 @@ class DataCollectionOrchestrator:
                     
                     for success_type in successes:
                         results['success_counts'][success_type] += 1
+                        if success_type == 'price':
+                            refreshed_prices.add(ticker)
+                        elif success_type == 'info':
+                            refreshed_info.add(ticker)
                     
                     for error in errors:
                         results['errors'].append(error)
@@ -158,6 +187,8 @@ class DataCollectionOrchestrator:
                     error_msg = f"Unexpected error processing {ticker}: {str(e)}"
                     logger.error(error_msg)
                     results['errors'].append(error_msg)
+
+        return refreshed_prices, refreshed_info
     
     def _process_incremental_prices(self, tickers: List[str], results: Dict):
         """Process incremental price updates for all tickers."""
@@ -289,8 +320,8 @@ def main(all_tickers: List[str]):
     Args:
         all_tickers: List of all ticker symbols to process
     """
-    orchestrator = DataCollectionOrchestrator()
-    results = orchestrator.run_collection_cycle(all_tickers)
+    with DataCollectionOrchestrator() as orchestrator:
+        results = orchestrator.run_collection_cycle(all_tickers)
     
     # Return results for monitoring/alerting systems
     return results

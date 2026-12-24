@@ -62,6 +62,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.database.config import DatabaseConfig
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 import logging
@@ -77,7 +78,13 @@ class BollingerBandsStrategy(BaseStrategy):
     to adjust for slippage, transaction costs, stop-loss, and take-profit rules.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the BollingerBandsStrategy class with risk management and indicator parameters.
         
@@ -85,7 +92,9 @@ class BollingerBandsStrategy(BaseStrategy):
             db_config (DatabaseConfig): Database configuration settings.
             params (dict, optional): Dictionary of strategy-specific parameters.
         """
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.window = int(self.params.get('window', 20))
         self.std_dev = self.params.get('std_dev', 2.0)
         self.long_only = self.params.get('long_only', True)
@@ -124,7 +133,7 @@ class BollingerBandsStrategy(BaseStrategy):
                         risk-managed performance metrics (e.g., 'position', 'return', 'cumulative_return', 'exit_type').
         """
         # Retrieve historical price data; use a lookback that is at least 2×window if no dates provided.
-        prices = self.get_historical_prices(
+        prices = self.price_repo.get_historical_prices(
             ticker,
             from_date=start_date,
             to_date=end_date,

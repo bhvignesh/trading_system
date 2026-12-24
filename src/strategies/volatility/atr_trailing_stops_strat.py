@@ -5,6 +5,7 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 import numba # For performance optimization
 
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 # Assuming RiskManager is in this path based on the original import
@@ -230,7 +231,13 @@ class ATRTrailingStops(BaseStrategy):
             - Additional risk management metrics provided by the RiskManager.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the ATR Trailing Stops strategy with specified parameters.
 
@@ -251,7 +258,9 @@ class ATRTrailingStops(BaseStrategy):
         }
         if params:
             default_params.update(params)
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
     def generate_signals(self, ticker: Union[str, List[str]], start_date: Optional[str] = None,
                          end_date: Optional[str] = None, initial_position: int = 0,
@@ -280,9 +289,9 @@ class ATRTrailingStops(BaseStrategy):
         default_lookback_total = required_indicator_periods + 50 # Sufficient buffer for get_historical_prices
 
         if start_date or end_date:
-            price_data = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
+            price_data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
         else:
-            price_data = self.get_historical_prices(ticker, lookback=default_lookback_total)
+            price_data = self.price_repo.get_historical_prices(ticker, lookback=default_lookback_total)
 
 
         if isinstance(ticker, str):

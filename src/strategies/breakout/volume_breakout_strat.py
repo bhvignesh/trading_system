@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 from typing import Dict, Optional, Union, List
 
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
@@ -16,7 +17,13 @@ class VolumeBreakoutStrategy(BaseStrategy):
     (Docstring truncated for brevity—same as before.)
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         default_params = {
             'lookback_period': 20,
             'volume_threshold': 1.5,
@@ -37,7 +44,9 @@ class VolumeBreakoutStrategy(BaseStrategy):
         if params:
             current_params.update(params)
 
-        super().__init__(db_config, current_params)
+        super().__init__(db_config=db_config, params=current_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
     def generate_signals(
         self,
@@ -55,7 +64,7 @@ class VolumeBreakoutStrategy(BaseStrategy):
         extra_buffer = 50
         lookback_length = max(lookback, vol_avg, atr_period) + extra_buffer
 
-        price_data = self.get_historical_prices(
+        price_data = self.price_repo.get_historical_prices(
             ticker, lookback=lookback_length, from_date=start_date, to_date=end_date
         )
         if price_data.empty:

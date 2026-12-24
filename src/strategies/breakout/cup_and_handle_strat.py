@@ -6,7 +6,8 @@ from scipy.signal import argrelextrema
 from typing import Dict, Optional, List, Tuple, Union, Any
 import logging
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -46,7 +47,13 @@ class CupAndHandleStrategy(BaseStrategy):
         - Risk management parameters for stop-loss, take-profit, etc.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the optimized Cup and Handle strategy.
 
@@ -77,7 +84,9 @@ class CupAndHandleStrategy(BaseStrategy):
         # Validate parameter consistency
         self._validate_parameters(default_params)
         
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger = logging.getLogger(self.__class__.__name__)
         self.risk_manager = RiskManager(
             stop_loss_pct=self.params['stop_loss_pct'],
@@ -158,7 +167,7 @@ class CupAndHandleStrategy(BaseStrategy):
         # Fetch historical data
         self.logger.info(f"Fetching price data for {ticker}...")
         try:
-            price_data = self.get_historical_prices(
+            price_data = self.price_repo.get_historical_prices(
                 tickers=ticker,
                 from_date=effective_start,
                 to_date=end_date,

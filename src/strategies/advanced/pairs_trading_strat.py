@@ -30,6 +30,7 @@ import logging
 from time import perf_counter
 
 from src.database.config import DatabaseConfig
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 
@@ -57,7 +58,13 @@ class PairsTradingStrategy(BaseStrategy):
             - Risk parameters: 'stop_loss_pct', 'take_profit_pct', 'trailing_stop_pct','slippage_pct', and 'transaction_cost_pct'
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         # Initialize default strategy parameters, and update with any provided parameters.
         default_params = {
             'lookback_window': 60,
@@ -76,7 +83,9 @@ class PairsTradingStrategy(BaseStrategy):
         }
         if params:
             default_params.update(params)
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         # Instantiate the RiskManager with provided risk parameters.
         self.risk_manager = RiskManager(
@@ -470,7 +479,7 @@ class PairsTradingStrategy(BaseStrategy):
         elif isinstance(tickers, list) and len(tickers) >= 2:
             self.logger.info(f"Finding cointegrated pairs among {len(tickers)} tickers")
             lookback = max(self.params['lookback_window'] * 3, self.params['min_data_points']) if latest_only else None
-            price_data = self.get_historical_prices(tickers, lookback, from_date=start_date, to_date=end_date)
+            price_data = self.price_repo.get_historical_prices(tickers, lookback, from_date=start_date, to_date=end_date)
             cointegrated_pairs = self.find_cointegrated_pairs(price_data, tickers)
             if not cointegrated_pairs:
                 self.logger.warning("No cointegrated pairs found")
@@ -492,7 +501,7 @@ class PairsTradingStrategy(BaseStrategy):
                 price_data_pair = price_data
             else:
                 lookback = max(self.params['lookback_window'] * 3, self.params['min_data_points']) if latest_only else None
-                price_data_pair = self.get_historical_prices([ticker1, ticker2], lookback, from_date=start_date, to_date=end_date)
+                price_data_pair = self.price_repo.get_historical_prices([ticker1, ticker2], lookback, from_date=start_date, to_date=end_date)
             pair_result = self.generate_pair_signals(
                 ticker1=ticker1,
                 ticker2=ticker2,

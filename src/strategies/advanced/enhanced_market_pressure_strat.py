@@ -27,6 +27,7 @@ except ImportError:
     sliding_window_view = None
     _HAS_SLIDING_WINDOW = False
 
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
@@ -51,7 +52,13 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
     - Statistical significance testing to validate signals
     """
     
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Enhanced Market Pressure Analysis Strategy.
 
@@ -89,7 +96,9 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
         }
 
         params = params or default_params
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         
         # Initialize strategy parameters
         self.window = int(params.get('window', default_params['window']))
@@ -159,9 +168,9 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
             lookback_buffer = 2 * self.window
             
             if start_date and end_date:
-                data = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
+                data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
             else:
-                data = self.get_historical_prices(ticker, lookback=lookback_buffer)
+                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
                 data = data.sort_index()
             
             if isinstance(ticker, list):

@@ -191,7 +191,7 @@ class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
         
         # Ensure both DataFrames have 'ticker' and 'date' as columns with proper datetime types.
         for df in [income_stmt, balance_sheet]:
-            if isinstance(df.index, pd.MultiIndex):
+            if 'ticker' not in df.columns or 'date' not in df.columns:
                 df.reset_index(inplace=True)
             if 'date' in df.columns:
                 df['date'] = pd.to_datetime(df['date'])
@@ -234,8 +234,8 @@ class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
         if price_df.empty:
             return pd.DataFrame()
         
-        # Reset index in case the date column is set as the index.
-        if isinstance(price_df.index, pd.DatetimeIndex):
+        # Reset index so 'date' (and 'ticker' for MultiIndex) are columns.
+        if 'date' not in price_df.columns or 'ticker' not in price_df.columns:
             price_df = price_df.reset_index()
         if 'ticker' not in price_df.columns:
             # If only one ticker is provided.
@@ -247,9 +247,9 @@ class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
         # Ensure the date column is in datetime format.
         price_df['date'] = pd.to_datetime(price_df['date'])
         
-        # Sort values to prepare for merge_asof.
-        price_df.sort_values(['ticker', 'date'], inplace=True)
-        merged_data = merged_data.sort_values(['ticker', 'date'])
+        # Sort by date first as required by merge_asof(on='date', by='ticker').
+        price_df.sort_values(['date', 'ticker'], inplace=True)
+        merged_data = merged_data.sort_values(['date', 'ticker'])
         
         # Use merge_asof to match each financial statement date with the nearest past closing price.
         aligned = pd.merge_asof(
@@ -300,8 +300,8 @@ class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
         data['enterprise_value'] = data['market_cap'] + data['total_debt'] - data['cash_and_cash_equivalents']
         
         # Avoid division by zero.
-        data['enterprise_value'].replace(0, np.nan, inplace=True)
-        data['invested_capital'].replace(0, np.nan, inplace=True)
+        data['enterprise_value'] = data['enterprise_value'].replace(0, np.nan)
+        data['invested_capital'] = data['invested_capital'].replace(0, np.nan)
         
         # Calculate Earnings Yield and Return on Capital.
         data['earnings_yield'] = data['ebit'] / data['enterprise_value']

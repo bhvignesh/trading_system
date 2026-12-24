@@ -132,12 +132,12 @@ class MontiersCScoreStrategy(BaseStrategy):
                 self.logger.warning(f"Incomplete financial data for {tickers}")
                 return pd.DataFrame()
 
-            # Reset indices to ensure 'ticker' and 'date' are columns
-            if isinstance(income_df.index, pd.MultiIndex):
+            # Ensure 'ticker' and 'date' are explicit columns for both single- and multi-ticker indexes.
+            if 'ticker' not in income_df.columns or 'date' not in income_df.columns:
                 income_df = income_df.reset_index()
-            if isinstance(cf_df.index, pd.MultiIndex):
+            if 'ticker' not in cf_df.columns or 'date' not in cf_df.columns:
                 cf_df = cf_df.reset_index()
-            if isinstance(bs_df.index, pd.MultiIndex):
+            if 'ticker' not in bs_df.columns or 'date' not in bs_df.columns:
                 bs_df = bs_df.reset_index()
 
             # Merge income statement and cash flow data on ticker and date
@@ -224,11 +224,10 @@ class MontiersCScoreStrategy(BaseStrategy):
             if price_data.empty:
                 self.logger.warning("Price data retrieval failed for the given date range.")
             else:
-                # Merge the price data using merge_asof to align each financial date with the
-                # most recent closing price.
+                # Sort by date first as required by merge_asof(on='date', by='ticker').
                 merged = pd.merge_asof(
-                    merged.sort_values(['ticker', 'date']),
-                    price_data.sort_values(['ticker', 'date']),
+                    merged.sort_values(['date', 'ticker']),
+                    price_data.sort_values(['date', 'ticker']),
                     on='date',
                     by='ticker',
                     direction='backward'

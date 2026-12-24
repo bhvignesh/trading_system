@@ -227,7 +227,7 @@ class TrendingValueStrategy(BaseStrategy):
         """
         # Ensure that 'date' and 'ticker' are explicit columns.
         for df in [income_stmt, balance_sheet]:
-            if not isinstance(df.index, pd.MultiIndex):
+            if 'ticker' not in df.columns or 'date' not in df.columns:
                 df.reset_index(inplace=True)
             # If missing, add a dummy ticker column.
             if 'ticker' not in df.columns or df['ticker'].isnull().all():
@@ -253,11 +253,9 @@ class TrendingValueStrategy(BaseStrategy):
                 self.logger.warning(f"Missing {col} in balance sheet.")
                 return pd.DataFrame()
 
-        # Rename the net income column for clarity.
-        income_stmt = income_stmt.rename(columns={net_inc_col: 'net_income'})
-
-        # Select only the required columns.
-        income_filtered = income_stmt[['ticker', 'date', 'net_income', 'total_revenue']]
+        # Select only required columns without duplicating an existing 'net_income' column.
+        income_filtered = income_stmt[['ticker', 'date', 'total_revenue']].copy()
+        income_filtered['net_income'] = income_stmt[net_inc_col].values
         balance_filtered = balance_sheet[['ticker', 'date', 'ordinary_shares_number', 'common_stock_equity']]
 
         # Perform an inner join on 'ticker' and 'date'.
@@ -292,9 +290,9 @@ class TrendingValueStrategy(BaseStrategy):
         if 'ticker' not in price_df.columns:
             price_df['ticker'] = tickers if isinstance(tickers, str) else tickers[0]
         price_df['date'] = pd.to_datetime(price_df['date'])
-        # Sort both dataframes for merge_asof.
-        price_df = price_df.sort_values(['ticker', 'date'])
-        merged_data = merged_data.sort_values(['ticker', 'date'])
+        # Sort by date first as required by merge_asof(on='date', by='ticker').
+        price_df = price_df.sort_values(['date', 'ticker'])
+        merged_data = merged_data.sort_values(['date', 'ticker'])
         aligned = pd.merge_asof(
             merged_data,
             price_df[['ticker', 'date', 'close']],
@@ -340,15 +338,15 @@ class TrendingValueStrategy(BaseStrategy):
         if 'ticker' not in ext_price_df.columns:
             ext_price_df['ticker'] = tickers if isinstance(tickers, str) else tickers[0]
         ext_price_df['date'] = pd.to_datetime(ext_price_df['date'])
-        ext_price_df = ext_price_df.sort_values(['ticker', 'date'])
+        ext_price_df = ext_price_df.sort_values(['date', 'ticker'])
 
         # Create copies for calculating 6-month and 12-month target dates.
         df_mom = data.copy()
         df_mom['target_date_6'] = df_mom['date'] - pd.Timedelta(days=self.params['momentum_6m_days'])
         df_mom['target_date_12'] = df_mom['date'] - pd.Timedelta(days=self.params['momentum_12m_days'])
 
-        # Calculate price 6 months ago using merge_asof.
-        df_mom = df_mom.sort_values(['ticker', 'target_date_6'])
+        # Calculate price 6 months ago using merge_asof (use right-side 'close_6').
+        df_mom = df_mom.sort_values(['target_date_6', 'ticker'])
         mom6 = pd.merge_asof(
             df_mom,
             ext_price_df[['ticker', 'date', 'close']],
@@ -358,10 +356,10 @@ class TrendingValueStrategy(BaseStrategy):
             direction='backward',
             suffixes=('', '_6')
         )
-        mom6.rename(columns={'close': 'price_6'}, inplace=True)
+        df_mom['price_6'] = mom6['close_6'].values
 
-        # Calculate price 12 months ago.
-        df_mom = df_mom.sort_values(['ticker', 'target_date_12'])
+        # Calculate price 12 months ago (use right-side 'close_12').
+        df_mom = df_mom.sort_values(['target_date_12', 'ticker'])
         mom12 = pd.merge_asof(
             df_mom,
             ext_price_df[['ticker', 'date', 'close']],
@@ -371,11 +369,7 @@ class TrendingValueStrategy(BaseStrategy):
             direction='backward',
             suffixes=('', '_12')
         )
-        mom12.rename(columns={'close': 'price_12'}, inplace=True)
-
-        # Add the retrieved historical prices to the main dataframe.
-        df_mom['price_6'] = mom6['price_6'].values
-        df_mom['price_12'] = mom12['price_12'].values
+        df_mom['price_12'] = mom12['close_12'].values
 
         # Calculate 6-month and 12-month momentum returns.
         df_mom['momentum_6'] = np.where(df_mom['price_6'] > 0,

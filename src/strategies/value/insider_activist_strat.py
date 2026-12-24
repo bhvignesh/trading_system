@@ -134,8 +134,8 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
                 self.logger.warning("No balance sheet data retrieved for tickers: %s", tickers)
                 return pd.DataFrame()
 
-            # If the DataFrame is multi-indexed (ticker, date), reset index to have explicit columns.
-            if isinstance(bs.index, pd.MultiIndex):
+            # Ensure 'ticker' and 'date' are explicit columns for both single- and multi-ticker indexes.
+            if 'ticker' not in bs.columns or 'date' not in bs.columns:
                 bs = bs.reset_index()
             # Ensure we have the necessary 'ticker' and 'date' columns.
             if 'ticker' not in bs.columns or 'date' not in bs.columns:
@@ -193,12 +193,14 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
                 self.logger.warning("No price data retrieved for tickers: %s", tickers)
                 merged['close'] = np.nan
             else:
-                # Reset index if necessary so that 'ticker' and 'date' become explicit columns.
-                if isinstance(price_data.index, pd.MultiIndex):
+                # Reset index so 'ticker' and 'date' become explicit columns.
+                if 'ticker' not in price_data.columns or 'date' not in price_data.columns:
                     price_data = price_data.reset_index()
+                if 'ticker' not in price_data.columns:
+                    price_data['ticker'] = tickers if isinstance(tickers, str) else tickers[0]
                 price_data['date'] = pd.to_datetime(price_data['date'])
-                price_data = price_data.sort_values(['ticker', 'date'])
-                merged = merged.sort_values(['ticker', 'date'])
+                price_data = price_data.sort_values(['date', 'ticker'])
+                merged = merged.sort_values(['date', 'ticker'])
                 # Use merge_asof to align each financial statement date with the most recent available closing price.
                 merged = pd.merge_asof(
                     merged,

@@ -210,16 +210,16 @@ class DividendYieldStrategy(BaseStrategy):
         df['year'] = df['date'].dt.year
         df = df.sort_values(['ticker', 'date'])
 
-        def cum_unique_div_years(grp):
+        cum_div_years = pd.Series(0, index=df.index, dtype='int64')
+        for _, grp in df.groupby('ticker', sort=False):
             unique_years = set()
-            cum_years = []
-            for _, row in grp.iterrows():
-                if row['dividend_per_share'] > 0:
-                    unique_years.add(row['year'])
-                cum_years.append(len(unique_years))
-            return pd.Series(cum_years, index=grp.index)
-
-        df['cumulative_div_years'] = df.groupby('ticker', group_keys=False).apply(cum_unique_div_years)
+            counts = []
+            for year, dps in zip(grp['year'], grp['dividend_per_share']):
+                if dps > 0:
+                    unique_years.add(year)
+                counts.append(len(unique_years))
+            cum_div_years.loc[grp.index] = counts
+        df['cumulative_div_years'] = cum_div_years
 
         # Dividend growth: percentage change in dividend per share over the previous 4 periods (per ticker)
         df['div_growth'] = df.groupby('ticker')['dividend_per_share'].pct_change(periods=4).fillna(0)

@@ -156,7 +156,7 @@ class LowPriceToSalesStrategy(BaseStrategy):
         """
         # Ensure the dataframes have explicit 'ticker' and 'date' columns.
         for df in [income_stmt, balance_sheet]:
-            if not isinstance(df.index, pd.MultiIndex):
+            if 'ticker' not in df.columns or 'date' not in df.columns:
                 df.reset_index(inplace=True)
             if 'ticker' not in df.columns or df['ticker'].isnull().all():
                 df['ticker'] = 'N/A'
@@ -214,9 +214,9 @@ class LowPriceToSalesStrategy(BaseStrategy):
             price_df.rename(columns={'Date': 'date'}, inplace=True)
         price_df['date'] = pd.to_datetime(price_df['date'])
 
-        # Sort both dataframes for proper merging.
-        price_df.sort_values(['ticker', 'date'], inplace=True)
-        merged_data.sort_values(['ticker', 'date'], inplace=True)
+        # Sort by date first as required by merge_asof(on='date', by='ticker').
+        price_df.sort_values(['date', 'ticker'], inplace=True)
+        merged_data.sort_values(['date', 'ticker'], inplace=True)
 
         # Use merge_asof to align each financial statement date with the latest closing price.
         aligned = pd.merge_asof(

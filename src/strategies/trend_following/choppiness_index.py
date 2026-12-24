@@ -230,6 +230,7 @@ class ChoppinessIndexStrategy(BaseStrategy):
             # No explicit lookback here; date range defines data scope
         )
 
+    @staticmethod
     @numba.jit(nopython=True)
     def _compute_choppiness_index(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: int) -> np.ndarray:
         """Numba-jitted function to compute Choppiness Index from arrays."""
@@ -260,6 +261,7 @@ class ChoppinessIndexStrategy(BaseStrategy):
 
         return ci
 
+    @staticmethod
     @numba.jit(nopython=True)
     def _compute_macd(close: np.ndarray, fast: int, slow: int, smooth: int) -> tuple:
         """Numba-jitted function to compute MACD, signal line, and histogram from close array."""

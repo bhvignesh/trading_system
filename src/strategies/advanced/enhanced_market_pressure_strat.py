@@ -28,7 +28,7 @@ except ImportError:
     _HAS_SLIDING_WINDOW = False
 
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -164,69 +164,55 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: DataFrame containing signals and performance metrics.
         """
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
         try:
+            tickers_list = normalize_tickers(ticker)
+            if not tickers_list:
+                return pd.DataFrame(index=empty_index)
+
             lookback_buffer = 2 * self.window
-            
             if start_date and end_date:
-                data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
+                data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
             else:
-                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
-                data = data.sort_index()
-            
-            if isinstance(ticker, list):
-                signals_list = []
-                for t, group in data.groupby(level=0):
-                    if not self._validate_data(group, min_records=self.window):
-                        self.logger.warning(f"Insufficient data for {t}: required at least {self.window} records.")
-                        continue
-                    
-                    sig = self._calculate_signals_single(group)
-                    sig = self.risk_manager.apply(sig, initial_position)
-                    
-                    sig['daily_return'] = sig['close'].pct_change().fillna(0)
-                    sig['strategy_return'] = sig['daily_return'] * sig['position'].shift(1).fillna(0)
-                    
-                    sig.rename(columns={
+                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_buffer).sort_index()
+
+            if data.empty:
+                return pd.DataFrame(index=empty_index)
+
+            signals_list = []
+            processed_keys = []
+            for t, group_multi in data.groupby(level='ticker', sort=False):
+                group = group_multi.droplevel('ticker')
+                if not self._validate_data(group, min_records=self.window):
+                    self.logger.warning(f"Insufficient data for {t}: required at least {self.window} records.")
+                    continue
+
+                sig = self._calculate_signals_single(group)
+                sig = self.risk_manager.apply(sig, initial_position)
+                sig['daily_return'] = sig['close'].pct_change().fillna(0)
+                sig['strategy_return'] = sig['daily_return'] * sig['position'].shift(1).fillna(0)
+                sig.rename(
+                    columns={
                         'return': 'rm_strategy_return',
                         'cumulative_return': 'rm_cumulative_return',
-                        'exit_type': 'rm_action'
-                    }, inplace=True)
-                    
-                    sig['ticker'] = t
-                    signals_list.append(sig)
-                
-                if not signals_list:
-                    return pd.DataFrame()
-                    
-                signals = pd.concat(signals_list)
-                
-                if latest_only:
-                    signals = signals.groupby('ticker').tail(1)
-            else:
-                if not self._validate_data(data, min_records=self.window):
-                    self.logger.warning(f"Insufficient data for {ticker}: required at least {self.window} records.")
-                    return pd.DataFrame()
-                
-                signals = self._calculate_signals_single(data)
-                signals = self.risk_manager.apply(signals, initial_position)
-                
-                signals['daily_return'] = signals['close'].pct_change().fillna(0)
-                signals['strategy_return'] = signals['daily_return'] * signals['position'].shift(1).fillna(0)
-                
-                signals.rename(columns={
-                    'return': 'rm_strategy_return',
-                    'cumulative_return': 'rm_cumulative_return',
-                    'exit_type': 'rm_action'
-                }, inplace=True)
-                
-                if latest_only:
-                    signals = signals.iloc[[-1]].copy()
-            
+                        'exit_type': 'rm_action',
+                    },
+                    inplace=True,
+                )
+                signals_list.append(sig)
+                processed_keys.append(t)
+
+            if not signals_list:
+                return pd.DataFrame(index=empty_index)
+
+            signals = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            if latest_only:
+                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
             return signals
-            
+
         except Exception as e:
             self.logger.error(f"Error generating signals for {ticker}: {str(e)}")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
     
     def _calculate_signals_single(self, data: pd.DataFrame) -> pd.DataFrame:
         """

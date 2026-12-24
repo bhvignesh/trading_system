@@ -33,5 +33,5 @@ class _StubPriceRepo:
 def test_volatility_strategy_uses_injected_price_repo(strategy_cls):
     repo = _StubPriceRepo()
     strat = instantiate_strategy(strategy_cls, {}, price_repo=repo)
-    assert strat._owns_engine is False
+    assert not hasattr(strat, "db_engine")
     assert strat.price_repo is repo

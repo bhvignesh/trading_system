@@ -33,7 +33,7 @@ class _StubPriceRepo:
 def test_advanced_strategy_uses_injected_price_repo(strategy_cls):
     repo = _StubPriceRepo()
     strat = instantiate_strategy(strategy_cls, {}, price_repo=repo)
-    assert strat._owns_engine is False
+    assert not hasattr(strat, "db_engine")
     assert strat.price_repo is repo
 
 
@@ -42,5 +42,5 @@ def test_pairs_trading_strategy_uses_injected_price_repo():
         pytest.skip(f"Pre-existing import error in pairs_trading_strat.py: {_PAIRS_IMPORT_ERROR}")
     repo = _StubPriceRepo()
     strat = instantiate_strategy(PairsTradingStrategy, {}, price_repo=repo)
-    assert strat._owns_engine is False
+    assert not hasattr(strat, "db_engine")
     assert strat.price_repo is repo

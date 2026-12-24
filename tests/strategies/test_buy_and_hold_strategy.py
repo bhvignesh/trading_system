@@ -73,7 +73,7 @@ def test_single_ticker_signals_without_database():
 
     result = strat.generate_signals("AAA.NS")
 
-    assert strat._owns_engine is False
+    assert not hasattr(strat, "db_engine")
     assert repo.last_call["tickers"] == "AAA.NS"
     assert repo.last_call["lookback"] == 3
     assert list(result["signal"]) == [1, 1, 1]

@@ -69,6 +69,6 @@ def test_value_strategy_uses_injected_repos(strategy_cls):
         price_repo=price_repo,
         fundamentals_repo=fundamentals_repo,
     )
-    assert strat._owns_engine is False
+    assert not hasattr(strat, "db_engine")
     assert strat.price_repo is price_repo
     assert strat.fundamentals_repo is fundamentals_repo

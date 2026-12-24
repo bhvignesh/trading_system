@@ -53,8 +53,8 @@ def test_shared_repositories_share_one_engine_and_cache(tmp_path):
             BuyAndHoldStrategy, {"data_lookback": 2}, price_repo=price_repo
         )
 
-        assert s1._owns_engine is False
-        assert s2._owns_engine is False
+        assert not hasattr(s1, "db_engine")
+        assert not hasattr(s2, "db_engine")
 
         r1 = s1.generate_signals("AAA.NS")
         r2 = s2.generate_signals("AAA.NS")
@@ -69,16 +69,9 @@ def test_shared_repositories_share_one_engine_and_cache(tmp_path):
         engine.dispose()
 
 
-def test_instantiate_strategy_falls_back_for_legacy_subclass(tmp_path):
-    db_file = tmp_path / "legacy_test.db"
-    db_config = DatabaseConfig(url=f"sqlite:///{db_file}")
-
-    strat = instantiate_strategy(
-        _LegacyStrategy, {"k": 1}, db_config=db_config
-    )
-    try:
-        assert isinstance(strat, _LegacyStrategy)
-        assert strat._owns_engine is True
-        assert strat.params == {"k": 1}
-    finally:
-        strat.db_engine.dispose()
+def test_instantiate_strategy_falls_back_for_legacy_subclass():
+    strat = instantiate_strategy(_LegacyStrategy, {"k": 1}, db_config="legacy_cfg")
+    assert isinstance(strat, _LegacyStrategy)
+    assert not hasattr(strat, "db_engine")
+    assert strat.db_config == "legacy_cfg"
+    assert strat.params == {"k": 1}

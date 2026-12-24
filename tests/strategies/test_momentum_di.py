@@ -56,7 +56,7 @@ def test_momentum_strategy_uses_injected_price_repo_via_factory(strategy_cls):
     repo = _FakePriceRepo(_synthetic_single_prices())
     strat = instantiate_strategy(strategy_cls, {}, price_repo=repo)
 
-    assert strat._owns_engine is False
+    assert not hasattr(strat, "db_engine")
     assert strat.price_repo is repo
 
 

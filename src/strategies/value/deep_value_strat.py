@@ -377,9 +377,3 @@ class DeepValueStrategy(BaseStrategy):
         if latest_only:
             result = result.sort_values('date').groupby('ticker').last().reset_index()
         return result
-
-    def __del__(self):
-        """
-        Ensure proper cleanup by calling the base destructor.
-        """
-        super().__del__()

@@ -49,7 +49,7 @@ def test_garch_model_runs_with_fake_price_repo_and_no_db():
 
     result = model.generate_signals(["AAA.NS", "BBB.NS"])
 
-    assert model._owns_engine is False
+    assert not hasattr(model, "db_engine")
     # Fetched once in the main process, not once per worker
     assert len(repo.calls) == 1
     assert isinstance(result.index, pd.MultiIndex)

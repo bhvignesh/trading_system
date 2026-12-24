@@ -5,7 +5,9 @@ import numpy as np
 import logging
 from typing import Dict, Optional, Union, List
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 
 class WilliamsRStrategy(BaseStrategy):
@@ -70,7 +72,13 @@ class WilliamsRStrategy(BaseStrategy):
                           a DataFrame for backtesting or EOD signal forecast.
     """
     
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Williams %R Strategy.
 
@@ -78,7 +86,9 @@ class WilliamsRStrategy(BaseStrategy):
             db_config: A database configuration object.
             params (dict, optional): Strategy-specific parameters.
         """
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger.info("WilliamsRStrategy initialized with parameters: %s", self.params)
         self.long_only = bool(self.params.get('long_only', True))
         # Epsilon for numerical stability in WR calculation (denominator + epsilon)
@@ -212,7 +222,7 @@ class WilliamsRStrategy(BaseStrategy):
             # Use data_lookback for full history if no dates, or required_lookback_for_calc if latest_only
             effective_lookback = required_lookback_for_calc if latest_only else data_lookback
 
-            df_all = self.get_historical_prices(
+            df_all = self.price_repo.get_historical_prices(
                 tickers=ticker, # Renamed for clarity
                 lookback=effective_lookback if not (start_date or end_date) else None,
                 from_date=start_date, 
@@ -283,7 +293,7 @@ class WilliamsRStrategy(BaseStrategy):
             required_lookback_for_calc = wr_period + 1
             effective_lookback = required_lookback_for_calc if latest_only else data_lookback
             
-            df = self.get_historical_prices(
+            df = self.price_repo.get_historical_prices(
                 ticker=ticker, # Renamed for clarity
                 lookback=effective_lookback if not (start_date or end_date) else None,
                 from_date=start_date, 

@@ -4,6 +4,7 @@ import pandas as pd
 import numpy as np
 import logging
 from typing import Dict, Optional, Tuple, Union, List
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
@@ -50,7 +51,13 @@ class StochasticStrategy(BaseStrategy):
         long_only (bool): If True, only long positions are allowed (default: True).
     """
     
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the StochasticStrategy with database configuration and strategy parameters.
         
@@ -60,7 +67,9 @@ class StochasticStrategy(BaseStrategy):
                                      stop_loss_pct, take_profit_pct, slippage_pct, transaction_cost_pct,
                                      and long_only.
         """
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.params.setdefault('long_only', True)
         self.logger = logging.getLogger(self.__class__.__name__)
         self._validate_and_set_params()
@@ -113,7 +122,7 @@ class StochasticStrategy(BaseStrategy):
             min_data_points = self.k_period + self.d_period - 1
 
             # Retrieve historical price data using the base class method.
-            prices = self.get_historical_prices(
+            prices = self.price_repo.get_historical_prices(
                 ticker,
                 from_date=start_date,
                 to_date=end_date,

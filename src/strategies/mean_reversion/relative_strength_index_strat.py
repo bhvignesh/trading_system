@@ -4,6 +4,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 import logging
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
@@ -61,7 +62,13 @@ class RSIStrategy(BaseStrategy):
     - Columns from RiskManager: 'position' (actual position after RM), 'return' (realized trade return),
       'cumulative_return', 'exit_type'.
     """
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initializes the RSIStrategy.
 
@@ -75,7 +82,9 @@ class RSIStrategy(BaseStrategy):
                 - Risk management parameters (e.g., 'stop_loss_pct', 'take_profit_pct', etc.)
                   as expected by the `RiskManager` class.
         """
-        super().__init__(db_config, params or {})
+        super().__init__(db_config=db_config, params=params or {}, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger = logging.getLogger(self.__class__.__name__)
         # Ensure default for long_only is set if not provided in params
         self.params.setdefault('long_only', True)
@@ -148,7 +157,7 @@ class RSIStrategy(BaseStrategy):
             # Fetch minimal data for the last RSI value + signal (requires 1 previous RSI for crossover)
             # RSI period + 1 for current RSI, +1 for previous RSI value for crossover check.
             lookback_needed = rsi_period + 2 
-            df = self.get_historical_prices(ticker, lookback=lookback_needed)
+            df = self.price_repo.get_historical_prices(ticker, lookback=lookback_needed)
             return df.sort_index() # Ensure data is chronologically sorted
 
         if start_date_str:
@@ -162,7 +171,7 @@ class RSIStrategy(BaseStrategy):
             self.logger.debug(
                 f"Original start date: {start_date_str}. Fetching data from adjusted start: {adjusted_start_str_for_query} for RSI warmup."
             )
-            df_full_range = self.get_historical_prices(
+            df_full_range = self.price_repo.get_historical_prices(
                 ticker, 
                 from_date=adjusted_start_str_for_query, 
                 to_date=end_date_str # end_date_str can be None
@@ -183,7 +192,7 @@ class RSIStrategy(BaseStrategy):
         else:
             # No start_date provided, fetch a general large history (e.g., for full backtest)
             # Using rsi_period + (252 trading days * 2 years) as a substantial lookback.
-            df = self.get_historical_prices(ticker, lookback=rsi_period + (252 * 2))
+            df = self.price_repo.get_historical_prices(ticker, lookback=rsi_period + (252 * 2))
             return df.sort_index()
 
 

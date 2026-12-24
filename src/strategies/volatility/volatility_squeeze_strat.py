@@ -4,6 +4,7 @@ import pandas as pd
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from typing import Dict, Optional, Union, List
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
@@ -78,7 +79,13 @@ class VolatilitySqueezeStrategy(BaseStrategy):
                         - Risk Managed: 'rm_strategy_return', 'rm_cumulative_return', 'rm_position', 'rm_action'
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Volatility Squeeze strategy with default and user-provided parameters.
         
@@ -102,7 +109,9 @@ class VolatilitySqueezeStrategy(BaseStrategy):
         }
         if params:
             default_params.update(params)
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
     def generate_signals(
         self,
@@ -136,9 +145,9 @@ class VolatilitySqueezeStrategy(BaseStrategy):
         """
         # Retrieve historical price data using the base class method.
         if start_date or end_date:
-            price_data = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
+            price_data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
         else:
-            price_data = self.get_historical_prices(ticker, lookback=252)
+            price_data = self.price_repo.get_historical_prices(ticker, lookback=252)
 
         # Define technical indicator parameters.
         bb_period = int(self.params['bb_period'])

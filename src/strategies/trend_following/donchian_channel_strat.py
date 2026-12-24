@@ -34,6 +34,7 @@ processing them in a vectorized groupwise fashion.
 import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
@@ -41,7 +42,13 @@ import numba  # Assumed to be available in the environment
 
 
 class DonchianChannelStrategy(BaseStrategy):
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Donchian Channel strategy with parameters for channel and risk management.
 
@@ -85,7 +92,9 @@ class DonchianChannelStrategy(BaseStrategy):
         if default_params['exit_lookback'] is None:
             default_params['exit_lookback'] = int(default_params['lookback_period'])
 
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
     def generate_signals(
         self,
@@ -134,7 +143,7 @@ class DonchianChannelStrategy(BaseStrategy):
         ) + 10
 
         # Retrieve price data from the database (vectorized retrieval for one or multiple tickers)
-        price_data = self.get_historical_prices(
+        price_data = self.price_repo.get_historical_prices(
             ticker,
             lookback=252,  # pulling sufficient historical data (about one trading year)
             from_date=start_date,

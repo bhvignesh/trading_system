@@ -6,7 +6,9 @@ from typing import Dict, Optional, Union, List
 import logging
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class GrahamDefensiveStrategy(BaseStrategy):
@@ -28,7 +30,14 @@ class GrahamDefensiveStrategy(BaseStrategy):
     dates. Finally, it calculates the corresponding metrics and applies the Graham criteria.
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Graham Defensive Strategy.
 
@@ -46,7 +55,14 @@ class GrahamDefensiveStrategy(BaseStrategy):
                     'min_criteria_met': 5
                   }
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.params = params or {
             'min_market_cap': 2e9,
             'min_current_ratio': 2.0,
@@ -125,7 +141,7 @@ class GrahamDefensiveStrategy(BaseStrategy):
         # Obtain historical prices for the period covering the financial statement dates
         from_date = financials.index.min().strftime('%Y-%m-%d')
         to_date = financials.index.max().strftime('%Y-%m-%d')
-        prices = self.get_historical_prices(ticker, from_date=from_date, to_date=to_date)
+        prices = self.price_repo.get_historical_prices(ticker, from_date=from_date, to_date=to_date)
         if prices.empty:
             return pd.DataFrame()
 
@@ -166,7 +182,7 @@ class GrahamDefensiveStrategy(BaseStrategy):
         dfs = []
 
         for stmt_type in ['balance_sheet', 'income_statement', 'cash_flow']:
-            stmt = self.get_financials(ticker, stmt_type, lookback=None)
+            stmt = self.fundamentals_repo.get_financials(ticker, stmt_type, lookback=None)
             if not stmt.empty:
                 # Append a suffix (e.g., _balance_sheet) to column names to avoid collisions
                 stmt = stmt.add_suffix(f'_{stmt_type}')

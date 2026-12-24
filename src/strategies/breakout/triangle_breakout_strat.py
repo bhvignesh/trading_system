@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Tuple, List, Union
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
@@ -63,7 +64,13 @@ class TriangleBreakout(BaseStrategy):
     (Docstring unchanged for brevity)
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         default_params = {
             'min_points': 5,
             'max_lookback': 60,
@@ -82,7 +89,9 @@ class TriangleBreakout(BaseStrategy):
 
         default_params['min_points'] = int(default_params['min_points'])
         default_params['max_lookback'] = int(default_params['max_lookback'])
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
     def generate_signals(
         self,
@@ -93,9 +102,9 @@ class TriangleBreakout(BaseStrategy):
         latest_only: bool = False
     ) -> pd.DataFrame:
         if start_date or end_date:
-            price_data = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
+            price_data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
         else:
-            price_data = self.get_historical_prices(ticker, lookback=self.params['max_lookback'] + 50)
+            price_data = self.price_repo.get_historical_prices(ticker, lookback=self.params['max_lookback'] + 50)
 
         if price_data.empty:
             self.logger.warning("No historical price data retrieved for ticker(s): %s.", ticker)

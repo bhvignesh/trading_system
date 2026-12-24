@@ -5,7 +5,8 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 import logging
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
 
@@ -67,7 +68,13 @@ class DisparityIndexStrategy(BaseStrategy):
     using efficient vectorized computations.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Disparity Index Strategy with risk management parameters.
         
@@ -76,7 +83,9 @@ class DisparityIndexStrategy(BaseStrategy):
             params (Dict, optional): Strategy-specific parameters.
         """
         params = params or {}
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         
         # Strategy-specific parameters
         self.di_lookback = int(params.get('di_lookback', 14))
@@ -165,9 +174,9 @@ class DisparityIndexStrategy(BaseStrategy):
             DataRetrievalError: If insufficient data is available to meet the requirements.
         """
         if latest_only:
-            prices_df = self.get_historical_prices(ticker, lookback=required_lookback)
+            prices_df = self.price_repo.get_historical_prices(ticker, lookback=required_lookback)
         else:
-            prices_df = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
+            prices_df = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
         
         if not self._validate_data(prices_df, min_records=required_lookback):
             raise DataRetrievalError(f"Insufficient data for {ticker}")

@@ -3,6 +3,7 @@
 import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
@@ -53,7 +54,13 @@ class CCIStrategy(BaseStrategy):
         - 'long_only': bool, if True, only long positions are allowed (default: True).
     """
     
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the CCIStrategy with provided database configuration and parameters.
         
@@ -80,7 +87,9 @@ class CCIStrategy(BaseStrategy):
         params = default_params | (params or {})
         self._validate_params(params)
         
-        super().__init__(db_config, params=params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.risk_manager = RiskManager(
             stop_loss_pct=params['stop_loss_pct'],
             take_profit_pct=params['take_profit_pct'],
@@ -194,13 +203,13 @@ class CCIStrategy(BaseStrategy):
                           (ticker, date) for multiple tickers.
         """
         if latest_only:
-            return self.get_historical_prices(
+            return self.price_repo.get_historical_prices(
                 ticker,
                 lookback=3 * int(self.params['cci_period']),
                 data_source=self.params['data_source']
             )
         else:
-            return self.get_historical_prices(
+            return self.price_repo.get_historical_prices(
                 ticker,
                 lookback=int(self.params['lookback_period']),
                 data_source=self.params['data_source'],

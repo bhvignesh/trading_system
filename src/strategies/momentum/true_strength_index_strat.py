@@ -6,7 +6,8 @@ import logging
 from typing import Dict, Optional, Union, List, Tuple
 
 # Assuming these imports are correct relative to the project structure
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig # Added for type hinting __init__
 
@@ -57,7 +58,13 @@ class TSIStrategy(BaseStrategy):
         - transaction_cost_pct (float): Transaction cost per transaction (default: 0.001).
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the TSIStrategy.
 
@@ -81,7 +88,9 @@ class TSIStrategy(BaseStrategy):
         # Merge provided params with defaults, prioritizing provided ones
         merged_params = {**default_params, **params}
 
-        super().__init__(db_config, merged_params) # Pass merged params to BaseStrategy
+        super().__init__(db_config=db_config, params=merged_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         # --- Strategy Parameters ---
         self.long_period = int(self.params['long_period'])
@@ -153,7 +162,7 @@ class TSIStrategy(BaseStrategy):
         try:
             # 1. Fetch Data with Lookback Buffer
             # Use get_historical_prices from BaseStrategy
-            prices_df = self.get_historical_prices(
+            prices_df = self.price_repo.get_historical_prices(
                 tickers=ticker,
                 from_date=start_date,
                 to_date=end_date,

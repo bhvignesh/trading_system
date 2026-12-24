@@ -4,17 +4,15 @@ import pandas as pd
 import numpy as np
 import warnings
 from arch import arch_model
-from typing import Dict, Optional, Union, List, Any # Added Any
-from sqlalchemy import text, bindparam # Added for static query execution
-from time import perf_counter # Added for static query execution
+from typing import Dict, Optional, Union, List
 
 from joblib import Parallel, delayed
 import multiprocessing
 import logging
 
-from src.strategies.base_strat import BaseStrategy # Keep for GARCHModel inheritance
+from src.data import PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
-from src.database.engine import create_db_engine # For creating engine in worker
 from src.strategies.risk_management import RiskManager
 
 # --- Helper functions for parallel processing ---
@@ -32,138 +30,9 @@ def _setup_worker_logger(name_prefix: str, ticker_symbol: str) -> logging.Logger
     logger.propagate = False 
     return logger
 
-# --- Static Data Fetching Utilities (adapted from BaseStrategy) ---
-
-def _execute_query_static(
-    db_engine: Any, # Expects an SQLAlchemy engine
-    logger: logging.Logger,
-    query: Any, 
-    params: dict, 
-    index_col: Optional[str] = None
-) -> pd.DataFrame:
-    """
-    Static version of _execute_query.
-    Executes a SQL query using a provided engine and logger.
-    """
-    t0 = perf_counter()
-    try:
-        with db_engine.connect() as connection:
-            result = connection.execute(query, params)
-            data = result.fetchall()
-            df = pd.DataFrame(data, columns=result.keys())
-            if index_col and index_col in df.columns:
-                df[index_col] = pd.to_datetime(df[index_col])
-                df = df.set_index(index_col).sort_index()
-    except Exception as e:
-        logger.error(f"Static DB query error: {str(e)}", exc_info=True)
-        raise # Re-raise to be caught by the worker task
-    t1 = perf_counter()
-    logger.debug(f"Static query executed in {t1 - t0:.4f} seconds. Query: {str(query).strip()[:100]}...")
-    return df
-
-def get_historical_prices_static(
-    db_engine: Any, # Expects an SQLAlchemy engine
-    logger: logging.Logger,
-    tickers: Union[str, List[str]],
-    lookback: Optional[int] = None,
-    data_source: str = 'yfinance',
-    from_date: Optional[str] = None,
-    to_date: Optional[str] = None
-) -> pd.DataFrame:
-    """
-    Static version of get_historical_prices.
-    Retrieves historical price data using a provided engine and logger.
-    Note: This static version does not use instance-level caching like BaseStrategy.
-    """
-    # Cache key for this function would be local if implemented, or not used.
-    # For simplicity, we'll omit complex caching here; joblib might already do some.
-    
-    t0 = perf_counter()
-    df = pd.DataFrame() # Initialize empty DataFrame
-
-    if isinstance(tickers, str):
-        # (Logic from BaseStrategy.get_historical_prices for single ticker)
-        params_dict = { # Renamed params to params_dict to avoid conflict
-            'ticker': tickers,
-            'data_source': data_source
-        }
-        base_query_str = """
-            SELECT date, open, high, low, close, volume 
-            FROM daily_prices
-            WHERE ticker = :ticker 
-            AND data_source = :data_source
-        """
-        if from_date:
-            base_query_str += " AND date >= :from_date"
-            params_dict['from_date'] = from_date
-        if to_date:
-            base_query_str += " AND date <= :to_date"
-            params_dict['to_date'] = to_date
-
-        if not from_date and not to_date:
-            if lookback is not None:
-                base_query_str += " ORDER BY date DESC LIMIT :lookback"
-                params_dict['lookback'] = lookback
-            else:
-                base_query_str += " ORDER BY date ASC"
-        else:
-            base_query_str += " ORDER BY date ASC"
-        
-        query = text(base_query_str)
-        df = _execute_query_static(db_engine, logger, query, params_dict, index_col='date')
-        if not from_date and not to_date and lookback is not None and not df.empty:
-            df = df.sort_index() # Ensure ascending order after DESC LIMIT
-        # df.index should already be datetime from _execute_query_static if index_col='date'
-
-    else: # List of tickers
-        # (Logic from BaseStrategy.get_historical_prices for multiple tickers)
-        params_dict = {
-            'tickers': tickers,
-            'data_source': data_source
-        }
-        base_query_str = """
-            SELECT date, open, high, low, close, volume, ticker
-            FROM daily_prices
-            WHERE ticker = ANY(:tickers) -- Using ANY for array binding if supported, or IN
-            AND data_source = :data_source
-        """ # Note: SQL IN syntax is `IN :tickers` with `expanding=True` for sqlalchemy
-          # Or `ticker = ANY(:tickers)` if passing a list/tuple directly if DB supports array.
-          # Given the original code used .bindparams(bindparam("tickers", expanding=True)),
-          # we'll stick to that logic with `IN`.
-
-        base_query_str_multi = """
-            SELECT date, open, high, low, close, volume, ticker
-            FROM daily_prices
-            WHERE ticker IN :tickers 
-            AND data_source = :data_source
-        """
-
-        if from_date:
-            base_query_str_multi += " AND date >= :from_date"
-            params_dict['from_date'] = from_date
-        if to_date:
-            base_query_str_multi += " AND date <= :to_date"
-            params_dict['to_date'] = to_date
-        
-        base_query_str_multi += " ORDER BY ticker, date ASC"
-        query = text(base_query_str_multi).bindparams(bindparam("tickers", expanding=True))
-
-        if not from_date and not to_date and lookback is not None:
-            df_full = _execute_query_static(db_engine, logger, query, params_dict)
-            if not df_full.empty:
-                df = df_full.groupby('ticker', group_keys=False).apply(lambda group: group.iloc[-lookback:])
-            else:
-                df = df_full # empty
-        else:
-            df = _execute_query_static(db_engine, logger, query, params_dict)
-
-        if not df.empty:
-            df['date'] = pd.to_datetime(df['date'])
-            df = df.set_index(['ticker', 'date']).sort_index()
-
-    t1 = perf_counter()
-    logger.debug(f"get_historical_prices_static for {tickers} executed in {t1 - t0:.4f} seconds. Found {len(df)} rows.")
-    return df
+# Note: _execute_query_static and get_historical_prices_static were removed here.
+# Prices are now fetched once in the main process via PriceRepository and passed
+# to workers as plain DataFrames — eliminating copy-pasted SQL and per-worker DB engines.
 
 
 # --- Worker Task and Signal Generation (modified) ---
@@ -328,88 +197,32 @@ def _generate_signal_for_ticker_static(
     return result_with_rm
 
 def _garch_worker_task(
-    ticker_symbol: str, 
-    start_date_str: Optional[str], 
-    end_date_str: Optional[str], 
-    initial_position: int, 
+    ticker_symbol: str,
+    price_data: pd.DataFrame,
+    start_date_str: Optional[str],
+    initial_position: int,
     latest_only: bool,
-    db_config_dict: dict, 
-    strategy_params: dict
-    ) -> Optional[pd.DataFrame]:
-    """
-    Worker function for processing a single ticker in parallel.
-    Initializes DB engine locally and uses static methods for data fetching.
-    """
+    strategy_params: dict,
+) -> Optional[pd.DataFrame]:
+    """Pure CPU worker for fitting GARCH signals on one ticker's DataFrame."""
     logger = _setup_worker_logger("garch_worker", ticker_symbol)
-    db_engine = None # Initialize to None
+    window_size = int(strategy_params["window_size"])
+    min_required_records = window_size + int(strategy_params.get("min_additional_records", 50))
 
-    try:
-        # Reconstruct DatabaseConfig and create a new engine for this worker
-        db_config_instance = DatabaseConfig(**db_config_dict)
-        db_engine = create_db_engine(db_config_instance)
-        logger.info(f"[{ticker_symbol}] Worker DB engine created.")
-        
-    except Exception as e:
-        logger.error(f"[{ticker_symbol}] Error initializing DB engine in worker: {e}", exc_info=True)
-        if db_engine: db_engine.dispose()
-        return None
-
-    window_size = int(strategy_params['window_size'])
-    price_data = pd.DataFrame() # Initialize
-    try:
-        if start_date_str:
-            start_date_dt = pd.to_datetime(start_date_str)
-            buffer_days = window_size * 3 
-            fetch_from_date = (start_date_dt - pd.Timedelta(days=buffer_days)).strftime('%Y-%m-%d')
-            price_data = get_historical_prices_static(
-                db_engine, logger, ticker_symbol, 
-                from_date=fetch_from_date, to_date=end_date_str,
-                data_source=strategy_params.get('data_source', 'yfinance') # Assuming data_source can be in params
-            )
-        else:
-            default_lookback = int(strategy_params.get('default_lookback_days', max(500, window_size + 250)))
-            price_data = get_historical_prices_static(
-                db_engine, logger, ticker_symbol, 
-                lookback=default_lookback,
-                data_source=strategy_params.get('data_source', 'yfinance')
-            )
-    except Exception as e:
-        logger.error(f"[{ticker_symbol}] Error fetching historical prices using static method: {e}", exc_info=True)
-        if db_engine: db_engine.dispose()
-        return None
-
-    min_required_records = window_size + int(strategy_params.get('min_additional_records', 50))
     if not _validate_data_static(price_data, min_records=min_required_records, ticker_symbol=ticker_symbol, logger=logger):
-        logger.warning(f"[{ticker_symbol}] Data validation failed. Need {min_required_records}, got {len(price_data) if price_data is not None else 'None/Empty'}.")
-        if db_engine: db_engine.dispose()
+        logger.warning(
+            f"[{ticker_symbol}] Data validation failed. Need {min_required_records}, "
+            f"got {len(price_data) if price_data is not None else 'None/Empty'}."
+        )
         return None
-    
-    # NOTE: get_historical_prices_static for a single ticker already returns data for that ticker only,
-    # so no need to .xs() if it's correctly implemented.
-    # If it could return MultiIndex, then this is needed:
-    price_data_tic = price_data
-    if isinstance(price_data.index, pd.MultiIndex): # Defensive check
-        if ticker_symbol in price_data.index.get_level_values('ticker'):
-            price_data_tic = price_data.xs(ticker_symbol, level='ticker')
-        else: # This case should ideally not happen if get_historical_prices_static is correct for single ticker
-            logger.warning(f"[{ticker_symbol}] Ticker not found in MultiIndex data from static fetcher (unexpected).")
-            if db_engine: db_engine.dispose()
-            return None
-    
-    signal_df = None # Initialize
+
     try:
         signal_df = _generate_signal_for_ticker_static(
-            ticker_symbol, price_data_tic, initial_position, strategy_params, logger
+            ticker_symbol, price_data, initial_position, strategy_params, logger
         )
-    except Exception as e: 
+    except Exception as e:
         logger.error(f"[{ticker_symbol}] Unhandled error in _generate_signal_for_ticker_static: {e}", exc_info=True)
-        if db_engine: db_engine.dispose()
-        return None 
-    
-    # Dispose DB engine after use in this worker
-    if db_engine:
-        db_engine.dispose()
-        logger.info(f"[{ticker_symbol}] Worker DB engine disposed.")
+        return None
 
     if signal_df is None or signal_df.empty:
         logger.info(f"[{ticker_symbol}] No signals generated or an error occurred in _generate_signal_for_ticker_static.")
@@ -417,22 +230,16 @@ def _garch_worker_task(
 
     if start_date_str:
         signal_df = signal_df.loc[signal_df.index >= pd.to_datetime(start_date_str)]
-    
-    if signal_df.empty: 
-         logger.info(f"[{ticker_symbol}] No signals remaining after filtering for start_date {start_date_str}.")
-         return None
+
+    if signal_df.empty:
+        logger.info(f"[{ticker_symbol}] No signals remaining after filtering for start_date {start_date_str}.")
+        return None
 
     if latest_only:
-        if not signal_df.empty:
-            signal_df = signal_df.iloc[[-1]]
-        if signal_df.empty: 
-            return None 
-    
-    if not signal_df.empty:
-        signal_df['ticker'] = ticker_symbol 
-        return signal_df
-    else:
-        return None
+        signal_df = signal_df.iloc[[-1]]
+
+    signal_df["ticker"] = ticker_symbol
+    return signal_df
 
 
 # --- GARCHModel Class Definition ---
@@ -442,10 +249,18 @@ class GARCHModel(BaseStrategy): # GARCHModel still inherits from BaseStrategy
     (Full docstring from original code)
     """
     
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None, n_jobs: Optional[int] = None):
-        """
-        Initialize the GARCH Model strategy.
-        (Full docstring from original code)
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        n_jobs: Optional[int] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
+        """Initialize the GARCH Model strategy.
+
+        Preferred usage: ``GARCHModel(price_repo=repo, params=params, n_jobs=...)``
+        Legacy usage (kept until Step 7): ``GARCHModel(db_config, params, n_jobs=...)``
         """
         default_params = {
             'window_size': 100, 'forecast_horizon': 1, 'vol_threshold': 0.1,
@@ -453,28 +268,14 @@ class GARCHModel(BaseStrategy): # GARCHModel still inherits from BaseStrategy
             'take_profit_pct': 0.10, 'slippage_pct': 0.001, 'trailing_stop_pct': 0.00,
             'transaction_cost_pct': 0.001, 'long_only': True,
             'default_lookback_days': 500, 'min_additional_records': 50,
-            'data_source': 'yfinance' # Added default data_source
+            'data_source': 'yfinance'
         }
         if params:
             default_params.update(params)
-        
-        # Convert db_config to serializable dict for pickling
-        if hasattr(db_config, 'to_dict') and callable(db_config.to_dict):
-            self.db_config_params = db_config.to_dict()
-        elif isinstance(db_config, dict):
-             self.db_config_params = db_config.copy()
-        elif hasattr(db_config, '__dict__'): 
-             self.db_config_params = db_config.__dict__.copy()
-        else:
-            raise TypeError(
-                "db_config could not be converted to a dictionary for pickling. "
-                "Ensure it has a .to_dict() method, is a dataclass, or is a simple object "
-                "whose __dict__ attribute contains its serializable state."
-            )
 
-        # BaseStrategy __init__ is called for the main GARCHModel instance.
-        # This sets up self.db_engine, self.logger, self.params for the *main* process.
-        super().__init__(db_config, default_params) 
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         
         if n_jobs is None or n_jobs == -1: 
             self.n_jobs = multiprocessing.cpu_count()
@@ -500,21 +301,67 @@ class GARCHModel(BaseStrategy): # GARCHModel still inherits from BaseStrategy
         Generate trading signals based on GARCH volatility forecasts.
         This method orchestrates parallel processing of tickers.
         """
-        tickers_list = [ticker] if isinstance(ticker, str) else ticker
-        
-        tasks = [
-            delayed(_garch_worker_task)(
-                tic, 
-                start_date, 
-                end_date, 
-                initial_position, 
-                latest_only,
-                self.db_config_params,    # Serialized DB config for worker
-                self.params.copy()        # Strategy params for worker
-            ) for tic in tickers_list
-        ]
-        
-        self.logger.info(f"Starting GARCH signal generation for {len(tickers_list)} ticker(s) using {self.n_jobs} parallel job(s).")
+        tickers_list = [ticker] if isinstance(ticker, str) else list(ticker)
+        if not tickers_list:
+            return pd.DataFrame()
+
+        # Fetch all price data ONCE in the main process via PriceRepository,
+        # so parallel workers only do pure CPU GARCH fitting (no DB engines or SQL).
+        window_size = int(self.params["window_size"])
+        data_source = self.params.get("data_source", "yfinance")
+        if start_date:
+            fetch_from_date = (
+                pd.to_datetime(start_date) - pd.Timedelta(days=window_size * 3)
+            ).strftime("%Y-%m-%d")
+            all_prices = self.price_repo.get_historical_prices(
+                tickers_list,
+                from_date=fetch_from_date,
+                to_date=end_date,
+                data_source=data_source,
+            )
+        else:
+            default_lookback = int(
+                self.params.get("default_lookback_days", max(500, window_size + 250))
+            )
+            all_prices = self.price_repo.get_historical_prices(
+                tickers_list,
+                lookback=default_lookback,
+                data_source=data_source,
+            )
+
+        if all_prices.empty:
+            self.logger.warning("No price data found for requested ticker(s).")
+            return pd.DataFrame()
+
+        tasks = []
+        params_copy = self.params.copy()
+        for tic in tickers_list:
+            if isinstance(all_prices.index, pd.MultiIndex):
+                if tic not in all_prices.index.get_level_values("ticker"):
+                    continue
+                price_data_tic = all_prices.xs(tic, level="ticker")
+            else:
+                price_data_tic = all_prices
+
+            tasks.append(
+                delayed(_garch_worker_task)(
+                    tic,
+                    price_data_tic,
+                    start_date,
+                    initial_position,
+                    latest_only,
+                    params_copy,
+                )
+            )
+
+        if not tasks:
+            self.logger.warning("No matching tickers found in fetched price data.")
+            return pd.DataFrame()
+
+        self.logger.info(
+            f"Starting GARCH signal generation for {len(tasks)} ticker(s) "
+            f"using {self.n_jobs} parallel job(s)."
+        )
         
         processed_results = []
         try:

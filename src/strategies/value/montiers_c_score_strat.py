@@ -38,7 +38,9 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class MontiersCScoreStrategy(BaseStrategy):
@@ -56,7 +58,14 @@ class MontiersCScoreStrategy(BaseStrategy):
             - 'working_capital_decline_threshold': Threshold for working capital decline (default 0.1).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Montier's C-Score strategy.
         
@@ -64,7 +73,14 @@ class MontiersCScoreStrategy(BaseStrategy):
             db_config: Database configuration settings.
             params (dict, optional): Dictionary to override default parameters.
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         # Set default parameters optimized for the Indian market (NSE/BSE)
         default_params = {
             'accrual_ratio_threshold': 0.10,         # accrual = (net_income - operating_cash_flow) / total_assets
@@ -107,9 +123,9 @@ class MontiersCScoreStrategy(BaseStrategy):
         """
         try:
             # Retrieve all available financial data for the ticker(s)
-            income_df = self.get_financials(tickers, 'income_statement', lookback=None)
-            cf_df = self.get_financials(tickers, 'cash_flow', lookback=None)
-            bs_df = self.get_financials(tickers, 'balance_sheet', lookback=None)
+            income_df = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)
+            cf_df = self.fundamentals_repo.get_financials(tickers, 'cash_flow', lookback=None)
+            bs_df = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
 
             # Ensure we have sufficient data across all three statements
             if income_df.empty or cf_df.empty or bs_df.empty:
@@ -267,7 +283,7 @@ class MontiersCScoreStrategy(BaseStrategy):
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data over the determined date range.
-        price_df = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+        price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
         if price_df.empty:
             return pd.DataFrame()
 

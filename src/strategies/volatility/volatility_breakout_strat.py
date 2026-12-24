@@ -3,6 +3,7 @@
 import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
@@ -68,7 +69,13 @@ class VolatilityBreakout(BaseStrategy):
         The index is a datetime index for a single ticker or a MultiIndex (ticker, date) for multiple tickers.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """Initialize the Volatility Breakout strategy with default and user-provided parameters."""
         default_params = {
             'lookback_period': 20,
@@ -84,7 +91,9 @@ class VolatilityBreakout(BaseStrategy):
         }
         if params:
             default_params.update(params)
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
     def generate_signals(self,
                          ticker: Union[str, List[str]],
@@ -126,7 +135,7 @@ class VolatilityBreakout(BaseStrategy):
             normalized signal strength, and risk-managed trading performance metrics.
         """
         # Retrieve historical price data from the database.
-        price_data = self.get_historical_prices(ticker, lookback=252, from_date=start_date, to_date=end_date)
+        price_data = self.price_repo.get_historical_prices(ticker, lookback=252, from_date=start_date, to_date=end_date)
 
         # Validate that there is sufficient data for computation.
         if ("ticker" in price_data.index.names and 

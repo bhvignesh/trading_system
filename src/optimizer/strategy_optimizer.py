@@ -20,6 +20,10 @@ from functools import partial
 import traceback
 
 from src.optimizer.performance_evaluator import PerformanceEvaluator, MetricsDict
+from src.optimizer.strategy_factory import (
+    create_data_repositories,
+    instantiate_strategy,
+)
 
 # Configure module-level logger
 logger = logging.getLogger(__name__)
@@ -86,6 +90,12 @@ class StrategyOptimizer:
         self.strategy_class = strategy_class
         self.db_config = db_config
         self.search_space = search_space
+        # Repositories are created lazily per process so multiprocessing.Pool
+        # never tries to pickle a live SQLAlchemy Engine.
+        self._engine = None
+        self._price_repo = None
+        self._fundamentals_repo = None
+        self._signal_repo = None
         self.tickers = tickers
         self.start_date = pd.to_datetime(start_date)
         self.end_date = pd.to_datetime(end_date)
@@ -286,6 +296,29 @@ class StrategyOptimizer:
             logger.error(traceback.format_exc())
             return {}
 
+    def _get_repos(self):
+        """Return shared repositories for the current process, creating them once."""
+        if self._price_repo is None and self.db_config is not None:
+            (
+                self._engine,
+                self._price_repo,
+                self._fundamentals_repo,
+                self._signal_repo,
+            ) = create_data_repositories(self.db_config)
+        return self._price_repo, self._fundamentals_repo, self._signal_repo
+
+    def _create_strategy(self, params: Dict[str, Any]):
+        """Build a strategy instance reusing shared repositories when supported."""
+        price_repo, fundamentals_repo, signal_repo = self._get_repos()
+        return instantiate_strategy(
+            self.strategy_class,
+            params,
+            db_config=self.db_config,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+            signal_repo=signal_repo,
+        )
+
     def _evaluate_fold(self, params: Dict[str, Any], fold_idx: int) -> Dict[str, Any]:
         """
         Evaluate strategy performance for a single fold using portfolio metrics.
@@ -307,7 +340,7 @@ class StrategyOptimizer:
         logger.info(f"Evaluating Fold {fold_idx + 1}/{self.cv_folds} ({fold_label}) with params: {params}")
 
         try:
-            strategy_instance = self.strategy_class(self.db_config, params)
+            strategy_instance = self._create_strategy(params)
             signals_dict = self._generate_signals_batch(strategy_instance, fold_start, fold_end)
 
             if signals_dict:

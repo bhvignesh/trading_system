@@ -6,7 +6,8 @@ import logging
 from typing import Dict, Optional, Tuple, Union, List
 
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 
 
@@ -55,11 +56,19 @@ class SupertrendStrategy(BaseStrategy):
     The strategy supports both full backtesting (using a clear start_date and end_date)
     and latest signal forecasting (by setting latest_only=True).
     """
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         default_params = {'lookback': 10, 'multiplier': 3.0, 'long_only': True}
         if params:
             default_params.update(params)
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger = logging.getLogger(self.__class__.__name__)
         self.long_only = bool(self.params.get('long_only', True))
         # Initialize RiskManager with risk-related parameters from params (if provided)
@@ -158,7 +167,7 @@ class SupertrendStrategy(BaseStrategy):
         lookback = int(self.params['lookback'])
         min_records = max(lookback * 3, 252)  # Minimum records for indicator stability.
         try:
-            return self.get_historical_prices(
+            return self.price_repo.get_historical_prices(
                 tickers=ticker,
                 from_date=start_date,
                 to_date=end_date,

@@ -7,7 +7,9 @@ import numpy as np
 from datetime import timedelta
 from typing import Dict, Optional, Union, List
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class TrendingValueStrategy(BaseStrategy):
@@ -44,7 +46,14 @@ class TrendingValueStrategy(BaseStrategy):
     Default parameter values have been chosen to optimize for the Indian market (NSE and BSE).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Trending Value strategy.
         
@@ -60,7 +69,14 @@ class TrendingValueStrategy(BaseStrategy):
                 - momentum_12m_days: 365 (lookback period for 12-month momentum)
                 - min_market_cap: 100e6 (minimum market cap requirement)
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.params = params or {
             'w_pe': 1.0,
             'w_ps': 1.0,
@@ -107,8 +123,8 @@ class TrendingValueStrategy(BaseStrategy):
         """
         try:
             # Retrieve complete financial data (all available dates) for income statement and balance sheet.
-            income_df = self.get_financials(tickers, statement_type='income_statement', lookback=None)
-            balance_df = self.get_financials(tickers, statement_type='balance_sheet', lookback=None)
+            income_df = self.fundamentals_repo.get_financials(tickers, statement_type='income_statement', lookback=None)
+            balance_df = self.fundamentals_repo.get_financials(tickers, statement_type='balance_sheet', lookback=None)
 
             # Validate that both financial statements have been retrieved.
             if income_df.empty or balance_df.empty:
@@ -268,7 +284,7 @@ class TrendingValueStrategy(BaseStrategy):
         # Determine the date range from the fundamental data.
         min_date = merged_data['date'].min().strftime('%Y-%m-%d')
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
-        price_df = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+        price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
         if price_df.empty:
             return pd.DataFrame()
         # Reset index so that 'ticker' and 'date' are explicit columns.
@@ -315,7 +331,7 @@ class TrendingValueStrategy(BaseStrategy):
         extended_from_date = (min_date - pd.Timedelta(days=buffer_days)).strftime('%Y-%m-%d')
         extended_to_date = max_date.strftime('%Y-%m-%d')
 
-        ext_price_df = self.get_historical_prices(tickers, from_date=extended_from_date, to_date=extended_to_date)
+        ext_price_df = self.price_repo.get_historical_prices(tickers, from_date=extended_from_date, to_date=extended_to_date)
         if ext_price_df.empty:
             self.logger.warning("Extended price data retrieval failed for momentum calculation.")
             data['momentum'] = np.nan

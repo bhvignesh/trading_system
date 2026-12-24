@@ -3,6 +3,7 @@
 import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
+from src.data import PriceRepository
 from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
@@ -59,7 +60,13 @@ class ParabolicSARStrategy(BaseStrategy):
             - And columns added by RiskManager: 'position', 'return', 'cumulative_return', 'exit_type'.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Parabolic SAR strategy.
         
@@ -87,7 +94,9 @@ class ParabolicSARStrategy(BaseStrategy):
         if params:
             current_params.update(params)
         
-        super().__init__(db_config, current_params)
+        super().__init__(db_config=db_config, params=current_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         # Minimum data length required for calculations (primarily driven by ATR period)
         self.min_data_len = max(2, self.params.get('atr_period', 14))
@@ -122,7 +131,7 @@ class ParabolicSARStrategy(BaseStrategy):
         if not (start_date or end_date): # If no date range, use lookback
             lookback = max(252, self.min_data_len + 50) # Ensure enough data plus buffer
 
-        price_data = self.get_historical_prices(
+        price_data = self.price_repo.get_historical_prices(
             ticker,
             lookback=lookback,
             from_date=start_date,

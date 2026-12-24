@@ -49,7 +49,8 @@ try:
 except ImportError:
     HAS_SLIDING = False
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -147,7 +148,13 @@ def _calculate_ema_numpy(data: np.ndarray, alpha: float) -> np.ndarray:
 
 
 class GarchXStrategyStrategy(BaseStrategy):
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         default_params = {
             'mode': "train",
             'forecast_horizon': 30,
@@ -175,7 +182,9 @@ class GarchXStrategyStrategy(BaseStrategy):
             'transaction_cost_pct': 0.001,
         }
         default_params.update(params or {})
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         self.mode = self.params.get("mode", "train")
         if self.mode not in ["train", "forecast"]:
@@ -297,11 +306,11 @@ class GarchXStrategyStrategy(BaseStrategy):
             lookback_buffer = max(self.forecast_lookback, self.forecast_horizon) + 50
 
             if start_date and end_date:
-                _ = self.get_historical_prices(
+                _ = self.price_repo.get_historical_prices(
                     tickers, from_date=start_date, to_date=end_date, lookback=lookback_buffer
                 )
             else:
-                _ = self.get_historical_prices(tickers, lookback=lookback_buffer)
+                _ = self.price_repo.get_historical_prices(tickers, lookback=lookback_buffer)
 
             self.logger.info(f"Pre-fetched data for {len(tickers)} tickers")
 
@@ -320,11 +329,11 @@ class GarchXStrategyStrategy(BaseStrategy):
             lookback_buffer = max(self.forecast_lookback, self.forecast_horizon) + 50
 
             if start_date and end_date:
-                data = self.get_historical_prices(
+                data = self.price_repo.get_historical_prices(
                     ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer
                 )
             else:
-                data = self.get_historical_prices(ticker, lookback=lookback_buffer)
+                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
 
             if data.empty or len(data) < self.forecast_lookback:
                 self.logger.warning(f"Insufficient data for {ticker}: {len(data)} records")
@@ -1058,11 +1067,11 @@ class GarchXStrategyStrategy(BaseStrategy):
             lookback_buffer = max(self.forecast_lookback, self.forecast_horizon) + 50
 
             if start_date and end_date:
-                data = self.get_historical_prices(
+                data = self.price_repo.get_historical_prices(
                     ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer
                 )
             else:
-                data = self.get_historical_prices(ticker, lookback=lookback_buffer)
+                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
 
             if data.empty:
                 self.logger.warning(f"No data retrieved for {ticker}")

@@ -5,7 +5,9 @@ import numpy as np
 from typing import Dict, Optional, List, Union
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class DeepValueStrategy(BaseStrategy):
@@ -31,7 +33,14 @@ class DeepValueStrategy(BaseStrategy):
         db_engine: SQLAlchemy engine for database connections.
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize DeepValueStrategy with database configuration and parameters.
         
@@ -47,7 +56,14 @@ class DeepValueStrategy(BaseStrategy):
                     - score_weights: [1.0, 1.0, 0.8, 0.7] for PE, PB, Dividend, DE metrics.
                     - min_statements: Minimum count of fundamental fields required per row.
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.ratio_columns = ['pe_ratio', 'pb_ratio', 'dividend_yield', 'debt_to_equity']
         self.default_params = {
             'min_market_cap': 1e8,  # $100M default market cap cutoff
@@ -98,7 +114,7 @@ class DeepValueStrategy(BaseStrategy):
 
             # Step 2: Retrieve historical prices for the range of financial report dates.
             report_dates = combined_fin.index.get_level_values('date').unique().tolist()
-            prices = self.get_historical_prices(
+            prices = self.price_repo.get_historical_prices(
                 tickers=ticker_list,
                 from_date=min(report_dates).strftime('%Y-%m-%d'),
                 to_date=max(report_dates).strftime('%Y-%m-%d')
@@ -137,7 +153,7 @@ class DeepValueStrategy(BaseStrategy):
         dfs = []
         for stmt_type in ['balance_sheet', 'income_statement', 'cash_flow']:
             try:
-                df_stmt = self.get_financials(tickers, stmt_type)
+                df_stmt = self.fundamentals_repo.get_financials(tickers, stmt_type)
                 if not df_stmt.empty:
                     dfs.append(df_stmt.reset_index())
             except DataRetrievalError as dr_err:
@@ -200,7 +216,7 @@ class DeepValueStrategy(BaseStrategy):
 
         # If shares outstanding is still mostly missing, fill from company_info.
         if merged['shares_outstanding'].isnull().all():
-            comp_info = self.get_company_info(merged.index.get_level_values('ticker').unique().tolist())
+            comp_info = self.fundamentals_repo.get_company_info(merged.index.get_level_values('ticker').unique().tolist())
             if not comp_info.empty:
                 if isinstance(comp_info, pd.Series):
                     comp_info = comp_info.to_frame().reset_index()
@@ -249,7 +265,7 @@ class DeepValueStrategy(BaseStrategy):
         """
         # Retrieve company info for fallback values.
         ticker_list = data.reset_index()['ticker'].unique().tolist()
-        comp_info = self.get_company_info(ticker_list)
+        comp_info = self.fundamentals_repo.get_company_info(ticker_list)
         if isinstance(comp_info, pd.Series):
             comp_info = comp_info.to_frame().reset_index()
         else:
@@ -361,9 +377,3 @@ class DeepValueStrategy(BaseStrategy):
         if latest_only:
             result = result.sort_values('date').groupby('ticker').last().reset_index()
         return result
-
-    def __del__(self):
-        """
-        Ensure proper cleanup by calling the base destructor.
-        """
-        super().__del__()

@@ -16,7 +16,8 @@ from typing import Union, List, Dict, Any, Optional, Tuple
 from functools import partial
 from tqdm import tqdm # Optional: for progress bars
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -70,7 +71,13 @@ class ProphetMomentumStrategy(BaseStrategy):
     """
     MODES = ['backtest', 'tune_prophet', 'tune_strategy', 'train', 'forecast']
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Prophet Momentum Strategy.
 
@@ -144,7 +151,9 @@ class ProphetMomentumStrategy(BaseStrategy):
             default_params.update(params)
 
 
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         self.mode = self.params.get('mode', 'backtest')
         if self.mode not in self.MODES:
@@ -751,7 +760,7 @@ class ProphetMomentumStrategy(BaseStrategy):
         # Fetch all potentially needed data upfront (with buffer)
         buffer_days = int(self.params['lookback_years'] * 365.25 + 90) # Lookback + extra buffer
         overall_start_date = (pd.to_datetime(start_date) - pd.Timedelta(days=buffer_days)).strftime('%Y-%m-%d')
-        all_data = self.get_historical_prices(tickers, from_date=overall_start_date, to_date=end_date)
+        all_data = self.price_repo.get_historical_prices(tickers, from_date=overall_start_date, to_date=end_date)
 
         if all_data.empty:
             self.logger.error("No historical data found for the specified tickers and date range.")
@@ -1096,7 +1105,7 @@ class ProphetMomentumStrategy(BaseStrategy):
             # Tune Prophet params for each ticker (or globally) and save them.
             # Fetch data needed for tuning (e.g., last N years up to end_date)
             tune_hist_start = (pd.to_datetime(end_date) - pd.DateOffset(years=self.params['lookback_years'])).strftime('%Y-%m-%d')
-            tuning_data = self.get_historical_prices(tickers, from_date=tune_hist_start, to_date=end_date)
+            tuning_data = self.price_repo.get_historical_prices(tickers, from_date=tune_hist_start, to_date=end_date)
 
             if tuning_data.empty:
                  self.logger.error("No data found for Prophet tuning period.")
@@ -1130,7 +1139,7 @@ class ProphetMomentumStrategy(BaseStrategy):
         elif mode == 'train':
             # Train final model using data up to end_date and best params, then save.
             train_start = (pd.to_datetime(end_date) - pd.DateOffset(years=self.params['lookback_years'])).strftime('%Y-%m-%d')
-            training_data = self.get_historical_prices(tickers, from_date=train_start, to_date=end_date)
+            training_data = self.price_repo.get_historical_prices(tickers, from_date=train_start, to_date=end_date)
 
             if training_data.empty:
                  self.logger.error("No data found for training period.")
@@ -1184,7 +1193,7 @@ class ProphetMomentumStrategy(BaseStrategy):
             self.logger.info("Generating latest forecast/signal...")
             # Fetch recent data (lookback_years + buffer)
             lookback_days = int(self.params['lookback_years'] * 365.25 + 60) # Need enough for RSI/HMM + Prophet fit
-            forecast_data = self.get_historical_prices(tickers, lookback=lookback_days)
+            forecast_data = self.price_repo.get_historical_prices(tickers, lookback=lookback_days)
 
             if forecast_data.empty:
                 self.logger.error("No recent data found for forecast.")

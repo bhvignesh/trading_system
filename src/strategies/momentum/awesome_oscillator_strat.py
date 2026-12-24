@@ -66,12 +66,19 @@ import numpy as np
 import logging
 from typing import Dict, Optional, Union, List
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
 class AwesomeOscillatorStrategy(BaseStrategy):
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Awesome Oscillator Strategy.
 
@@ -89,7 +96,9 @@ class AwesomeOscillatorStrategy(BaseStrategy):
         """
         default_params = {'short_period': 5, 'long_period': 34, 'long_only': True}
         params = params or default_params
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.short_period = int(params.get('short_period', default_params['short_period']))
         self.long_period = int(params.get('long_period', default_params['long_period']))
         # Validate that short period is less than long period.
@@ -142,9 +151,9 @@ class AwesomeOscillatorStrategy(BaseStrategy):
             lookback_buffer = 2 * max(self.short_period, self.long_period)
             # Retrieve historical price data via the base class' get_historical_prices method.
             if start_date and end_date:
-                data = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
+                data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
             else:
-                data = self.get_historical_prices(ticker, lookback=lookback_buffer)
+                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
                 data = data.sort_index()
 
             # If multiple tickers are provided, process each ticker group separately.

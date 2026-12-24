@@ -7,7 +7,8 @@ from typing import Dict, Optional, Union, List
 from numba import njit
 
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy
 from src.strategies.risk_management import RiskManager
 
 
@@ -100,8 +101,16 @@ class AroonStrategy(BaseStrategy):
     Supports processing of a single ticker (str) or multiple tickers (List[str]). When multiple tickers
     are provided, vectorized (group-by-ticker) operations are used for speed.
     """
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
-        super().__init__(db_config, params)
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.lookback = int(self.params.get('lookback', 25))
         self.aroon_up_threshold = int(self.params.get('aroon_up_threshold', 70))
         self.aroon_down_threshold = int(self.params.get('aroon_down_threshold', 30))
@@ -256,9 +265,9 @@ class AroonStrategy(BaseStrategy):
         """
         if isinstance(ticker, list):
             if latest_only:
-                df = self.get_historical_prices(ticker, lookback=self.lookback)
+                df = self.price_repo.get_historical_prices(ticker, lookback=self.lookback)
             else:
-                df = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
+                df = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
             if df.empty:
                 return df
 
@@ -271,9 +280,9 @@ class AroonStrategy(BaseStrategy):
 
         else:
             if latest_only:
-                df = self.get_historical_prices(ticker, lookback=self.lookback)
+                df = self.price_repo.get_historical_prices(ticker, lookback=self.lookback)
             else:
-                df = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
+                df = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
             return self._process_single_ticker(df, initial_position, latest_only)
 
     def _validate_data(self, df: pd.DataFrame, min_records: int = 1) -> bool:

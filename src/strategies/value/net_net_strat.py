@@ -35,7 +35,9 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class NetNetStrategy(BaseStrategy):
@@ -56,7 +58,14 @@ class NetNetStrategy(BaseStrategy):
                                   to generate a buy signal.
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Net‑Net Strategy.
         
@@ -66,7 +75,14 @@ class NetNetStrategy(BaseStrategy):
                                      Default: {'netnet_threshold': 0.66}
         """
         # Initialize the BaseStrategy which sets up logging, caching, and db connection.
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.params = params or {
             'netnet_threshold': 0.66  # For example: price must be less than 66% of NCAV.
         }
@@ -123,7 +139,7 @@ class NetNetStrategy(BaseStrategy):
         """
         try:
             # Step 1: Retrieve balance sheet data
-            bs_df = self.get_financials(tickers, 'balance_sheet', lookback=None)
+            bs_df = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
             if bs_df.empty:
                 self.logger.warning("Balance sheet data is empty for tickers: %s", tickers)
                 return pd.DataFrame()
@@ -151,7 +167,7 @@ class NetNetStrategy(BaseStrategy):
             max_date = bs_df['date'].max().strftime('%Y-%m-%d')
 
             # Step 3: Retrieve historical price data over that date range.
-            price_df = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+            price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
             if price_df.empty:
                 self.logger.warning("Historical price data is empty for tickers: %s", tickers)
                 return pd.DataFrame()

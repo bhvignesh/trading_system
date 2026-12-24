@@ -7,7 +7,7 @@ from typing import Dict, Optional, Union, List, Tuple
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 
 # Initialize module logger
@@ -159,140 +159,55 @@ class RVIStrategy(BaseStrategy):
         Raises:
             DataRetrievalError: If insufficient data is found for a ticker.
         """
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         lookback = self.params['lookback']
         signal_strength_window = self.params['signal_strength_window']
         required_periods = max(lookback + 3, signal_strength_window) + 3 + 5
 
-        self.logger.info(f"Generating RVI signals for {ticker}...")
-        self.logger.debug(f"Required data periods: {required_periods}")
-
-        if isinstance(ticker, list):
-            # --- Multi-Ticker Processing ---
-            self.logger.debug(f"Processing multiple tickers: {len(ticker)}")
-            if latest_only:
-                 prices_df = self.price_repo.get_historical_prices(
-                     ticker, lookback=required_periods, data_source='yfinance'
-                 )
-            else:
-                 prices_df = self.price_repo.get_historical_prices(
-                     ticker, from_date=start_date, to_date=end_date, data_source='yfinance'
-                 )
-
-            if prices_df.empty:
-                self.logger.warning("No historical data retrieved for the given tickers and date range.")
-                return pd.DataFrame()
-
-            # Ensure the main DataFrame has the expected MultiIndex structure before grouping
-            if not isinstance(prices_df.index, pd.MultiIndex):
-                 self.logger.error("Multi-ticker fetch did not return a MultiIndex DataFrame. Check get_historical_prices.")
-                 # Attempt to fix if possible, otherwise return empty
-                 if 'ticker' in prices_df.columns and 'date' in prices_df.columns:
-                      prices_df['date'] = pd.to_datetime(prices_df['date'])
-                      prices_df = prices_df.set_index(['ticker', 'date']).sort_index()
-                      self.logger.warning("Attempted to fix index structure.")
-                 else:
-                      return pd.DataFrame()
-
-
-            grouped = prices_df.groupby('ticker', group_keys=False) # group_keys=False is slightly cleaner
-
-            results_list = []
-            processed_keys = [] # Keep track of tickers processed successfully
-
-            # Use ticker_name for loop variable to avoid confusion with the input list 'ticker'
-            # Iterate through the groups provided by groupby
-            for ticker_name, group_df_multi_idx in grouped:
-                self.logger.debug(f"Processing ticker: {ticker_name} with {len(group_df_multi_idx)} rows")
-                try:
-                    
-                    # Ensure the group has a DatetimeIndex for calculations and RiskManager
-                    # Drop the 'ticker' level from the index for this specific group's processing
-                    group_df = group_df_multi_idx.reset_index(level='ticker', drop=True)
-
-                    # Now validate the DataFrame with the simple DatetimeIndex
-                    if not self._validate_data(group_df, min_records=required_periods, ticker_name=ticker_name):
-                        self.logger.warning(f"Skipping ticker {ticker_name} due to insufficient/invalid data.")
-                        continue # Skip this ticker
-
-                    # Pass the correctly indexed group_df to calculations
-                    rvi, signal_line = self._calculate_rvi_components(group_df, lookback)
-                    signals_df = self._generate_signals_df(group_df, rvi, signal_line)
-
-                    # Apply Risk Management - signals_df now has DatetimeIndex
-                    risk_managed_df = self.risk_manager.apply(signals_df, initial_position)
-
-                    # Append the result (which has DatetimeIndex) to the list
-                    results_list.append(risk_managed_df)
-                    processed_keys.append(ticker_name) # Add key for successful processing
-
-                except Exception as e:
-                    self.logger.error(f"Error processing ticker {ticker_name}: {e}", exc_info=True)
-                    continue # Continue to the next ticker
-
-            if not results_list:
-                 self.logger.warning("No results generated successfully for any ticker.")
-                 return pd.DataFrame()
-
-            # Concatenate results using the keys of successfully processed tickers
-            # This rebuilds the MultiIndex correctly
-            final_df = pd.concat(results_list, keys=processed_keys, names=['ticker', 'date'])
-
-            if latest_only:
-                # Return the last row for each ticker using the final multi-indexed DataFrame
-                # Need to group again on the final frame
-                return final_df.groupby(level='ticker').tail(1)
-            else:
-                return final_df
-
+        self.logger.info(f"Generating RVI signals for {tickers_list}...")
+        if latest_only:
+            prices_df = self.price_repo.get_historical_prices(
+                tickers_list, lookback=required_periods, data_source='yfinance'
+            )
         else:
-            # --- Single Ticker Processing ---
-            ticker_name = ticker
-            self.logger.debug(f"Processing single ticker: {ticker_name}")
+            prices_df = self.price_repo.get_historical_prices(
+                tickers_list, from_date=start_date, to_date=end_date, data_source='yfinance'
+            )
+
+        if prices_df.empty:
+            self.logger.warning("No historical data retrieved for the given tickers and date range.")
+            return pd.DataFrame(index=empty_index)
+
+        results_list = []
+        processed_keys = []
+        for ticker_name, group_df_multi_idx in prices_df.groupby(level='ticker', sort=False):
             try:
-                if latest_only:
-                    prices_df = self.price_repo.get_historical_prices(ticker_name, lookback=required_periods, data_source='yfinance')
-                else:
-                    prices_df = self.price_repo.get_historical_prices(
-                        ticker_name, from_date=start_date, to_date=end_date, data_source='yfinance'
-                    )
+                group_df = group_df_multi_idx.droplevel('ticker')
+                if not self._validate_data(group_df, min_records=required_periods, ticker_name=ticker_name):
+                    self.logger.warning(f"Skipping ticker {ticker_name} due to insufficient/invalid data.")
+                    continue
 
-                # Single ticker fetch should already return DatetimeIndex from _execute_query
-                if not isinstance(prices_df.index, pd.DatetimeIndex):
-                     self.logger.error(f"Single ticker fetch for {ticker_name} did not return DatetimeIndex. Check get_historical_prices.")
-                     # Attempt fix or return empty
-                     if 'date' in prices_df.columns:
-                          prices_df['date'] = pd.to_datetime(prices_df['date'])
-                          prices_df = prices_df.set_index('date').sort_index()
-                          self.logger.warning("Attempted to fix index structure.")
-                     elif 'date' in prices_df.index.names: # If date is already the index name but not type
-                           prices_df.index = pd.to_datetime(prices_df.index)
-                           self.logger.warning("Attempted to fix index type.")
-                     else:
-                           return pd.DataFrame()
-
-
-                if not self._validate_data(prices_df, min_records=required_periods, ticker_name=ticker_name):
-                    self.logger.warning(f"Insufficient or invalid data for ticker {ticker_name}.")
-                    raise DataRetrievalError(f"Insufficient/invalid data for {ticker_name}")
-
-                # Calculations expect DatetimeIndex, which prices_df should have
-                rvi, signal_line = self._calculate_rvi_components(prices_df, lookback)
-                signals_df = self._generate_signals_df(prices_df, rvi, signal_line)
-
-                # Risk manager expects DatetimeIndex, which signals_df should have
-                result_df = self.risk_manager.apply(signals_df, initial_position)
-
-                if latest_only:
-                    return result_df.tail(1)
-                else:
-                    return result_df
-
-            except DataRetrievalError as e:
-                self.logger.error(f"Data retrieval error for {ticker_name}: {e}", exc_info=False)
-                raise # Re-raise the specific error
+                rvi, signal_line = self._calculate_rvi_components(group_df, lookback)
+                signals_df = self._generate_signals_df(group_df, rvi, signal_line)
+                risk_managed_df = self.risk_manager.apply(signals_df, initial_position)
+                results_list.append(risk_managed_df)
+                processed_keys.append(ticker_name)
             except Exception as e:
-                self.logger.error(f"Error processing single ticker {ticker_name}: {e}", exc_info=True)
-                return pd.DataFrame()
+                self.logger.error(f"Error processing ticker {ticker_name}: {e}", exc_info=True)
+                continue
+
+        if not results_list:
+            self.logger.warning("No results generated successfully for any ticker.")
+            return pd.DataFrame(index=empty_index)
+
+        final_df = pd.concat(results_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
+        if latest_only:
+            return final_df.groupby(level='ticker', group_keys=False).tail(1)
+        return final_df
             
 
     def _calculate_rvi_components(self, prices_df: pd.DataFrame, lookback: int) -> Tuple[pd.Series, pd.Series]:

@@ -7,7 +7,7 @@ from typing import Dict, Optional, Union, List
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 
 logger = logging.getLogger(__name__)
@@ -326,188 +326,94 @@ class CoppockCurveStrategy(BaseStrategy):
                           returns, and risk management details. Structure matches
                           AwesomeOscillatorStrategy output. Returns empty DataFrame on failure.
         """
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
         try:
-            # Determine lookback buffer needed for calculations
-            # Needs longest ROC/WMA, plus strength window, plus MA for strength, plus buffer
             min_periods_indicator = max(self.roc1_days, self.roc2_days, self.wma_lookback_days)
-            # Buffer needed depends on signal method conditions (e.g., zc_sustain_days, lookback_trend)
             signal_method_buffer = 0
             if self.method == 'zero_crossing' and self.zc_require_prior_state:
-                 signal_method_buffer = self.zc_sustain_days
+                signal_method_buffer = self.zc_sustain_days
             elif self.method == 'directional' and self.dir_require_prior_trend:
-                 signal_method_buffer = max(self.sustain_days * 2, 10) # lookback_trend
+                signal_method_buffer = max(self.sustain_days * 2, 10)
 
-            min_periods = min_periods_indicator + signal_method_buffer + self.strength_window + 21 + 5 # Extra buffer
+            min_periods = min_periods_indicator + signal_method_buffer + self.strength_window + 21 + 5
 
-            # Retrieve historical price data using BaseStrategy method
             data = self.price_repo.get_historical_prices(
-                tickers=ticker,
+                tickers=tickers_list,
                 from_date=start_date,
                 to_date=end_date,
-                lookback=min_periods if not (start_date or end_date) else None
+                lookback=min_periods if not (start_date or end_date) else None,
             )
-
-
             if data.empty:
-                 logger.warning(f"No historical price data found for {ticker} within the specified parameters.")
-                 return pd.DataFrame()
+                logger.warning(f"No historical price data found for {tickers_list}.")
+                return pd.DataFrame(index=empty_index)
 
-            data = data.sort_index() # Ensure data is sorted by date/ticker
-
+            data = data.sort_index()
+            rm_input_cols = ['signal', 'close', 'high', 'low', 'open']
             signals_list = []
-            # Handle MULTI-TICKER input (data has MultiIndex)
-            if isinstance(ticker, list):
-                 if not isinstance(data.index, pd.MultiIndex):
-                      logger.error("Expected MultiIndex for multiple tickers, but got single index.")
-                      return pd.DataFrame()
-                 # Assume level 0 of MultiIndex is the ticker identifier
-                 ticker_level_name = data.index.names[0] if data.index.names[0] else 0
-                 # Check if data is sorted appropriately for groupby
-                 if not data.index.is_monotonic_increasing:
-                     logger.warning("MultiIndex data is not sorted. Sorting by index.")
-                     data = data.sort_index()
+            processed_keys = []
 
-                 for tkr, group_data in data.groupby(level=ticker_level_name, sort=False): # Use sort=False if already sorted
-                      # Drop the ticker level from index for single ticker processing
-                     single_ticker_data = group_data.reset_index(level=ticker_level_name, drop=True)
+            for tkr, group_data in data.groupby(level='ticker', sort=False):
+                single_ticker_data = group_data.droplevel('ticker')
+                if not self._validate_data(single_ticker_data, min_records=min_periods):
+                    logger.warning(f"Insufficient data for {tkr} ({len(single_ticker_data)} records, need {min_periods}). Skipping.")
+                    continue
 
-                     if not self._validate_data(single_ticker_data, min_records=min_periods):
-                         logger.warning(f"Insufficient data for {tkr} after fetching ({len(single_ticker_data)} records, need {min_periods}). Skipping.")
-                         continue
-
-                     # Calculate raw signals and strength for this ticker
-                     sig_raw = self._calculate_signals_single(single_ticker_data)
-                     if sig_raw.empty:
-                         logger.warning(f"Signal calculation failed for ticker {tkr}. Skipping.")
-                         continue
-
-                     # Apply Risk Management
-                     rm_input_cols = ['signal', 'close', 'high', 'low', 'open']
-                     if not all(col in sig_raw.columns for col in rm_input_cols):
-                          logger.error(f"Ticker {tkr}: Raw signals DataFrame missing columns required by RiskManager: {rm_input_cols}. Skipping.")
-                          continue
-
-                     # Pass initial position (could be a dict handled by RM)
-                     # For now, assume RiskManager handles single int or dict if passed
-                     rm_initial_pos = initial_position # Pass the original arg, let RM handle dict if needed
-                     sig_rm = self.risk_manager.apply(sig_raw[rm_input_cols], rm_initial_pos) # Pass initial pos
-
-                     if sig_rm.empty:
-                         logger.warning(f"Risk management failed for ticker {tkr}. Skipping.")
-                         continue
-
-                     # Add back indicator and strength columns after RM
-                     sig_rm = sig_rm.join(sig_raw[['cc', 'signal_strength']], how='left')
-
-                     # Calculate additional metrics
-                     sig_rm['daily_return'] = sig_rm['close'].pct_change().fillna(0)
-                     sig_rm['strategy_return'] = sig_rm['daily_return'] * sig_rm['position'].shift(1).fillna(0)
-
-                     # Rename RM columns for consistency
-                     sig_rm.rename(columns={'return': 'rm_strategy_return',
-                                         'cumulative_return': 'rm_cumulative_return',
-                                         'exit_type': 'rm_action'}, inplace=True)
-
-                     # Add ticker identifier column
-                     sig_rm['ticker'] = tkr
-                     signals_list.append(sig_rm)
-
-                 if not signals_list:
-                     logger.warning("No signals generated for any ticker in the list.")
-                     return pd.DataFrame()
-
-                 # Concatenate results for all tickers
-                 signals = pd.concat(signals_list)
-                 # Restore the original MultiIndex structure if needed (RM might return Ticker as column)
-                 # This assumes RM output has date index and 'ticker' column if input was MultiIndex
-                 if 'ticker' in signals.columns and signals.index.name == 'date': # Common RM output format
-                    signals = signals.set_index(['ticker', signals.index]).sort_index()
-
-                 # Handle latest_only for multi-ticker: get last row per ticker
-                 if latest_only:
-                     # Ensure index is sorted before tail
-                     if not signals.index.is_monotonic_increasing: signals = signals.sort_index()
-                     signals = signals.groupby(level=ticker_level_name, group_keys=False).tail(1) # Works on MultiIndex
-
-
-            # Handle SINGLE-TICKER input
-            else:
-                if not isinstance(data.index, pd.DatetimeIndex):
-                     logger.error("Expected DatetimeIndex for single ticker, but got different index type.")
-                     return pd.DataFrame()
-                if not self._validate_data(data, min_records=min_periods):
-                    logger.warning(f"Insufficient data for {ticker} ({len(data)} records, need {min_periods}).")
-                    return pd.DataFrame()
-
-                # Calculate raw signals and strength
-                sig_raw = self._calculate_signals_single(data)
+                sig_raw = self._calculate_signals_single(single_ticker_data)
                 if sig_raw.empty:
-                    logger.warning(f"Signal calculation failed for ticker {ticker}.")
-                    return pd.DataFrame()
-
-                # Apply Risk Management
-                rm_input_cols = ['signal', 'close', 'high', 'low', 'open']
+                    logger.warning(f"Signal calculation failed for ticker {tkr}. Skipping.")
+                    continue
                 if not all(col in sig_raw.columns for col in rm_input_cols):
-                     logger.error(f"Ticker {ticker}: Raw signals DataFrame missing columns required by RiskManager: {rm_input_cols}.")
-                     return pd.DataFrame()
+                    logger.error(f"Ticker {tkr}: Raw signals missing required RM columns: {rm_input_cols}. Skipping.")
+                    continue
 
-                # Pass initial position (must be int for single ticker)
-                if not isinstance(initial_position, int):
-                     logger.warning(f"Received non-integer initial_position ({initial_position}) for single ticker {ticker}. Using 0.")
-                     rm_initial_pos = 0
-                else:
-                     rm_initial_pos = initial_position
+                sig_rm = self.risk_manager.apply(sig_raw[rm_input_cols], initial_position)
+                if sig_rm.empty:
+                    logger.warning(f"Risk management failed for ticker {tkr}. Skipping.")
+                    continue
 
-                signals = self.risk_manager.apply(sig_raw[rm_input_cols], rm_initial_pos) # Pass initial pos
-                if signals.empty:
-                     logger.warning(f"Risk management failed for ticker {ticker}.")
-                     return pd.DataFrame()
+                sig_rm = sig_rm.join(sig_raw[['cc', 'signal_strength']], how='left')
+                sig_rm['daily_return'] = sig_rm['close'].pct_change().fillna(0)
+                sig_rm['strategy_return'] = sig_rm['daily_return'] * sig_rm['position'].shift(1).fillna(0)
+                sig_rm.rename(
+                    columns={
+                        'return': 'rm_strategy_return',
+                        'cumulative_return': 'rm_cumulative_return',
+                        'exit_type': 'rm_action',
+                    },
+                    inplace=True,
+                )
+                signals_list.append(sig_rm)
+                processed_keys.append(tkr)
 
-                # Add back indicator and strength
-                signals = signals.join(sig_raw[['cc', 'signal_strength']], how='left')
+            if not signals_list:
+                logger.warning("No signals generated for any ticker in the list.")
+                return pd.DataFrame(index=empty_index)
 
-                # Calculate additional metrics
-                signals['daily_return'] = signals['close'].pct_change().fillna(0)
-                signals['strategy_return'] = signals['daily_return'] * signals['position'].shift(1).fillna(0)
+            signals = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            if latest_only:
+                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
 
-                # Rename RM columns
-                signals.rename(columns={'return': 'rm_strategy_return',
-                                        'cumulative_return': 'rm_cumulative_return',
-                                        'exit_type': 'rm_action'}, inplace=True)
-
-                # Handle latest_only for single-ticker
-                if latest_only:
-                    signals = signals.iloc[[-1]].copy() # Return only the last row
-
-            # Ensure standard column order if possible (adjust as needed)
-            final_cols_base = [
+            final_cols = [
                 'open', 'high', 'low', 'close', 'cc', 'signal', 'signal_strength',
                 'position', 'daily_return', 'strategy_return',
-                'rm_strategy_return', 'rm_cumulative_return', 'rm_action'
+                'rm_strategy_return', 'rm_cumulative_return', 'rm_action',
             ]
-            if isinstance(ticker, list):
-                final_cols = final_cols_base # Ticker is in index
-            else:
-                final_cols = final_cols_base # Ticker not applicable
-
-            # Add missing columns with NaN if they weren't generated
             for col in final_cols:
                 if col not in signals.columns:
-                    # Check if it's expected (e.g., 'ticker' for single)
-                    if col == 'ticker' and not isinstance(ticker, list):
-                         continue # Don't add ticker column for single ticker mode
                     signals[col] = np.nan
 
-            # Return only the desired columns present in the DataFrame
-            present_final_cols = [col for col in final_cols if col in signals.columns]
-            return signals[present_final_cols].copy() # Return a copy with desired columns
+            return signals[final_cols].copy()
 
         except DataRetrievalError as dre:
-             logger.error(f"Data retrieval error for {ticker}: {dre}")
-             return pd.DataFrame()
+            logger.error(f"Data retrieval error for {ticker}: {dre}")
+            return pd.DataFrame(index=empty_index)
         except Exception as e:
-            logger.error(f"Error generating signals for {ticker}: {str(e)}", exc_info=True) # Log traceback
-            return pd.DataFrame()
+            logger.error(f"Error generating signals for {ticker}: {str(e)}", exc_info=True)
+            return pd.DataFrame(index=empty_index)
 
     def __repr__(self):
         """Return a string representation of the CoppockCurveStrategy instance."""

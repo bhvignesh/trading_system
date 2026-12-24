@@ -7,7 +7,7 @@ from typing import Dict, Optional, Union, List
 
 # Assuming BaseStrategy and DatabaseConfig are correctly imported
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig # Assuming this exists
 
 # Assuming RiskManager is correctly imported from its location
@@ -243,100 +243,52 @@ class MACDStrategy(BaseStrategy):
                                      DatetimeIndex. Returns empty dict on error.
                                      See class docstring for column details.
         """
-        all_signals = [] # List to store pandas dataframes
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
+        all_signals = []
+        processed_keys = []
         try:
-            # --- Data Retrieval ---
-            # Calculate buffer needed for stable indicators and RM lookback
-            lookback_buffer = max(self.slow_period * 3, 60) + self.smooth_period + 30 # Heuristic
+            lookback_buffer = max(self.slow_period * 3, 60) + self.smooth_period + 30
             if latest_only:
-                 self.logger.debug(f"Latest only mode: Using lookback={lookback_buffer} bars.")
-                 data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
+                self.logger.debug(f"Latest only mode: Using lookback={lookback_buffer} bars.")
+                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_buffer)
             else:
-                 # Fetch data for the range, BaseStrategy handles buffer if dates are None
-                 self.logger.debug(f"Fetching data for {ticker} from {start_date} to {end_date} with lookback buffer.")
-                 data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
+                self.logger.debug(f"Fetching data for {tickers_list} from {start_date} to {end_date} with lookback buffer.")
+                data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
 
             if data.empty:
-                self.logger.warning(f"No historical data retrieved for ticker(s): {ticker}. Parameters: start={start_date}, end={end_date}, latest={latest_only}")
-                return {}
+                self.logger.warning(f"No historical data retrieved for ticker(s): {tickers_list}.")
+                return pd.DataFrame(index=empty_index)
 
-            # --- Process Data ---
-            is_multi_ticker = isinstance(ticker, list) and len(ticker) > 1
-            # Check if data format matches expectation based on request type
-            if is_multi_ticker and not isinstance(data.index, pd.MultiIndex):
-                self.logger.error(f"Expected MultiIndex data for multiple tickers {ticker}, but received {type(data.index)}.")
-                return {}
-            if not is_multi_ticker and not isinstance(data.index, pd.DatetimeIndex):
-                 # Handle case where single ticker in list might still return MultiIndex from DB layer
-                 if isinstance(data.index, pd.MultiIndex) and isinstance(ticker, list) and len(ticker)==1:
-                      ticker_name_single = ticker[0]
-                      self.logger.warning(f"Received MultiIndex for single ticker request '{ticker_name_single}'. Extracting data.")
-                      try:
-                           data = data.loc[ticker_name_single] # Extract single ticker's data
-                           if not isinstance(data.index, pd.DatetimeIndex): # Check again after extraction
-                                raise TypeError("Index not DatetimeIndex after extraction.")
-                      except Exception as ex_err:
-                           self.logger.error(f"Failed to extract single ticker data from MultiIndex for {ticker_name_single}: {ex_err}")
-                           return {}
-                 else:
-                      self.logger.error(f"Expected DatetimeIndex data for single ticker {ticker}, but received {type(data.index)}.")
-                      return {}
+            if not data.index.is_monotonic_increasing:
+                data = data.sort_index()
 
-            # --- Loop through Tickers (or process single) ---
-            if is_multi_ticker:
-                ticker_level_name = data.index.names[0] if data.index.names[0] is not None else 0
-                if not data.index.is_monotonic_increasing:
-                    self.logger.warning("Input MultiIndex data is not sorted. Sorting...")
-                    data = data.sort_index()
+            ticker_level_name = data.index.names[0] if data.index.names[0] is not None else 0
+            for ticker_name, group_data in data.groupby(level=ticker_level_name, sort=False):
+                group_data_dt_idx = group_data.droplevel(ticker_level_name)
+                rm_initial_pos = initial_position.get(ticker_name, 0) if isinstance(initial_position, dict) else initial_position
+                processed_df = self._process_dataframe(group_data_dt_idx, rm_initial_pos, ticker_name)
+                if processed_df is not None and not processed_df.empty:
+                    all_signals.append(processed_df.iloc[[-1]].copy() if latest_only else processed_df)
+                    processed_keys.append(ticker_name)
 
-                for ticker_name, group_data in data.groupby(level=ticker_level_name, sort=False):
-                    # Reset index to get DatetimeIndex for processing
-                    group_data_dt_idx = group_data.reset_index(level=ticker_level_name, drop=True)
-                    self.logger.debug(f"Processing {ticker_name}...")
-                    processed_df = self._process_dataframe(group_data_dt_idx, initial_position, ticker_name)
-                    if processed_df is not None:
-                         processed_df['ticker'] = ticker_name
-                         if latest_only:
-                             if not processed_df.empty:
-                                 all_signals.append(processed_df.iloc[[-1]].copy())
-                         else:
-                             all_signals.append(processed_df)
-            else:
-                # Process single ticker (data already has DatetimeIndex)
-                ticker_name = ticker if isinstance(ticker, str) else ticker[0]
-                self.logger.debug(f"Processing single ticker {ticker_name}...")
-                 # Handle initial position correctly for single ticker
-                rm_initial_pos = initial_position
-                if isinstance(initial_position, dict):
-                    rm_initial_pos = initial_position.get(ticker_name, 0)
-                elif not isinstance(initial_position, int):
-                    self.logger.warning(f"Initial position for single ticker {ticker_name} is not int, using 0.")
-                    rm_initial_pos = 0
+            if not all_signals:
+                return pd.DataFrame(index=empty_index)
 
-                processed_df = self._process_dataframe(data, rm_initial_pos, ticker_name)
-                if processed_df is not None:
-                        processed_df['ticker'] = ticker_name
-                        if latest_only:
-                            if not processed_df.empty:
-                                all_signals.append(processed_df.iloc[[-1]].copy())
-                        else:
-                            all_signals.append(processed_df)
-            signals_df = pd.concat(all_signals)
-            # Method 1: Reset index first, then set new MultiIndex (Often cleaner)
-            df_reset = signals_df.reset_index() # 'date' becomes a regular column
-            # Now set the MultiIndex using the 'ticker' and 'date' columns
-            df_multi_index = df_reset.set_index(['ticker', 'date'])
-            return df_multi_index # Return the dictionary of results
+            return pd.concat(all_signals, keys=processed_keys, names=['ticker', 'date']).sort_index()
 
         except DataRetrievalError as e:
             self.logger.error(f"Data retrieval failed during signal generation: {e}")
-            return {}
-        except ValueError as e: # Catch validation errors (e.g., from __init__)
-             self.logger.error(f"Configuration or parameter error: {e}")
-             raise # Re-raise config errors as they indicate setup problems
+            return pd.DataFrame(index=empty_index)
+        except ValueError as e:
+            self.logger.error(f"Configuration or parameter error: {e}")
+            raise
         except Exception as e:
-            self.logger.exception(f"Unexpected error generating signals for {ticker}: {e}") # Log full traceback
-            return {} # Return empty dict on unexpected errors
+            self.logger.exception(f"Unexpected error generating signals for {ticker}: {e}")
+            return pd.DataFrame(index=empty_index)
 
 
     def _process_dataframe(self, df_input: pd.DataFrame, initial_pos: int, ticker_id: str) -> Optional[pd.DataFrame]:

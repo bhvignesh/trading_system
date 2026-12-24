@@ -67,7 +67,7 @@ import logging
 from typing import Dict, Optional, Union, List
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -146,62 +146,55 @@ class AwesomeOscillatorStrategy(BaseStrategy):
                 daily_return, strategy_return, position,
                 rm_strategy_return, rm_cumulative_return, rm_action.
         """
-        try:
-            # Determine lookback buffer based on max SMA period.
-            lookback_buffer = 2 * max(self.short_period, self.long_period)
-            # Retrieve historical price data via the base class' get_historical_prices method.
-            if start_date and end_date:
-                data = self.price_repo.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
-            else:
-                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
-                data = data.sort_index()
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
 
-            # If multiple tickers are provided, process each ticker group separately.
-            if isinstance(ticker, list):
-                signals_list = []
-                for t, group in data.groupby(level=0):
-                    if not self._validate_data(group, min_records=max(self.short_period, self.long_period)):
-                        self.logger.warning(f"Insufficient data for {t}: required at least {max(self.short_period, self.long_period)} records.")
-                        continue
-                    # Calculate oscillator and signals for a single ticker.
-                    sig = self._calculate_signals_single(group)
-                    # Apply risk management to compute positions and returns.
-                    sig = self.risk_manager.apply(sig, initial_position)
-                    # Compute additional performance metrics.
-                    sig['daily_return'] = sig['close'].pct_change().fillna(0)
-                    sig['strategy_return'] = sig['daily_return'] * sig['position'].shift(1).fillna(0)
-                    # Rename risk-managed return columns for clarity.
-                    sig.rename(columns={'return': 'rm_strategy_return',
-                                        'cumulative_return': 'rm_cumulative_return',
-                                        'exit_type': 'rm_action'}, inplace=True)
-                    # Insert ticker identifier as a column.
-                    sig['ticker'] = t
-                    signals_list.append(sig)
-                if not signals_list:
-                    return pd.DataFrame()
-                signals = pd.concat(signals_list)
-                # If latest_only is True, take only the last row per ticker.
-                if latest_only:
-                    signals = signals.groupby('ticker').tail(1)
+        try:
+            lookback_buffer = 2 * max(self.short_period, self.long_period)
+            if start_date and end_date:
+                data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
             else:
-                if not self._validate_data(data, min_records=max(self.short_period, self.long_period)):
-                    self.logger.warning(f"Insufficient data for {ticker}: required at least {max(self.short_period, self.long_period)} records.")
-                    return pd.DataFrame()
-                # For a single ticker, calculate signals and apply risk management.
-                signals = self._calculate_signals_single(data)
-                signals = self.risk_manager.apply(signals, initial_position)
-                signals['daily_return'] = signals['close'].pct_change().fillna(0)
-                signals['strategy_return'] = signals['daily_return'] * signals['position'].shift(1).fillna(0)
-                signals.rename(columns={'return': 'rm_strategy_return',
-                                        'cumulative_return': 'rm_cumulative_return',
-                                        'exit_type': 'rm_action'}, inplace=True)
-                if latest_only:
-                    signals = signals.iloc[[-1]].copy()
+                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_buffer).sort_index()
+
+            if data.empty:
+                return pd.DataFrame(index=empty_index)
+
+            signals_list = []
+            processed_keys = []
+            min_records = max(self.short_period, self.long_period)
+            for t, group_multi in data.groupby(level='ticker', sort=False):
+                group = group_multi.droplevel('ticker')
+                if not self._validate_data(group, min_records=min_records):
+                    self.logger.warning(f"Insufficient data for {t}: required at least {min_records} records.")
+                    continue
+                sig = self._calculate_signals_single(group)
+                sig = self.risk_manager.apply(sig, initial_position)
+                sig['daily_return'] = sig['close'].pct_change().fillna(0)
+                sig['strategy_return'] = sig['daily_return'] * sig['position'].shift(1).fillna(0)
+                sig.rename(
+                    columns={
+                        'return': 'rm_strategy_return',
+                        'cumulative_return': 'rm_cumulative_return',
+                        'exit_type': 'rm_action',
+                    },
+                    inplace=True,
+                )
+                signals_list.append(sig)
+                processed_keys.append(t)
+
+            if not signals_list:
+                return pd.DataFrame(index=empty_index)
+
+            signals = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            if latest_only:
+                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
             return signals
 
         except Exception as e:
             self.logger.error(f"Error generating signals for {ticker}: {str(e)}")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
     def _calculate_signals_single(self, data: pd.DataFrame) -> pd.DataFrame:
         """

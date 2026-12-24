@@ -294,7 +294,7 @@ class WilliamsRStrategy(BaseStrategy):
             effective_lookback = required_lookback_for_calc if latest_only else data_lookback
             
             df = self.price_repo.get_historical_prices(
-                ticker=ticker, # Renamed for clarity
+                tickers=ticker,
                 lookback=effective_lookback if not (start_date or end_date) else None,
                 from_date=start_date, 
                 to_date=end_date

@@ -72,6 +72,8 @@ from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
 class AwesomeOscillatorStrategy(BaseStrategy):
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -114,7 +116,7 @@ class AwesomeOscillatorStrategy(BaseStrategy):
             'slippage_pct': params.get('slippage_pct', 0.001),
             'transaction_cost_pct': params.get('transaction_cost_pct', 0.001)
         }
-        self.risk_manager = RiskManager(**risk_params)
+        self.risk_manager = self.build_risk_manager(**risk_params)
         # Save long_only flag.
         self.long_only = params.get('long_only', True)
 

@@ -78,6 +78,8 @@ class BollingerBandsStrategy(BaseStrategy):
     to adjust for slippage, transaction costs, stop-loss, and take-profit rules.
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -192,7 +194,7 @@ class BollingerBandsStrategy(BaseStrategy):
             return pd.DataFrame()
 
         # Apply risk management adjustments (stop-loss, take profit, slippage, transaction costs).
-        risk_manager = RiskManager(
+        risk_manager = self.build_risk_manager(
             stop_loss_pct=self.stop_loss_pct,
             take_profit_pct=self.take_profit_pct,
             trailing_stop_pct=self.trailing_stop_pct,

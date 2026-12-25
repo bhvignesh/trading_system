@@ -64,6 +64,8 @@ class MACDStrategy(BaseStrategy):
         params (Optional[Dict]): Strategy hyperparameters (see __init__ defaults).
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -131,7 +133,7 @@ class MACDStrategy(BaseStrategy):
         try:
             # Filter out None values if RM constructor doesn't handle them gracefully
             # risk_params = {k: v for k, v in risk_params.items() if v is not None}
-            self.risk_manager = RiskManager(**risk_params)
+            self.risk_manager = self.build_risk_manager(**risk_params)
             self.logger.info(f"MACD Strategy initialized: Periods(F/S/Sm)=({self.fast_period}/{self.slow_period}/{self.smooth_period}), "
                              f"LongOnly={self.long_only}, RiskParams={risk_params}")
         except (ValueError, TypeError) as e:

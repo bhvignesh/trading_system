@@ -231,6 +231,8 @@ class ATRTrailingStops(BaseStrategy):
             - Additional risk management metrics provided by the RiskManager.
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -464,7 +466,7 @@ class ATRTrailingStops(BaseStrategy):
              self.logger.info("Final signals DataFrame is empty after 'latest_only' filter or initially.")
              return pd.DataFrame()
 
-        rm = RiskManager(
+        rm = self.build_risk_manager(
             stop_loss_pct=self.params['stop_loss_pct'],
             take_profit_pct=self.params['take_profit_pct'],
             slippage_pct=self.params['slippage_pct'],

@@ -51,6 +51,8 @@ class CoppockCurveStrategy(BaseStrategy):
     - Risk-managed cumulative return ('rm_cumulative_return')
     - Risk management exit reason ('rm_action')
     """
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -154,7 +156,7 @@ class CoppockCurveStrategy(BaseStrategy):
             'slippage_pct': params.get('slippage_pct', default_params['slippage_pct']),
             'transaction_cost_pct': params.get('transaction_cost_pct', default_params['transaction_cost_pct'])
         }
-        self.risk_manager = RiskManager(**risk_params)
+        self.risk_manager = self.build_risk_manager(**risk_params)
 
     @staticmethod
     def generate_repeated_array(input_number: int) -> np.ndarray:

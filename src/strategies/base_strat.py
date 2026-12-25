@@ -32,7 +32,14 @@ class BaseStrategy(ABC):
 
     Subclasses receive data repositories via constructor injection and must
     implement ``generate_signals``.
+
+    Class Attributes:
+        SIGNAL_SEMANTICS: Either ``"impulse"`` (``signal == 0`` means hold
+            current position until a stop/target/time-barrier or opposite signal)
+            or ``"state"`` (``signal == 0`` explicitly means go flat).
     """
+
+    SIGNAL_SEMANTICS: str = "state"
 
     def __init__(
         self,
@@ -49,6 +56,31 @@ class BaseStrategy(ABC):
         self.price_repo = price_repo
         self.fundamentals_repo = fundamentals_repo
         self.signal_repo = signal_repo
+
+    @property
+    def exit_on_zero_signal(self) -> bool:
+        """Whether RiskManager should exit positions when ``signal == 0``."""
+        if "exit_on_zero_signal" in self.params:
+            return bool(self.params["exit_on_zero_signal"])
+        return self.SIGNAL_SEMANTICS == "state"
+
+    def build_risk_manager(self, **kwargs: Any) -> Any:
+        """Construct a RiskManager wired to this strategy's SIGNAL_SEMANTICS and ATR params."""
+        from src.strategies.risk_management import RiskManager
+
+        rm_kwargs = dict(kwargs)
+        rm_kwargs.setdefault("exit_on_zero_signal", self.exit_on_zero_signal)
+        for opt_key in (
+            "stop_loss_atr",
+            "take_profit_atr",
+            "trailing_stop_atr",
+            "atr_period",
+            "max_holding_days",
+            "reenter_on_same_signal",
+        ):
+            if opt_key not in rm_kwargs and opt_key in self.params and self.params[opt_key] is not None:
+                rm_kwargs[opt_key] = self.params[opt_key]
+        return RiskManager(**rm_kwargs)
 
     def _validate_data(self, df: pd.DataFrame, min_records: int = 1) -> bool:
         """Return True when ``df`` is non-empty and has at least ``min_records`` rows."""

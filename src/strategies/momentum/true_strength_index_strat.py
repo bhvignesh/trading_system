@@ -58,6 +58,8 @@ class TSIStrategy(BaseStrategy):
         - transaction_cost_pct (float): Transaction cost per transaction (default: 0.001).
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -110,7 +112,7 @@ class TSIStrategy(BaseStrategy):
         self._validate_parameters() # Validate periods and risk params
 
         # --- Components ---
-        self.risk_manager = RiskManager(**risk_params)
+        self.risk_manager = self.build_risk_manager(**risk_params)
         self.logger = logging.getLogger(self.__class__.__name__)
 
         # Calculate required lookback buffer (sum of periods for full calculation + safety margin)

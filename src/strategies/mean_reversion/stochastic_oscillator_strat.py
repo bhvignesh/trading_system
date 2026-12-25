@@ -51,6 +51,8 @@ class StochasticStrategy(BaseStrategy):
         long_only (bool): If True, only long positions are allowed (default: True).
     """
     
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -296,7 +298,7 @@ class StochasticStrategy(BaseStrategy):
         df['signal'] = signals
         df['strength'] = strengths
 
-        risk_manager = RiskManager(
+        risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params.get('stop_loss_pct', 0.05),
             take_profit_pct=self.params.get('take_profit_pct', 0.10),
             trailing_stop_pct=self.params.get('trailing_stop_pct', 0.00),

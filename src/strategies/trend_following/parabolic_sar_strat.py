@@ -60,6 +60,8 @@ class ParabolicSARStrategy(BaseStrategy):
             - And columns added by RiskManager: 'position', 'return', 'cumulative_return', 'exit_type'.
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -250,7 +252,7 @@ class ParabolicSARStrategy(BaseStrategy):
         # Ensure 'signal' column is int type for RiskManager if it makes assumptions
         result['signal'] = result['signal'].astype(int)
 
-        risk_manager = RiskManager(
+        risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params['stop_loss_pct'],
             take_profit_pct=self.params['take_profit_pct'],
             trailing_stop_pct=self.params['trailing_stop_pct'],

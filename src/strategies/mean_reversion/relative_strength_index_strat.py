@@ -62,6 +62,8 @@ class RSIStrategy(BaseStrategy):
     - Columns from RiskManager: 'position' (actual position after RM), 'return' (realized trade return),
       'cumulative_return', 'exit_type'.
     """
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -318,7 +320,7 @@ class RSIStrategy(BaseStrategy):
             pd.DataFrame: DataFrame augmented with risk-managed columns ('position',
                           'return', 'cumulative_return', 'exit_type').
         """
-        risk_manager = RiskManager(**risk_manager_params)
+        risk_manager = self.build_risk_manager(**risk_manager_params)
         
         # Ensure DataFrame is sorted before passing to RiskManager.
         # This should generally be true from _get_price_data and subsequent operations.

@@ -82,6 +82,8 @@ class KSTStrategy(BaseStrategy):
     """
 
     # __init__ and _validate_parameters methods remain unchanged from the previous version
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -145,7 +147,7 @@ class KSTStrategy(BaseStrategy):
             for rk in ('stop_loss_pct', 'take_profit_pct', 'trailing_stop_pct', 'slippage_pct', 'transaction_cost_pct'):
                 if rk in nested_risk and rk not in (params or {}):
                     risk_params[rk] = float(nested_risk[rk])
-        self.risk_manager = RiskManager(**risk_params)
+        self.risk_manager = self.build_risk_manager(**risk_params)
 
         self.logger = logging.getLogger(self.__class__.__name__)
         self.logger.info(f"{self.__class__.__name__} initialized with params: {self.params}")

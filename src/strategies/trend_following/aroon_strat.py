@@ -101,6 +101,8 @@ class AroonStrategy(BaseStrategy):
     Supports processing of a single ticker (str) or multiple tickers (List[str]). When multiple tickers
     are provided, vectorized (group-by-ticker) operations are used for speed.
     """
+    SIGNAL_SEMANTICS = "state"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -115,7 +117,7 @@ class AroonStrategy(BaseStrategy):
         self.aroon_up_threshold = int(self.params.get('aroon_up_threshold', 70))
         self.aroon_down_threshold = int(self.params.get('aroon_down_threshold', 30))
         self.long_only = self.params.get('long_only', True)
-        self.risk_manager = RiskManager(
+        self.risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params.get('stop_loss_pct', 0.05),
             take_profit_pct=self.params.get('take_profit_pct', 0.10),
             trailing_stop_pct=self.params.get('trailing_stop_pct', 0.0),

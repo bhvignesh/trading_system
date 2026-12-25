@@ -17,6 +17,8 @@ class VolumeBreakoutStrategy(BaseStrategy):
     (Docstring truncated for brevity—same as before.)
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -148,7 +150,7 @@ class VolumeBreakoutStrategy(BaseStrategy):
             result = result.groupby(level=0).tail(1)
 
         rm_input = self._prepare_risk_manager_input(result)
-        risk_manager = RiskManager(
+        risk_manager = self.build_risk_manager(
             stop_loss_pct=params['stop_loss_pct'],
             take_profit_pct=params['take_profit_pct'],
             trailing_stop_pct=params['trailing_stop_pct'],

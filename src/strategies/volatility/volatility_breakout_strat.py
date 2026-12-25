@@ -69,6 +69,8 @@ class VolatilityBreakout(BaseStrategy):
         The index is a datetime index for a single ticker or a MultiIndex (ticker, date) for multiple tickers.
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -225,7 +227,7 @@ class VolatilityBreakout(BaseStrategy):
         result = result.dropna()
 
         # Integrate risk management (stop-loss, take-profit, slippage, transaction cost) using RiskManager.
-        risk_manager = RiskManager(
+        risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params.get('stop_loss_pct', 0.05),
             take_profit_pct=self.params.get('take_profit_pct', 0.10),
             trailing_stop_pct=self.params.get('trailing_stop_pct', 0.0),

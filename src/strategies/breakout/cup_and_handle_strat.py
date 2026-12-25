@@ -47,6 +47,8 @@ class CupAndHandleStrategy(BaseStrategy):
         - Risk management parameters for stop-loss, take-profit, etc.
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -88,7 +90,7 @@ class CupAndHandleStrategy(BaseStrategy):
         if self.price_repo is None:
             raise ValueError("Either price_repo or db_config must be provided.")
         self.logger = logging.getLogger(self.__class__.__name__)
-        self.risk_manager = RiskManager(
+        self.risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params['stop_loss_pct'],
             take_profit_pct=self.params['take_profit_pct'],
             trailing_stop_pct=self.params['trailing_stop_pct'],

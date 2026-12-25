@@ -189,6 +189,8 @@ class ADXStrategy(BaseStrategy):
         params (Dict, optional): Strategy hyperparameters (see __init__ for details).
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -247,7 +249,7 @@ class ADXStrategy(BaseStrategy):
         self.min_records = (2 * self.adx_lookback) + 10
 
         # Initialize Risk Manager using parameters stored in self.params
-        self.risk_manager = RiskManager(
+        self.risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params['stop_loss_pct'],
             take_profit_pct=self.params['take_profit_pct'],
             trailing_stop_pct=self.params['trailing_stop_pct'],

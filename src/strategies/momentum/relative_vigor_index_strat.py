@@ -67,6 +67,8 @@ class RVIStrategy(BaseStrategy):
         - 'transaction_cost_pct' (float): Estimated transaction cost per transaction. Default: 0.001.
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -112,7 +114,7 @@ class RVIStrategy(BaseStrategy):
 
         # Initialize RiskManager instance once
         try:
-            self.risk_manager = RiskManager(
+            self.risk_manager = self.build_risk_manager(
                 stop_loss_pct=float(self.params['stop_loss_pct']),
                 take_profit_pct=float(self.params['take_profit_pct']),
                 trailing_stop_pct=float(self.params['trailing_stop_pct']),

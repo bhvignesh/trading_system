@@ -79,6 +79,8 @@ class VolatilitySqueezeStrategy(BaseStrategy):
                         - Risk Managed: 'rm_strategy_return', 'rm_cumulative_return', 'rm_position', 'rm_action'
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -229,7 +231,7 @@ class VolatilitySqueezeStrategy(BaseStrategy):
             res = res.dropna(subset=['bb_middle', 'kc_middle', 'momentum'])
 
             # Apply risk management adjustments.
-            risk_manager = RiskManager(
+            risk_manager = self.build_risk_manager(
                 stop_loss_pct=self.params['stop_loss_pct'],
                 take_profit_pct=self.params['take_profit_pct'],
                 trailing_stop_pct=self.params['trailing_stop_pct'],

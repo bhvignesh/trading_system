@@ -63,6 +63,8 @@ class ChoppinessIndexStrategy(BaseStrategy):
         returns, and exit types.
     """
 
+    SIGNAL_SEMANTICS = "state"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -75,7 +77,7 @@ class ChoppinessIndexStrategy(BaseStrategy):
             raise ValueError("Either price_repo or db_config must be provided.")
         self.long_only = self.params.get('long_only', True)
         # Initialize RiskManager with parameters from the strategy's params
-        self.risk_manager = RiskManager(
+        self.risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params.get('stop_loss_pct', 0.05),
             take_profit_pct=self.params.get('take_profit_pct', 0.10),
             trailing_stop_pct=self.params.get('trailing_stop_pct', 0.0),

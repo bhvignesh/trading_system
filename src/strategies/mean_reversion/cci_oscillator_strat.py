@@ -54,6 +54,8 @@ class CCIStrategy(BaseStrategy):
         - 'long_only': bool, if True, only long positions are allowed (default: True).
     """
     
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -90,7 +92,7 @@ class CCIStrategy(BaseStrategy):
         super().__init__(db_config=db_config, params=params, price_repo=price_repo)
         if self.price_repo is None:
             raise ValueError("Either price_repo or db_config must be provided.")
-        self.risk_manager = RiskManager(
+        self.risk_manager = self.build_risk_manager(
             stop_loss_pct=params['stop_loss_pct'],
             take_profit_pct=params['take_profit_pct'],
             trailing_stop_pct=params['trailing_stop_pct'],

@@ -43,10 +43,18 @@ from src.data import (
 )
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
+from src.factors import CrossSectionalFactorEngine, RegimeConfig, compute_market_regime
 from src.optimizer.strategy_factory import instantiate_strategy
 from src.pipelines.optimize import FAST_STRATEGY_REGISTRY, resolve_scope_tickers
 
 logger = logging.getLogger(__name__)
+
+# Validated orthogonal cross-sectional price factors (2016-2025-06 net-of-cost Sharpe 2.26 with regime throttle)
+PRODUCTION_FACTORS: Tuple[str, ...] = (
+    "residual_momentum",
+    "low_volatility_bab",
+    "overnight_drift",
+)
 
 
 def filter_liquid_tickers(
@@ -179,6 +187,48 @@ def _extract_latest_rows(raw_df: pd.DataFrame, strategy_name: str) -> pd.DataFra
     return out
 
 
+def compute_latest_market_regime(
+    price_repo: PriceRepository,
+    tickers: List[str],
+    lookback_days: int = 260,
+) -> Dict[str, Any]:
+    """Compute today's observable market regime and gross exposure multiplier."""
+    default_state = {
+        "date": None,
+        "regime": "BULL_CALM",
+        "exposure_multiplier": 1.0,
+        "breadth_50dma": np.nan,
+        "breadth_200dma": np.nan,
+        "vol_ratio": 1.0,
+        "dispersion_20d": np.nan,
+    }
+    if not tickers:
+        return default_state
+
+    prices = price_repo.get_historical_prices(tickers, lookback=lookback_days)
+    if prices.empty or "close" not in prices.columns:
+        return default_state
+
+    pivoted = CrossSectionalFactorEngine._pivot_ohlcv(prices)
+    close_wide = pivoted.get("close")
+    if close_wide is None or close_wide.empty:
+        return default_state
+
+    reg_df = compute_market_regime(close_wide, RegimeConfig())
+    if reg_df.empty:
+        return default_state
+    last = reg_df.iloc[-1]
+    return {
+        "date": str(pd.Timestamp(reg_df.index[-1]).date()),
+        "regime": str(last["regime"]),
+        "exposure_multiplier": float(last["exposure_multiplier"]),
+        "breadth_50dma": float(last["breadth_50dma"]) if pd.notna(last["breadth_50dma"]) else np.nan,
+        "breadth_200dma": float(last["breadth_200dma"]) if pd.notna(last["breadth_200dma"]) else np.nan,
+        "vol_ratio": float(last["vol_ratio"]) if pd.notna(last["vol_ratio"]) else 1.0,
+        "dispersion_20d": float(last["dispersion_20d"]) if pd.notna(last["dispersion_20d"]) else np.nan,
+    }
+
+
 def generate_daily_signals(
     *,
     db_config: DatabaseConfig,
@@ -187,6 +237,9 @@ def generate_daily_signals(
     lookback_days: int = 400,
     min_median_turnover: float = 0.0,
     persist_signals: bool = True,
+    include_factors: bool = False,
+    factor_names: Optional[List[str]] = None,
+    factor_weight: float = 3.0,
 ) -> Tuple[pd.DataFrame, Dict[str, float], Dict[str, str], Dict[str, float]]:
     """Run strategies with resolved optimal params and persist latest signals to SQLite.
 
@@ -298,6 +351,50 @@ def generate_daily_signals(
                         confidence=conf,
                     )
 
+        # Optional cross-sectional alpha factors (zero lookahead, cap-tier neutral)
+        if include_factors:
+            selected_factors = list(factor_names) if factor_names else list(PRODUCTION_FACTORS)
+            factor_lookback = max(lookback_days, 420)
+            f_from = (now - timedelta(days=factor_lookback)).strftime("%Y-%m-%d")
+            f_prices = price_repo.get_historical_prices(
+                liquid_tickers, from_date=f_from, to_date=to_date
+            )
+            if not f_prices.empty:
+                f_engine = CrossSectionalFactorEngine(filing_lag_days=60)
+                price_factors = [f for f in selected_factors if f != "fundamental_quality_value"]
+                panels = f_engine.compute_price_factors(
+                    f_prices, tiers=tiers_map, sectors=sectors_map, factors=price_factors
+                )
+                pivoted = f_engine._pivot_ohlcv(f_prices)
+                close_wide = pivoted.get("close", pd.DataFrame())
+                if "fundamental_quality_value" in selected_factors and not close_wide.empty:
+                    qv = f_engine.compute_fundamental_quality_value(
+                        engine, close_wide, tiers=tiers_map
+                    )
+                    if not qv.empty and qv.notna().any().any():
+                        panels["fundamental_quality_value"] = qv
+
+                # Capture latest closes from wide panel
+                if not close_wide.empty:
+                    last_closes = close_wide.ffill().iloc[-1].dropna()
+                    for tk, px in last_closes.items():
+                        closes_map.setdefault(str(tk), float(px))
+
+                f_weights_map = {f: float(factor_weight) for f in panels}
+                factor_df = f_engine.latest_signals_frame(
+                    panels, factor_weights=f_weights_map, top_quantile_threshold=0.20
+                )
+                if not factor_df.empty:
+                    all_frames.append(factor_df)
+                    for f_key, f_grp in factor_df.groupby("strategy_name"):
+                        strategy_weights[str(f_key)] = float(factor_weight)
+                        if persist_signals:
+                            signal_repo.save_signals(
+                                f_grp[["ticker", "date", "signal", "signal_strength"]],
+                                strategy_name=str(f_key),
+                                confidence=float(factor_weight),
+                            )
+
         combined = pd.concat(all_frames, ignore_index=True) if all_frames else pd.DataFrame()
         return combined, strategy_weights, sectors_map, closes_map
     finally:
@@ -318,7 +415,33 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     group.add_argument(
         "--all-active",
         action="store_true",
-        help="Run all registered fast strategies that have active rows in strategy_params.",
+        help="Run all active technical strategies (plus cross-sectional factors by default).",
+    )
+    group.add_argument(
+        "--factors-only",
+        action="store_true",
+        help="Run only the validated cross-sectional alpha factors + market regime throttle (fast, ~10s).",
+    )
+    parser.add_argument(
+        "--include-factors",
+        action="store_true",
+        help="Also blend validated cross-sectional factors alongside --strategies.",
+    )
+    parser.add_argument(
+        "--no-factors",
+        action="store_true",
+        help="Disable cross-sectional factors when running --all-active.",
+    )
+    parser.add_argument(
+        "--factor-weight",
+        type=float,
+        default=3.0,
+        help="Allocator quality weight assigned to each validated cross-sectional factor (default: 3.0).",
+    )
+    parser.add_argument(
+        "--no-regime-throttle",
+        action="store_true",
+        help="Disable automatic Market Regime gross-exposure throttling.",
     )
     parser.add_argument(
         "--update-prices",
@@ -349,15 +472,20 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
         scope_value = args.market_cap_tier or "*"
         tickers = resolve_scope_tickers(engine, scope_type, scope_value, max_tickers=args.max_tickers)
 
-        if args.all_active:
+        if args.factors_only:
+            strategy_names: List[str] = []
+            use_factors = True
+        elif args.all_active:
             params_repo = StrategyParamsRepository(engine)
             active_df = params_repo.list_active_params()
             strategy_names = [
                 s for s in active_df["strategy_name"].unique().tolist()
                 if s in FAST_STRATEGY_REGISTRY
             ] if not active_df.empty else []
+            use_factors = not args.no_factors
         else:
             strategy_names = args.strategies
+            use_factors = bool(args.include_factors)
 
         if args.update_prices and tickers:
             pc = PriceCollector(engine)
@@ -365,8 +493,8 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
     finally:
         engine.dispose()
 
-    if not strategy_names or not tickers:
-        logger.warning("No strategies or tickers to run.")
+    if (not strategy_names and not use_factors) or not tickers:
+        logger.warning("No strategies/factors or tickers to run.")
         return pd.DataFrame()
 
     signals_df, strat_weights, sectors_map, closes_map = generate_daily_signals(
@@ -375,6 +503,8 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
         tickers=tickers,
         min_median_turnover=args.min_median_turnover,
         persist_signals=True,
+        include_factors=use_factors,
+        factor_weight=args.factor_weight,
     )
 
     if signals_df.empty:
@@ -387,8 +517,22 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
             price_repo = PriceRepository(QueryExecutor(engine))
             vols_map, latest_closes = compute_trailing_volatility_and_close(price_repo, tickers)
             closes_map.update(latest_closes)
+            regime_state = (
+                compute_latest_market_regime(price_repo, tickers)
+                if not args.no_regime_throttle
+                else {"regime": "DISABLED", "exposure_multiplier": 1.0}
+            )
         finally:
             engine.dispose()
+
+        exp_mult = float(regime_state.get("exposure_multiplier", 1.0))
+        if not args.no_regime_throttle:
+            logger.info(
+                f"Market Regime ({regime_state.get('date')}): {regime_state['regime']} | "
+                f"Exposure Cap={exp_mult:.0%} | Breadth50={regime_state.get('breadth_50dma', float('nan')):.1%} | "
+                f"Breadth200={regime_state.get('breadth_200dma', float('nan')):.1%} | "
+                f"VolRatio={regime_state.get('vol_ratio', 1.0):.2f}x"
+            )
 
         allocator = SignalStrengthAllocator(
             AllocationConfig(
@@ -396,6 +540,7 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
                 max_positions=args.max_positions,
                 max_position_weight=args.max_position_weight,
                 max_sector_weight=args.max_sector_weight,
+                max_gross_exposure=exp_mult,
                 min_conviction=args.min_conviction,
             )
         )
@@ -406,6 +551,14 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
             sectors=sectors_map,
             close_prices=closes_map,
         )
+        if not output_df.empty:
+            invested_pct = float(output_df["target_weight"].sum())
+            cash_val = args.capital * max(0.0, 1.0 - invested_pct)
+            logger.info(
+                f"Portfolio Summary: {len(output_df)} positions | "
+                f"Invested={invested_pct:.1%} (INR {args.capital * invested_pct:,.0f}) | "
+                f"Cash={1.0 - invested_pct:.1%} (INR {cash_val:,.0f})"
+            )
     else:
         output_df = signals_df.sort_values(["ticker", "strategy_name"]).reset_index(drop=True)
 

@@ -138,7 +138,7 @@ class StrategyParamsRepository:
         with self.engine.begin() as conn:
             conn.execute(sql, payload)
 
-    def resolve_params(
+    def resolve_record(
         self,
         strategy_name: str,
         *,
@@ -146,7 +146,7 @@ class StrategyParamsRepository:
         market_cap_tier: Optional[str] = None,
         sector: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Return the most specific active parameter dict following fallback hierarchy.
+        """Return the full winning active parameter record following fallback hierarchy.
 
         Lookup order:
             1. ``('ticker', ticker)``
@@ -167,7 +167,7 @@ class StrategyParamsRepository:
         candidates.append(("global", "*"))
 
         query = text("""
-            SELECT params_json
+            SELECT scope_type, scope_value, params_json, train_score, val_score, oos_score
             FROM strategy_params
             WHERE strategy_name = :strategy_name
               AND scope_type = :scope_type
@@ -187,9 +187,33 @@ class StrategyParamsRepository:
                         "scope_value": scope_value,
                     },
                 ).fetchone()
-                if row and row[0]:
-                    return json.loads(row[0])
+                if row and row[2]:
+                    return {
+                        "scope_type": row[0],
+                        "scope_value": row[1],
+                        "params": json.loads(row[2]),
+                        "train_score": row[3],
+                        "val_score": row[4],
+                        "oos_score": row[5],
+                    }
         return None
+
+    def resolve_params(
+        self,
+        strategy_name: str,
+        *,
+        ticker: Optional[str] = None,
+        market_cap_tier: Optional[str] = None,
+        sector: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the most specific active parameter dict following fallback hierarchy."""
+        rec = self.resolve_record(
+            strategy_name,
+            ticker=ticker,
+            market_cap_tier=market_cap_tier,
+            sector=sector,
+        )
+        return rec["params"] if rec else None
 
     def list_active_params(
         self, strategy_name: Optional[str] = None

@@ -239,16 +239,17 @@ def generate_daily_signals(
 
             # Group tickers that resolve to identical parameter dicts -> 1 batch call per group
             param_groups: Dict[str, Tuple[Dict[str, Any], List[str]]] = {}
+            ticker_val_weights: Dict[str, float] = {}
             for tk in liquid_tickers:
-                resolved = (
-                    params_repo.resolve_params(
-                        s_name,
-                        ticker=tk,
-                        market_cap_tier=tiers_map.get(tk),
-                        sector=sectors_map.get(tk),
-                    )
-                    or {}
+                rec = params_repo.resolve_record(
+                    s_name,
+                    ticker=tk,
+                    market_cap_tier=tiers_map.get(tk),
+                    sector=sectors_map.get(tk),
                 )
+                resolved = rec["params"] if rec else {}
+                raw_val = rec["val_score"] if (rec and rec.get("val_score") is not None) else strategy_weights.get(s_name, 1.0)
+                ticker_val_weights[tk] = max(0.0, float(raw_val))
                 key = json.dumps(resolved, sort_keys=True, default=str)
                 if key not in param_groups:
                     param_groups[key] = (resolved, [])
@@ -273,6 +274,9 @@ def generate_daily_signals(
                     )
                     latest = _extract_latest_rows(raw, s_name)
                     if not latest.empty:
+                        latest["strategy_weight"] = (
+                            latest["ticker"].map(ticker_val_weights).fillna(0.0)
+                        )
                         strat_frames.append(latest)
                         if "close" in latest.columns:
                             for _, r in latest.iterrows():
@@ -397,7 +401,7 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
         )
         output_df = allocator.allocate(
             signals_df,
-            strategy_weights=strat_weights,
+            strategy_weights=None if "strategy_weight" in signals_df.columns else strat_weights,
             volatilities=vols_map,
             sectors=sectors_map,
             close_prices=closes_map,

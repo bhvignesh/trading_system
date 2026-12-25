@@ -68,13 +68,16 @@ class SignalStrengthAllocator:
             raise ValueError(f"signals_df missing required columns: {sorted(missing)}")
 
         df = signals_df.copy()
-        if strategy_weights is None:
-            weights = {name: 1.0 for name in df["strategy_name"].unique()}
-        else:
-            # Drop non-positive quality weights so unprofitable strategies get zero vote
+        if strategy_weights is not None:
+            # Explicit strategy_weights override maps per strategy name
             weights = {k: float(v) for k, v in strategy_weights.items() if v is not None and v > 0}
+            df["strategy_weight"] = df["strategy_name"].map(weights).fillna(0.0)
+        elif "strategy_weight" in df.columns:
+            # Scope-aware per-(ticker, strategy) validation quality weight
+            df["strategy_weight"] = pd.to_numeric(df["strategy_weight"], errors="coerce").fillna(0.0)
+        else:
+            df["strategy_weight"] = 1.0
 
-        df["strategy_weight"] = df["strategy_name"].map(weights).fillna(0.0)
         df = df[df["strategy_weight"] > 0.0]
         if df.empty:
             return pd.Series(dtype=float)

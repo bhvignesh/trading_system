@@ -75,7 +75,7 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -96,7 +96,7 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
         as the final score to facilitate ranking among various tickers.
         
         Args:
-            tickers (Union[str, List[str]]): Single ticker or list of tickers to analyze.
+            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
             start_date (str, optional): Start date (YYYY-MM-DD) to filter the results.
             end_date (str, optional): End date (YYYY-MM-DD) to filter the results.
             initial_position (int): (Not used in this strategy.)
@@ -106,6 +106,7 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
             pd.DataFrame: DataFrame containing columns:
               ['ticker', 'date', 'ebitda', 'enterprise_value', 'market_cap', 'ev_ebitda', 'signal']
         """
+        tickers = ticker
         try:
             # Retrieve financial statements for income statement and balance sheet.
             income_stmt = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)

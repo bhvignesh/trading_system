@@ -61,7 +61,7 @@ class LowPriceToSalesStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -80,7 +80,7 @@ class LowPriceToSalesStrategy(BaseStrategy):
         else signal = 0. The output DataFrame includes a trend across the available dates.
 
         Args:
-            tickers (Union[str, List[str]]): Single ticker or list of tickers to analyze.
+            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
             start_date (str, optional): Start date (YYYY-MM-DD) to filter the results.
             end_date (str, optional): End date (YYYY-MM-DD) to filter the results.
             initial_position (int): (Not used in this strategy.)
@@ -91,6 +91,7 @@ class LowPriceToSalesStrategy(BaseStrategy):
               ['ticker', 'date', 'total_revenue', 'ordinary_shares_number', 'market_cap',
                'price_to_sales', 'signal']
         """
+        tickers = ticker
         try:
             # Retrieve full historical financial data for income statement and balance sheet.
             income_stmt = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)

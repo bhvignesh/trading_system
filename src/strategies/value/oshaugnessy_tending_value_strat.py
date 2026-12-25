@@ -89,7 +89,7 @@ class TrendingValueStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -108,7 +108,7 @@ class TrendingValueStrategy(BaseStrategy):
             7. Optionally filters the data by date and/or returns only the latest signal per ticker.
         
         Args:
-            tickers (Union[str, List[str]]): Single ticker or list of tickers to analyze.
+            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
             start_date (str, optional): Start date (YYYY-MM-DD) to filter results.
             end_date (str, optional): End date (YYYY-MM-DD) to filter results.
             initial_position (int): (Not used in this strategy.)
@@ -121,6 +121,7 @@ class TrendingValueStrategy(BaseStrategy):
                'pb_ratio', 'momentum', 'score']
               where 'score' is the final ranking metric.
         """
+        tickers = ticker
         try:
             # Retrieve complete financial data (all available dates) for income statement and balance sheet.
             income_df = self.fundamentals_repo.get_financials(tickers, statement_type='income_statement', lookback=None)

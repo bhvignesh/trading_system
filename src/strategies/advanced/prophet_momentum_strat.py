@@ -1018,7 +1018,7 @@ class ProphetMomentumStrategy(BaseStrategy):
     # --- Main Public Method ---
 
     def generate_signals(self,
-                         tickers: Union[str, List[str]],
+                         ticker: Union[str, List[str]],
                          start_date: Optional[str] = None,
                          end_date: Optional[str] = None,
                          initial_position: int = 0, # Note: RiskManager applies its own initial pos logic
@@ -1027,7 +1027,7 @@ class ProphetMomentumStrategy(BaseStrategy):
         Generates trading signals based on the specified mode.
 
         Args:
-            tickers (Union[str, List[str]]): Ticker symbol(s).
+            ticker (Union[str, List[str]]): Ticker symbol(s).
             start_date (str, optional): Start date ('YYYY-MM-DD'). Required for modes
                                          'backtest', 'tune_prophet', 'tune_strategy'.
             end_date (str, optional): End date ('YYYY-MM-DD'). Required for modes
@@ -1045,7 +1045,7 @@ class ProphetMomentumStrategy(BaseStrategy):
                           - 'train': Empty DataFrame (model saved to file).
                           - 'forecast': DataFrame with signal(s) for the latest date.
         """
-        tickers = normalize_tickers(tickers)
+        tickers = normalize_tickers(ticker)
         if not tickers:
             return pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=["ticker", "date"]))
 

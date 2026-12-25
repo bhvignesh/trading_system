@@ -89,7 +89,7 @@ class NetNetStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -126,7 +126,7 @@ class NetNetStrategy(BaseStrategy):
           8. Optionally applies date filtering and selects only the most recent signal per ticker.
           
         Args:
-            tickers (Union[str, List[str]]): Single ticker or list of tickers to analyze.
+            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
             start_date (str, optional): Start date (YYYY-MM-DD) to filter the results.
             end_date (str, optional): End date (YYYY-MM-DD) to filter the results.
             initial_position (int): (Not used in this strategy.)
@@ -137,6 +137,7 @@ class NetNetStrategy(BaseStrategy):
               ['ticker', 'date', 'current_assets', 'total_liabilities', 'NCAV', 'price', 'net_net_ratio', 'signal']
               where 'net_net_ratio' is computed as price / NCAV.
         """
+        tickers = ticker
         try:
             # Step 1: Retrieve balance sheet data
             bs_df = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)

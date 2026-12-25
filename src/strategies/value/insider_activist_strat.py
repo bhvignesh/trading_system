@@ -89,7 +89,7 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -115,7 +115,7 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
           7. Output a final DataFrame useful for further ranking.
 
         Args:
-            tickers (Union[str, List[str]]): Single ticker or list of tickers to analyze.
+            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
             start_date (str, optional): Start date in 'YYYY-MM-DD' format to filter the results.
             end_date (str, optional): End date in 'YYYY-MM-DD' format to filter the results.
             initial_position (int): (Not used in this strategy.)
@@ -127,6 +127,7 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
                  'activist_score', 'final_score', 'close']
             where 'final_score' is the sum of insider and activist scores.
         """
+        tickers = ticker
         try:
             # Step 1: Retrieve balance sheet financial statement dates.
             bs = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)

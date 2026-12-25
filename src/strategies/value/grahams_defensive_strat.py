@@ -75,7 +75,7 @@ class GrahamDefensiveStrategy(BaseStrategy):
         self.logger = logging.getLogger(self.__class__.__name__)
 
     def generate_signals(self,
-                         tickers: Union[str, List[str]],
+                         ticker: Union[str, List[str]],
                          start_date: Optional[str] = None,
                          end_date: Optional[str] = None,
                          initial_position: int = 0,
@@ -92,7 +92,7 @@ class GrahamDefensiveStrategy(BaseStrategy):
           5. Outputs a DataFrame with a trend of the ratios, criteria counts, and final signal score.
 
         Args:
-            tickers (Union[str, List[str]]): A single ticker symbol or a list of ticker symbols.
+            ticker (Union[str, List[str]]): A single ticker symbol or a list of ticker symbols.
             start_date (str, optional): Start date (YYYY-MM-DD) for signal generation (if applicable).
             end_date (str, optional): End date (YYYY-MM-DD) for signal generation (if applicable).
             initial_position (int): The starting position indicator (e.g., 0, 1, or -1). Not used in this strategy.
@@ -104,7 +104,7 @@ class GrahamDefensiveStrategy(BaseStrategy):
                criteria_met, signal, adequate_size, strong_financial, earnings_stability,
                dividend_record, earnings_growth, moderate_pe, moderate_pb]
         """
-        tickers = [tickers] if isinstance(tickers, str) else tickers
+        tickers = [ticker] if isinstance(ticker, str) else ticker
         results = []
 
         for ticker in tickers:

@@ -262,7 +262,19 @@ def resolve_scope_tickers(
             base_to_db[base] = tk
 
     if scope_type == "global":
-        selected = db_tickers
+        uc = UniverseCollector(db_engine)
+        universe_tickers = uc.get_latest_tickers()
+        if universe_tickers:
+            matched = []
+            seen = set()
+            for ut in universe_tickers:
+                resolved = ut if ut in db_set else base_to_db.get(ut.rsplit(".", 1)[0])
+                if resolved and resolved not in seen:
+                    matched.append(resolved)
+                    seen.add(resolved)
+            selected = sorted(matched)
+        else:
+            selected = sorted(base_to_db.values())
     elif scope_type == "ticker":
         selected = [scope_value] if scope_value in db_set else []
     elif scope_type in {"market_cap", "sector"}:

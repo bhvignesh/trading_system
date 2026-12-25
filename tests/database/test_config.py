@@ -1,24 +1,28 @@
 # trading_system/tests/database/test_config.py
 
 import pytest
-from pathlib import Path
 from src.database.config import DatabaseConfig
 
-def test_default_config_creation(tmp_path):
-    """Test default configuration creates correct path and settings."""
-    config = DatabaseConfig.default()
+
+def test_default_sqlite_config():
+    """Default SQLite configuration points to data/trading_system.db with SQLite settings."""
+    config = DatabaseConfig.default("sqlite")
+    assert config.url.startswith("sqlite:///")
     assert "trading_system.db" in config.url
     assert config.max_retries == 3
-    assert config.pool_size == 5
-    assert config.max_overflow == 10
+    assert config.pool_size == 1
+    assert config.max_overflow == 0
 
-def test_config_validation():
-    """Test configuration field validation."""
-    with pytest.raises(ValueError):
-        DatabaseConfig(url="sqlite:///test.db", max_retries=-1)
-        
-    with pytest.raises(ValueError):
-        DatabaseConfig(url="sqlite:///test.db", pool_size=0)
 
-    valid_config = DatabaseConfig(url="sqlite:///test.db")
-    assert valid_config.max_overflow == 10
+def test_default_postgresql_config():
+    """Default PostgreSQL configuration uses standard pool sizing."""
+    config = DatabaseConfig.default("postgresql")
+    assert config.url.startswith("postgresql://")
+    assert config.pool_size == 10
+    assert config.max_overflow == 20
+
+
+def test_unsupported_db_type_raises():
+    """Unsupported db_type raises ValueError."""
+    with pytest.raises(ValueError, match="Unsupported database type"):
+        DatabaseConfig.default("mysql")

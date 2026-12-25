@@ -1,5 +1,6 @@
 # trading_system/tests/e2e/test_nse_stock.py
 
+import os
 import sys
 from pathlib import Path
 
@@ -35,6 +36,10 @@ def test_engine():
     yield engine
     engine.dispose()
 
+@pytest.mark.skipif(
+    os.getenv("RUN_LIVE_E2E") != "1",
+    reason="Live Yahoo Finance E2E test; set RUN_LIVE_E2E=1 to execute.",
+)
 def test_end_to_end_flow(test_engine):
     """End-to-end test for NSE stock data collection"""
     

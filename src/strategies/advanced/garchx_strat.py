@@ -6,6 +6,7 @@ and strategy parameter optimization phases.
 """
 
 import os
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import logging
@@ -223,7 +224,11 @@ class GarchXStrategyStrategy(BaseStrategy):
         self.risk_manager = RiskManager(**risk_params)
         self.logger = logging.getLogger(self.__class__.__name__)
 
-        self.model_base_folder = os.path.join("trading_system", "models", "garchx")
+        project_root = Path(__file__).resolve().parents[3]
+        self.model_base_folder = self.params.get(
+            "model_base_folder",
+            str(project_root / "models" / "garchx"),
+        )
         self.model_config_folder = os.path.join(self.model_base_folder, "configs")
         self.model_cache_folder = os.path.join(self.model_base_folder, "cache")
 

@@ -1,6 +1,7 @@
 # trading_system/src/strategies/advanced/prophet_momentum_strat.py
 
 import os
+from pathlib import Path
 import joblib
 import logging
 import numpy as np
@@ -22,8 +23,9 @@ from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
 # --- Configuration ---
-MODEL_CACHE_DIR = os.path.join("trading_system", "models", "prophet_momentum")
-PARAMS_CACHE_DIR = os.path.join("trading_system", "params_cache", "prophet_momentum")
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+MODEL_CACHE_DIR = str(PROJECT_ROOT / "models" / "prophet_momentum")
+PARAMS_CACHE_DIR = str(PROJECT_ROOT / "params_cache" / "prophet_momentum")
 os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
 os.makedirs(PARAMS_CACHE_DIR, exist_ok=True)
 

@@ -74,9 +74,9 @@ class PerformanceEvaluator:
         # Sharpe Ratio
         sharpe_ratio = (mean_ret / std_ret * np.sqrt(annualization_factor)) if std_ret > 1e-9 else 0.0
 
-        # Sortino Ratio (Downside Deviation)
-        negative_returns = returns[returns < 0]
-        downside_std = negative_returns.std() if not negative_returns.empty else 1e-9 # Avoid division by zero
+        # Sortino Ratio (Downside Deviation below MAR = 0 across all periods)
+        downside_diff = np.minimum(returns.to_numpy(dtype=float), 0.0)
+        downside_std = float(np.sqrt(np.mean(downside_diff ** 2)))
         sortino_ratio = (mean_ret / downside_std * np.sqrt(annualization_factor)) if downside_std > 1e-9 else 0.0
 
         # --- Drawdown Analysis ---
@@ -190,15 +190,24 @@ class PerformanceEvaluator:
 
         # --- Multi-ticker logic starts here ---
         logger.info(f"Calculating portfolio metrics for {len(signals_dict)} tickers.")
-        required_cols = ['close', 'signal']
         processed_dfs = {}
         valid_tickers = []
 
         for ticker, df in signals_dict.items():
-            if df.empty or not all(col in df.columns for col in required_cols):
+            if df.empty or 'close' not in df.columns or ('position' not in df.columns and 'signal' not in df.columns):
                 logger.warning(f"Skipping ticker {ticker} due to missing columns or empty data.")
                 continue
-            processed_dfs[ticker] = df[required_cols].copy()
+            # Prefer risk-managed 'position' for portfolio exposure; fall back to 'signal'.
+            exposure_col = 'position' if 'position' in df.columns else 'signal'
+            signal_col = 'signal' if 'signal' in df.columns else 'position'
+            processed_dfs[ticker] = pd.DataFrame(
+                {
+                    'close': df['close'],
+                    'exposure': df[exposure_col],
+                    'signal': df[signal_col],
+                },
+                index=df.index,
+            )
             valid_tickers.append(ticker)
 
         if not processed_dfs:
@@ -212,41 +221,19 @@ class PerformanceEvaluator:
 
         # Calculate AFTER combining
         close_df = combined_df.xs('close', level=1, axis=1)
+        exposure_df = combined_df.xs('exposure', level=1, axis=1)
         signal_df = combined_df.xs('signal', level=1, axis=1)
-        returns_df = close_df.pct_change() # First row will be NaN
-        signals_prev_df = signal_df.shift(1) # First row will be NaN
-
-        portfolio_returns = pd.Series(index=returns_df.index, dtype=float)
+        returns_df = close_df.pct_change()  # First row will be NaN
+        exposure_prev_df = exposure_df.shift(1)  # First row will be NaN
+        signals_prev_df = signal_df.shift(1)
 
         if allocation_rule == 'equal_weight_active':
-            active_signals_count = (signals_prev_df.fillna(0) != 0).sum(axis=1)
-            weights = pd.DataFrame(0.0, index=signals_prev_df.index, columns=signals_prev_df.columns)
-            for date, count in active_signals_count.items():
-                 if count > 0:
-                      signals_on_date = signals_prev_df.loc[date].fillna(0)
-                      non_zero_mask = signals_on_date != 0
-                      weights.loc[date, non_zero_mask] = signals_on_date[non_zero_mask] / count
-
-            # --- DEBUGGING PRINTS ---
-            print("\n--- Debugging Portfolio Calculation ---")
-            print("Shape of returns_df:", returns_df.shape)
-            print("Head of returns_df:\n", returns_df.head())
-            print("Tail of returns_df:\n", returns_df.tail())
-            print("\nShape of weights:", weights.shape)
-            print("Head of weights:\n", weights.head())
-            print("Tail of weights:\n", weights.tail())
-
-            # Calculate weighted returns (intermediate step)
+            filled_exposure = exposure_prev_df.fillna(0.0)
+            active_signals_count = (filled_exposure != 0).sum(axis=1)
+            weights = filled_exposure.div(active_signals_count.replace(0, np.nan), axis=0).fillna(0.0)
             weighted_returns = weights * returns_df
-            print("\nShape of weighted_returns:", weighted_returns.shape)
-            print("Head of weighted_returns:\n", weighted_returns.head())
-            print("Tail of weighted_returns:\n", weighted_returns.tail())
-            print("Any NaNs in weighted_returns sum (axis=1)?", weighted_returns.sum(axis=1).isna().any())
-            print("--- End Debugging Prints ---")
-
-            # Calculate final portfolio return series
-            portfolio_returns = weighted_returns.sum(axis=1, skipna=True)
-
+            # min_count=1 keeps leading all-NaN rows (day 0) as NaN so dropna() removes them.
+            portfolio_returns = weighted_returns.sum(axis=1, min_count=1)
         else:
             logger.error(f"Unsupported allocation_rule: {allocation_rule}")
             return {**{k: 0.0 for k in PerformanceEvaluator._get_metric_names()}, 'signal_accuracy': 0.0}
@@ -258,32 +245,17 @@ class PerformanceEvaluator:
              logger.warning("Portfolio returns series is empty after dropping initial NaNs. Cannot compute metrics.")
              return {**{k: 0.0 for k in PerformanceEvaluator._get_metric_names()}, 'signal_accuracy': 0.0}
 
-        print("\n--- Final Valid Portfolio Returns Series ---")
-        print("Head:\n", portfolio_returns.head())
-        print("Tail:\n", portfolio_returns.tail())
-        print(f"Length: {len(portfolio_returns)}, Type: {type(portfolio_returns)}, Dtype: {portfolio_returns.dtype}, IndexType: {type(portfolio_returns.index)}")
-        print("--- End Final Portfolio Returns Series ---")
-
         # Calculate metrics
         metrics = PerformanceEvaluator._calculate_metrics_from_returns(portfolio_returns, annualization_factor)
 
-        # Calculate Signal Accuracy for Multi-Ticker
-        correct_signals = 0
-        total_non_zero_signals = 0
-        common_index = signals_prev_df.index.intersection(returns_df.index)
-        valid_signals_prev = signals_prev_df.loc[common_index]
-        valid_returns = returns_df.loc[common_index]
-
-        for date in common_index:
-             for ticker in valid_signals_prev.columns:
-                 signal_prev = valid_signals_prev.loc[date, ticker]
-                 ret = valid_returns.loc[date, ticker]
-                 if pd.notna(signal_prev) and pd.notna(ret) and signal_prev != 0:
-                     total_non_zero_signals += 1
-                     if np.sign(signal_prev) == np.sign(ret) and ret != 0:
-                         correct_signals += 1
-
-        signal_accuracy = (correct_signals / total_non_zero_signals) if total_non_zero_signals > 0 else 0.0
+        # Vectorized Signal Accuracy for Multi-Ticker
+        valid_mask = signals_prev_df.notna() & returns_df.notna() & (signals_prev_df != 0)
+        total_non_zero_signals = int(valid_mask.to_numpy().sum())
+        if total_non_zero_signals > 0:
+            correct_mask = valid_mask & (np.sign(signals_prev_df) == np.sign(returns_df)) & (returns_df != 0)
+            signal_accuracy = float(correct_mask.to_numpy().sum() / total_non_zero_signals)
+        else:
+            signal_accuracy = 0.0
         metrics['signal_accuracy'] = signal_accuracy
 
         if mlflow.active_run():

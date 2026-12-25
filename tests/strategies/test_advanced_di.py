@@ -1,5 +1,7 @@
 """Tests proving advanced strategies use DI and uniform MultiIndex output."""
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -10,7 +12,11 @@ from src.strategies.advanced.enhanced_market_pressure_strat import (
 )
 from src.strategies.advanced.garchx_strat import GarchXStrategyStrategy
 from src.strategies.advanced.pairs_trading_strat import PairsTradingStrategy
-from src.strategies.advanced.prophet_momentum_strat import ProphetMomentumStrategy
+from src.strategies.advanced.prophet_momentum_strat import (
+    MODEL_CACHE_DIR,
+    PARAMS_CACHE_DIR,
+    ProphetMomentumStrategy,
+)
 
 
 class _FakePriceRepo:
@@ -87,3 +93,13 @@ def test_garchx_and_prophet_empty_ticker_list_returns_multiindex():
         assert res.empty
         assert isinstance(res.index, pd.MultiIndex)
         assert list(res.index.names) == ["ticker", "date"]
+
+
+def test_model_and_params_directories_anchored_at_repo_root():
+    repo_root = Path(__file__).resolve().parents[2]
+    repo = _FakePriceRepo(_synthetic_multi_prices(n_days=10))
+    garchx = instantiate_strategy(GarchXStrategyStrategy, {}, price_repo=repo)
+
+    assert Path(garchx.model_base_folder) == repo_root / "models" / "garchx"
+    assert Path(MODEL_CACHE_DIR) == repo_root / "models" / "prophet_momentum"
+    assert Path(PARAMS_CACHE_DIR) == repo_root / "params_cache" / "prophet_momentum"

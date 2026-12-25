@@ -108,3 +108,22 @@ def test_allocator_respects_row_level_scope_aware_strategy_weights():
 
     assert "LARGE.NS" not in conv.index
     assert conv["MID.NS"] == 1.0
+
+
+def test_allocator_votes_on_persistent_position_for_impulse_strategies():
+    """An impulse strategy holding position=1 while signal=0 must still vote when use_position=True."""
+    signals = pd.DataFrame(
+        [
+            {"ticker": "TREND.NS", "strategy_name": "sma_crossover", "signal": 0, "position": 1, "signal_strength": 0.0},
+            {"ticker": "TREND.NS", "strategy_name": "factor_res_mom", "signal": 1, "position": 1, "signal_strength": 0.8},
+        ]
+    )
+    alloc_pos = SignalStrengthAllocator(AllocationConfig(use_position=True))
+    conv_pos = alloc_pos.compute_ticker_convictions(signals)
+    # sma_crossover holds position=1 (defaults strength to 1.0) + factor=0.8 -> avg 0.9
+    assert np.isclose(conv_pos["TREND.NS"], 0.9, atol=1e-6)
+
+    alloc_raw = SignalStrengthAllocator(AllocationConfig(use_position=False))
+    conv_raw = alloc_raw.compute_ticker_convictions(signals)
+    # Raw signal mode ignores position=1 on sma_crossover -> (0 + 0.8) / 2 = 0.4
+    assert np.isclose(conv_raw["TREND.NS"], 0.4, atol=1e-6)

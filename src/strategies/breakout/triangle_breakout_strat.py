@@ -64,6 +64,8 @@ class TriangleBreakout(BaseStrategy):
     (Docstring unchanged for brevity)
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -255,7 +257,7 @@ class TriangleBreakout(BaseStrategy):
 
         signals_df = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
 
-        rm = RiskManager(
+        rm = self.build_risk_manager(
             stop_loss_pct=self.params.get("stop_loss_pct", 0.05),
             take_profit_pct=self.params.get("take_profit_pct", 0.10),
             trailing_stop_pct=self.params.get("trailing_stop_pct", 0.0),

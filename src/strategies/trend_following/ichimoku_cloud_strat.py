@@ -104,6 +104,8 @@ class IchimokuCloudStrategy(BaseStrategy):
         maximum drawdown, and to provide a stable final daily signal for portfolio decisions.
     """
     
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -292,7 +294,7 @@ class IchimokuCloudStrategy(BaseStrategy):
         price_data = price_data.dropna()
         
         # Apply risk management adjustments (stop loss, take profit, slippage, transaction cost)
-        rm = RiskManager(
+        rm = self.build_risk_manager(
             stop_loss_pct=self.params.get("stop_loss_pct", 0.05),
             take_profit_pct=self.params.get("take_profit_pct", 0.10),
             trailing_stop_pct=self.params.get("trailing_stop_pct", 0.0),

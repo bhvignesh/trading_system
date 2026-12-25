@@ -56,6 +56,8 @@ class SupertrendStrategy(BaseStrategy):
     The strategy supports both full backtesting (using a clear start_date and end_date)
     and latest signal forecasting (by setting latest_only=True).
     """
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -79,7 +81,7 @@ class SupertrendStrategy(BaseStrategy):
             "slippage_pct": self.params.get("slippage_pct", 0.001),
             "transaction_cost_pct": self.params.get("transaction_cost_pct", 0.001)
         }
-        self.risk_manager = RiskManager(**rm_params)
+        self.risk_manager = self.build_risk_manager(**rm_params)
 
     def generate_signals(
         self,

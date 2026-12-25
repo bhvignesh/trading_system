@@ -42,6 +42,8 @@ import numba  # Assumed to be available in the environment
 
 
 class DonchianChannelStrategy(BaseStrategy):
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -170,7 +172,7 @@ class DonchianChannelStrategy(BaseStrategy):
 
         signals = pd.concat(parts, keys=keys, names=['ticker', 'date']).sort_index()
 
-        risk_manager = RiskManager(
+        risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params.get('stop_loss_pct', 0.05),
             take_profit_pct=self.params.get('take_profit_pct', 0.10),
             trailing_stop_pct=self.params.get('trailing_stop_pct', self.params.get('trail_stop_pct', 0.0)),

@@ -143,3 +143,27 @@ def test_hysteresis_hold_buffer_reduces_turnover():
     turn_raw = float(w_raw.diff().abs().sum(axis=1).mean())
     turn_buf = float(w_buf.diff().abs().sum(axis=1).mean())
     assert turn_buf < turn_raw
+
+
+def test_all_tier1_strategies_declare_signal_semantics_and_forward_atr_params():
+    from src.pipelines.optimize import FAST_STRATEGY_REGISTRY
+    from src.strategies.momentum.sma_crossover_strat import SMAStrategy
+
+    state_expected = {"aroon", "choppiness_index"}
+    for name, spec in FAST_STRATEGY_REGISTRY.items():
+        cls, _ = spec.load()
+        assert cls.SIGNAL_SEMANTICS in {"impulse", "state"}
+        if name in state_expected:
+            assert cls.SIGNAL_SEMANTICS == "state"
+        else:
+            assert cls.SIGNAL_SEMANTICS == "impulse"
+
+    panel = _make_ohlcv("AAA.NS", pd.bdate_range("2024-01-01", periods=100), seed=12).set_index(["ticker", "date"])
+    sma = SMAStrategy(
+        params={"short_window": 5, "long_window": 20, "stop_loss_atr": 2.5, "trailing_stop_atr": 3.0},
+        price_repo=_MixedLengthPriceRepo(panel),
+    )
+    assert sma.exit_on_zero_signal is False
+    assert sma.risk_manager.exit_on_zero_signal is False
+    assert sma.risk_manager.stop_loss_atr == 2.5
+    assert sma.risk_manager.trailing_stop_atr == 3.0

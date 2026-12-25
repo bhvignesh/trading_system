@@ -29,6 +29,7 @@ class AllocationConfig:
     min_volatility: float = 0.10
     default_volatility: float = 0.30
     rebalance_threshold: float = 0.01
+    use_position: bool = True
 
 
 OUTPUT_COLUMNS = [
@@ -82,7 +83,12 @@ class SignalStrengthAllocator:
         if df.empty:
             return pd.Series(dtype=float)
 
-        sig = pd.to_numeric(df["signal"], errors="coerce").fillna(0.0)
+        if self.config.use_position and "position" in df.columns:
+            pos_vals = pd.to_numeric(df["position"], errors="coerce")
+            sig_vals = pd.to_numeric(df["signal"], errors="coerce")
+            sig = pos_vals.where(pos_vals.notna(), sig_vals).fillna(0.0)
+        else:
+            sig = pd.to_numeric(df["signal"], errors="coerce").fillna(0.0)
         sig_dir = np.sign(sig)
 
         if "signal_strength" in df.columns:

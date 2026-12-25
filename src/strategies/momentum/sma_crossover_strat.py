@@ -25,6 +25,8 @@ class SMAStrategy(BaseStrategy):
     Compatibility: (Same as before)
     """
 
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -62,7 +64,7 @@ class SMAStrategy(BaseStrategy):
             'slippage_pct': self.params.get('slippage_pct'),
             'transaction_cost_pct': self.params.get('transaction_cost_pct')
         }
-        self.risk_manager = RiskManager(**risk_params)
+        self.risk_manager = self.build_risk_manager(**risk_params)
         logger.debug(f"Initialized SMA Strategy (Optimized): short={self.short_window}, long={self.long_window}, long_only={self.long_only}, Risk Params={risk_params}")
 
 

@@ -54,6 +54,8 @@ class KeltnerChannelStrategy(BaseStrategy):
             - slippage (float): Slippage percentage (default: 0.001).
             - transaction_cost (float): Transaction cost percentage (default: 0.001).
     """
+    SIGNAL_SEMANTICS = "impulse"
+
     def __init__(
         self,
         db_config: Optional[DatabaseConfig] = None,
@@ -108,7 +110,7 @@ class KeltnerChannelStrategy(BaseStrategy):
         Returns:
             RiskManager: Instance for managing trade risk.
         """
-        return RiskManager(
+        return self.build_risk_manager(
             stop_loss_pct=self.params['stop_loss'],
             take_profit_pct=self.params['take_profit'],
             trailing_stop_pct=self.params['trailing_stop_pct'],

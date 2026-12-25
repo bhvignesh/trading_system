@@ -58,7 +58,7 @@ class DividendYieldStrategy(BaseStrategy):
             'min_criteria_met': 3
         }
 
-    def generate_signals(self, tickers: Union[str, List[str]],
+    def generate_signals(self, ticker: Union[str, List[str]],
                          start_date: Optional[str] = None,
                          end_date: Optional[str] = None,
                          initial_position: int = 0,
@@ -67,7 +67,7 @@ class DividendYieldStrategy(BaseStrategy):
         Generate trading signals for one or more tickers based on historical financial statement data.
 
         Args:
-            tickers (str or List[str]): Single ticker symbol or list of ticker symbols.
+            ticker (str or List[str]): Single ticker symbol or list of ticker symbols.
             start_date (str, optional): Not used, maintained for base class compatibility.
             end_date (str, optional): Not used, maintained for base class compatibility.
             initial_position (int): Starting position (unused).
@@ -76,6 +76,7 @@ class DividendYieldStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: DataFrame containing signals and associated financial metrics.
         """
+        tickers = ticker
         try:
             # Ensure tickers is a list for uniform processing.
             if isinstance(tickers, str):

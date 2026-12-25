@@ -55,11 +55,15 @@ class SensitivityAnalyzer:
         self.parallel = parallel
         self.logger = logging.getLogger(self.__class__.__name__)
         
-        # Identify numeric and categorical parameters
-        self.numeric_params = {k: v for k, v in base_params.items() 
-                              if isinstance(v, (int, float))}
-        self.categorical_params = {k: v for k, v in base_params.items() 
-                                  if not isinstance(v, (int, float))}
+        # Identify numeric and categorical parameters (exclude booleans from numeric)
+        self.numeric_params = {
+            k: v for k, v in base_params.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        self.categorical_params = {
+            k: v for k, v in base_params.items()
+            if k not in self.numeric_params
+        }
         
         logger.info(f"Initialized SensitivityAnalyzer with {len(self.numeric_params)} numeric parameters")
         logger.info(f"Numeric parameters: {list(self.numeric_params.keys())}")
@@ -85,14 +89,14 @@ class SensitivityAnalyzer:
         for param_name, base_value in self.numeric_params.items():
             # Positive perturbation
             sample_pos = self.base_params.copy()
-            sample_pos[param_name] = base_value * (1 + self.numeric_perturbation)
+            pos_val = base_value * (1 + self.numeric_perturbation)
+            sample_pos[param_name] = max(1, round(pos_val)) if isinstance(base_value, int) else pos_val
             samples.append(sample_pos)
             
             # Negative perturbation
             sample_neg = self.base_params.copy()
-            sample_neg[param_name] = base_value * (1 - self.numeric_perturbation)
-            if isinstance(base_value, int):
-                sample_neg[param_name] = max(1, int(sample_neg[param_name]))  # Ensure integers stay positive
+            neg_val = base_value * (1 - self.numeric_perturbation)
+            sample_neg[param_name] = max(1, round(neg_val)) if isinstance(base_value, int) else neg_val
             samples.append(sample_neg)
         
         # 3. Random perturbations for combined effects
@@ -181,8 +185,13 @@ class SensitivityAnalyzer:
             # Evaluate all samples
             results = []
             
-            # Check if we should use parallel processing
-            if self.parallel and len(samples) > 1:
+            # Avoid nested multiprocessing pools (daemonic workers cannot spawn children)
+            use_outer_pool = (
+                self.parallel
+                and len(samples) > 1
+                and getattr(self.optimizer, 'n_jobs', 1) == 1
+            )
+            if use_outer_pool:
                 with ProcessPoolExecutor() as executor:
                     # Submit all evaluations
                     future_to_idx = {

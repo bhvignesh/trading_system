@@ -32,7 +32,7 @@ def test_shared_repositories_share_one_engine_and_cache(tmp_path):
         db_config
     )
     try:
-        with engine.connect() as conn:
+        with engine.begin() as conn:
             conn.execute(text("""
                 CREATE TABLE daily_prices (
                     ticker TEXT, date TEXT, open REAL, high REAL,

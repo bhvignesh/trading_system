@@ -246,7 +246,7 @@ class BaseCollector(ABC):
             table_name (str): The name of the table.
             data (pd.DataFrame): Source DataFrame to infer schema from.
         """
-        with self.engine.connect() as conn:
+        with self.engine.begin() as conn:
             inspector = inspect(conn)
 
             if not inspector.has_table(table_name):

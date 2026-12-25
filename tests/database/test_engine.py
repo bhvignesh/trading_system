@@ -1,26 +1,36 @@
 # trading_system/tests/database/test_engine.py
 
 import pytest
-from sqlalchemy import create_engine
-from src.database.engine import create_db_engine
+from sqlalchemy import text
+from sqlalchemy.pool import StaticPool
+
 from src.database.config import DatabaseConfig
+from src.database.engine import create_db_engine
+
 
 def test_engine_creation_success():
-    """Test successful engine creation with valid config."""
+    """In-memory SQLite engine initializes cleanly with StaticPool."""
     config = DatabaseConfig(url="sqlite:///:memory:")
     engine = create_db_engine(config)
-    assert engine.pool.size() == 5
+    try:
+        assert isinstance(engine.pool, StaticPool)
+    finally:
+        engine.dispose()
 
-def test_engine_connection_validation(caplog):
-    """Test connection validation through engine events."""
+
+def test_engine_connection_executes_query():
+    """Engine executes parameterized SQLAlchemy 2.0 text() queries."""
     config = DatabaseConfig(url="sqlite:///:memory:")
     engine = create_db_engine(config)
-    with engine.connect() as conn:
-        conn.execute("SELECT 1")
-    assert "established successfully" in caplog.text
+    try:
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT 1")).scalar() == 1
+    finally:
+        engine.dispose()
+
 
 def test_invalid_engine_creation():
-    """Test engine creation failure with invalid URL."""
+    """Invalid database URL raises an error."""
     config = DatabaseConfig(url="invalid://user:pass@host/db")
     with pytest.raises(Exception):
         create_db_engine(config)

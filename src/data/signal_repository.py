@@ -120,7 +120,7 @@ class SignalRepository:
         signals_to_save["created_at"] = datetime.now()
 
         try:
-            with self.executor.engine.connect() as conn:
+            with self.executor.engine.begin() as conn:
                 signals_to_save.to_sql(
                     "signals",
                     conn,

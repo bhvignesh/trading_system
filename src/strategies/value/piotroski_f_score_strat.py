@@ -86,7 +86,7 @@ class PiotroskiFScoreStrategy(BaseStrategy):
             'cashflow': ['operating_cash_flow']
         }
 
-    def generate_signals(self, tickers: Union[str, List[str]], start_date: Optional[str] = None,
+    def generate_signals(self, ticker: Union[str, List[str]], start_date: Optional[str] = None,
                          end_date: Optional[str] = None, initial_position: int = 0,
                          latest_only: bool = False) -> pd.DataFrame:
         """
@@ -94,7 +94,7 @@ class PiotroskiFScoreStrategy(BaseStrategy):
         statement dates.
 
         Args:
-            tickers (Union[str, List[str]]): A single ticker symbol or list of ticker symbols to process.
+            ticker (Union[str, List[str]]): A single ticker symbol or list of ticker symbols to process.
             start_date (str, optional): Start date (YYYY-MM-DD) for filtering price data.
             end_date (str, optional): End date (YYYY-MM-DD) for filtering price data.
             initial_position (int): Starting position (unused in this strategy).
@@ -103,6 +103,7 @@ class PiotroskiFScoreStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: DataFrame containing columns [ticker, date, market_cap, f_score, signal, price].
         """
+        tickers = ticker
         try:
             # Retrieve combined financial data (from income, balance, and cash flow statements)
             financial_data = self._get_combined_financials(tickers)

@@ -69,7 +69,7 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -83,7 +83,7 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
         Price-to-Book (P/B) ratio, and then produces a binary signal based on the configured threshold.
 
         Args:
-            tickers (Union[str, List[str]]): Single ticker or list of tickers to analyze.
+            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
             start_date (str, optional): Start date (YYYY-MM-DD) filter.
             end_date (str, optional): End date (YYYY-MM-DD) filter.
             initial_position (int): (Not used in this strategy.)
@@ -100,6 +100,7 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
                 - 'price_to_book': Final P/B ratio (final score).
                 - 'signal': Binary trading signal (1 if price_to_book ≤ max_pb, else 0).
         """
+        tickers = ticker
         try:
             # Retrieve all available historical balance sheet data.
             bs_raw = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)

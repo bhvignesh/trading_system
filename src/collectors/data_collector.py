@@ -65,12 +65,20 @@ class DataCollectionOrchestrator:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
         
-    def run_collection_cycle(self, all_tickers: List[str]) -> Dict[str, Any]:
+    def run_collection_cycle(
+        self,
+        all_tickers: List[str],
+        full_refresh: bool = False,
+    ) -> Dict[str, Any]:
         """
         Execute a complete data collection cycle.
         
         Args:
             all_tickers: List of all tickers to process
+            full_refresh: If True, run batched full historical price refresh for all
+                tickers (recommended after long gaps to avoid split-adjustment seams).
+                If False, run daily incremental mode with 30-day rotating full refresh
+                and automatic corporate-action healing.
             
         Returns:
             Dictionary with collection statistics and results
@@ -79,10 +87,15 @@ class DataCollectionOrchestrator:
         today = datetime.now()
         cycle_day = today.day
         
-        logger.info(f"Starting data collection cycle for day {cycle_day}")
+        mode = "FULL REFRESH" if full_refresh else f"DAILY INCREMENTAL (cycle day {cycle_day})"
+        logger.info(f"Starting data collection cycle: {mode}")
         
-        # Get tickers for full refresh based on deterministic cycle
-        refresh_tickers = self.price_collector.get_tickers_for_refresh_cycle(all_tickers, cycle_day)
+        # Get tickers for full refresh
+        refresh_tickers = (
+            list(all_tickers)
+            if full_refresh
+            else self.price_collector.get_tickers_for_refresh_cycle(all_tickers, cycle_day)
+        )
         
         logger.info(f"Processing {len(all_tickers)} tickers: {len(refresh_tickers)} for refresh, "
                    f"{len(all_tickers) - len(refresh_tickers)} for incremental updates")
@@ -141,67 +154,64 @@ class DataCollectionOrchestrator:
         return results
     
     def _process_full_refresh(self, tickers: List[str], results: Dict):
-        """Process full refresh for selected tickers and return succeeded ticker sets."""
+        """Process full refresh for selected tickers using batched price downloads."""
         refreshed_prices = set()
         refreshed_info = set()
-        
-        def refresh_ticker_data(ticker):
-            errors = []
-            successes = []
-            
+
+        # 1. Batched full price refresh (faster & friendlier to Yahoo Finance than 1-by-1 calls)
+        try:
+            succeeded_prices, price_errors = self.price_collector.refresh_data_batch(
+                tickers,
+                batch_size=self.batch_size,
+                pause_seconds=self.batch_delay,
+            )
+            now = datetime.now()
+            for ticker in succeeded_prices:
+                refreshed_prices.add(ticker)
+                results['success_counts']['price'] += 1
+                try:
+                    self.price_collector.update_refresh_state(ticker, now, now.day)
+                except Exception as state_err:
+                    logger.warning(f"Failed to update refresh_state for {ticker}: {state_err}")
+
+            for ticker, err in price_errors.items():
+                results['error_counts']['price'] += 1
+                results['errors'].append(f"Price refresh failed for {ticker}: {err}")
+        except Exception as e:
+            error_msg = f"Unexpected error in batched full price refresh: {str(e)}"
+            logger.error(error_msg)
+            results['error_counts']['price'] += len(tickers)
+            results['errors'].append(error_msg)
+
+        # 2. Refresh company info for selected tickers
+        def refresh_ticker_info(ticker):
             try:
-                # Refresh price data
-                self.price_collector.refresh_data(ticker)
-                successes.append('price')
-                
-                # Update refresh state
-                self.price_collector.update_refresh_state(ticker, datetime.now(), datetime.now().day)
-                
-            except Exception as e:
-                error_msg = f"Price refresh failed for {ticker}: {str(e)}"
-                logger.error(error_msg)
-                errors.append(error_msg)
-            
-            try:
-                # Refresh company info
                 self.info_collector.refresh_data(ticker)
-                successes.append('info')
-                
+                return ticker, True, None
             except Exception as e:
                 error_msg = f"Info refresh failed for {ticker}: {str(e)}"
                 logger.error(error_msg)
-                errors.append(error_msg)
+                return ticker, False, error_msg
+            finally:
+                self._throttle()
 
-            self._throttle()
-            return ticker, successes, errors
-        
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            futures = {executor.submit(refresh_ticker_data, ticker): ticker 
-                      for ticker in tickers}
-            
+            futures = {executor.submit(refresh_ticker_info, ticker): ticker for ticker in tickers}
             for future in as_completed(futures):
                 ticker = futures[future]
                 try:
-                    ticker, successes, errors = future.result()
-                    
-                    for success_type in successes:
-                        results['success_counts'][success_type] += 1
-                        if success_type == 'price':
-                            refreshed_prices.add(ticker)
-                        elif success_type == 'info':
-                            refreshed_info.add(ticker)
-                    
-                    for error in errors:
-                        results['errors'].append(error)
-                        # Count errors by type
-                        if 'price' in error.lower():
-                            results['error_counts']['price'] += 1
-                        elif 'info' in error.lower():
-                            results['error_counts']['info'] += 1
-                            
+                    ticker, ok, err = future.result()
+                    if ok:
+                        refreshed_info.add(ticker)
+                        results['success_counts']['info'] += 1
+                    else:
+                        results['error_counts']['info'] += 1
+                        if err:
+                            results['errors'].append(err)
                 except Exception as e:
-                    error_msg = f"Unexpected error processing {ticker}: {str(e)}"
+                    error_msg = f"Unexpected error refreshing info for {ticker}: {str(e)}"
                     logger.error(error_msg)
+                    results['error_counts']['info'] += 1
                     results['errors'].append(error_msg)
 
         return refreshed_prices, refreshed_info
@@ -320,15 +330,28 @@ class DataCollectionOrchestrator:
         
         logger.info("="*80)
 
-def main(all_tickers: List[str]):
+def main(
+    all_tickers: List[str],
+    full_refresh: bool = False,
+    max_workers: int = 5,
+    batch_size: int = 25,
+    batch_delay: float = 1.0,
+    request_delay: float = 0.2,
+):
     """
     Main entry point for data collection.
     
     Args:
         all_tickers: List of all ticker symbols to process
+        full_refresh: If True, run batched full price refresh for all tickers
     """
-    with DataCollectionOrchestrator() as orchestrator:
-        results = orchestrator.run_collection_cycle(all_tickers)
+    with DataCollectionOrchestrator(
+        max_workers=max_workers,
+        batch_size=batch_size,
+        batch_delay=batch_delay,
+        request_delay=request_delay,
+    ) as orchestrator:
+        results = orchestrator.run_collection_cycle(all_tickers, full_refresh=full_refresh)
     
     # Return results for monitoring/alerting systems
     return results

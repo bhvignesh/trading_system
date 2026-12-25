@@ -8,7 +8,10 @@ from typing import List, Optional
 import pandas as pd
 
 import src.collectors.data_collector as data_collector
+from src.collectors.universe_collector import UniverseCollector
 from src.config.logging_config import configure_logging
+from src.database.config import DatabaseConfig
+from src.database.engine import create_db_engine
 
 logger = logging.getLogger(__name__)
 
@@ -29,19 +32,44 @@ def load_tickers(excel_path: Path = DEFAULT_TICKERS_PATH) -> List[str]:
     return tickers.apply(add_ticker_suffix, axis=1).tolist()
 
 
+def load_universe_tickers(sync_first: bool = False) -> List[str]:
+    """Load tickers from the NSE Nifty 500 universe_membership table (syncing first if requested)."""
+    engine = create_db_engine(DatabaseConfig.default())
+    try:
+        collector = UniverseCollector(engine)
+        if sync_first:
+            collector.sync_nifty500()
+        tickers = collector.get_latest_tickers()
+        if not tickers:
+            collector.sync_nifty500()
+            tickers = collector.get_latest_tickers()
+        return tickers
+    finally:
+        engine.dispose()
+
+
 def main(
     excel_path: Path = DEFAULT_TICKERS_PATH,
     full_refresh: bool = False,
     batch_size: int = 25,
     max_workers: int = 5,
+    universe_source: str = "excel",
+    sync_universe: bool = False,
 ):
     """Run a data collection cycle (daily incremental by default, or full refresh)."""
     configure_logging()
-    all_tickers = load_tickers(excel_path)
-    logger.info(
-        f"Loaded {len(all_tickers)} unique tickers from {excel_path} "
-        f"(full_refresh={full_refresh})"
-    )
+    if universe_source == "nifty500" or sync_universe:
+        all_tickers = load_universe_tickers(sync_first=sync_universe)
+        logger.info(
+            f"Loaded {len(all_tickers)} Nifty 500 tickers from universe_membership "
+            f"(sync_universe={sync_universe}, full_refresh={full_refresh})"
+        )
+    else:
+        all_tickers = load_tickers(excel_path)
+        logger.info(
+            f"Loaded {len(all_tickers)} unique tickers from {excel_path} "
+            f"(full_refresh={full_refresh})"
+        )
     return data_collector.main(
         all_tickers,
         full_refresh=full_refresh,
@@ -56,6 +84,17 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--full-refresh",
         action="store_true",
         help="Run a batched full historical price refresh for all tickers.",
+    )
+    parser.add_argument(
+        "--universe-source",
+        choices=["excel", "nifty500"],
+        default="excel",
+        help="Source of tickers: legacy Excel workbook or official NSE Nifty 500 table.",
+    )
+    parser.add_argument(
+        "--sync-universe",
+        action="store_true",
+        help="Fetch latest NSE Nifty 100/Midcap 150/Smallcap 250 CSVs into universe_membership first.",
     )
     parser.add_argument(
         "--tickers-file",
@@ -75,4 +114,6 @@ if __name__ == "__main__":
         full_refresh=args.full_refresh,
         batch_size=args.batch_size,
         max_workers=args.max_workers,
+        universe_source=args.universe_source,
+        sync_universe=args.sync_universe,
     )

@@ -161,8 +161,9 @@ class VolatilityBreakout(BaseStrategy):
         if "ticker" in price_data.index.names:
             # Multi-ticker: use groupby transform to align indices.
             if self.params['use_atr']:
-                volatility = price_data.groupby(level='ticker').apply(
-                    lambda group: self._calculate_atr(group, period=self.params['atr_period'])
+                atr_period = int(self.params['atr_period'])
+                volatility = price_data.groupby(level='ticker', group_keys=False).apply(
+                    lambda group: self._calculate_atr(group, period=atr_period)
                 )
                 # Ensure volatility has the same (ticker, date) index.
                 volatility = volatility.sort_index()

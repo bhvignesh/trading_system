@@ -6,6 +6,7 @@ import yfinance as yf
 import pandas as pd
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
+from sqlalchemy import inspect, text
 from src.collectors.base_collector import BaseCollector
 
 logger = logging.getLogger(__name__)
@@ -96,18 +97,146 @@ class PriceCollector(BaseCollector):
 
         return df.dropna(how='all')
 
-    def fetch_and_save_batch(
+    def _get_latest_price_bar(
+        self, table_name: str, ticker: str
+    ) -> Optional[Tuple[datetime, Optional[float]]]:
+        """Return (latest_date, close) for a ticker, or None if no rows exist."""
+        try:
+            with self._db_connection() as conn:
+                if not inspect(conn).has_table(table_name):
+                    return None
+                row = conn.execute(
+                    text(
+                        f"SELECT date, close FROM {table_name} "
+                        "WHERE ticker = :ticker ORDER BY date DESC LIMIT 1"
+                    ),
+                    {"ticker": ticker},
+                ).fetchone()
+                if not row or row[0] is None:
+                    return None
+                close_val = float(row[1]) if row[1] is not None else None
+                return pd.to_datetime(row[0]), close_val
+        except Exception as e:
+            if "no such table" in str(e).lower():
+                return None
+            logger.error(f"Error getting latest price bar for {ticker}: {e}")
+            raise
+
+    def _replace_ticker_data(
+        self,
+        df: pd.DataFrame,
+        table_name: str,
+        ticker: str,
+        required_columns: List[str],
+    ) -> None:
+        """Atomically delete existing rows for ``ticker`` and insert ``df`` in one transaction."""
+        if not self._validate_dataframe(df, required_columns):
+            raise ValueError(f"Invalid data for {table_name}")
+
+        df_clean = df.copy().replace([pd.NA, pd.NaT], None).dropna(how='all')
+        if df_clean.empty:
+            logger.warning(f"No valid data to replace in {table_name} for {ticker}")
+            return
+
+        self._ensure_table_schema(table_name, df_clean)
+        with self._db_connection() as conn:
+            conn.execute(
+                text(f"DELETE FROM {table_name} WHERE ticker = :ticker"),
+                {"ticker": ticker},
+            )
+            df_clean.to_sql(
+                name=table_name,
+                con=conn,
+                if_exists='append',
+                index=False,
+                method='multi',
+                chunksize=500,
+            )
+
+    def refresh_data_batch(
         self,
         tickers: List[str],
         batch_size: int = 25,
         pause_seconds: float = 1.0,
     ) -> Tuple[List[str], Dict[str, str]]:
         """
+        Full-refresh historical price data in throttled batches via yf.download.
+
+        Each ticker is validated before replacement and replaced atomically inside a
+        single SQL transaction so failed downloads never wipe existing history.
+        """
+        if not tickers:
+            return [], {}
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+
+        table_name = "daily_prices"
+        required_columns = ['date', 'open', 'high', 'low', 'close', 'volume', 'ticker']
+        succeeded: List[str] = []
+        errors: Dict[str, str] = {}
+
+        chunks = [tickers[i:i + batch_size] for i in range(0, len(tickers), batch_size)]
+        for chunk_idx, chunk_tickers in enumerate(chunks):
+            try:
+                batch_df = yf.download(
+                    tickers=chunk_tickers,
+                    period='max',
+                    group_by='ticker',
+                    auto_adjust=True,
+                    progress=False,
+                    threads=False,
+                )
+            except Exception as e:
+                logger.error(f"Batch full refresh failed for {len(chunk_tickers)} tickers: {e}")
+                for ticker in chunk_tickers:
+                    errors[ticker] = str(e)
+            else:
+                for ticker in chunk_tickers:
+                    try:
+                        data = self._extract_ticker_frame(batch_df, ticker)
+                        if data.empty:
+                            logger.warning(
+                                f"No historical data returned for {ticker}; preserving existing rows"
+                            )
+                            errors[ticker] = "No historical data returned from yfinance"
+                            continue
+
+                        processed_data = self._process_price_data(data, ticker)
+                        if processed_data.empty:
+                            logger.warning(
+                                f"No valid price data after processing for {ticker}; preserving existing rows"
+                            )
+                            errors[ticker] = "No valid price rows after validation"
+                            continue
+
+                        self._replace_ticker_data(
+                            processed_data, table_name, ticker, required_columns
+                        )
+                        succeeded.append(ticker)
+                    except Exception as e:
+                        logger.error(f"Error refreshing batch price data for {ticker}: {e}")
+                        errors[ticker] = str(e)
+
+            if pause_seconds > 0 and chunk_idx < len(chunks) - 1:
+                time.sleep(pause_seconds)
+
+        return succeeded, errors
+
+    def fetch_and_save_batch(
+        self,
+        tickers: List[str],
+        batch_size: int = 25,
+        pause_seconds: float = 1.0,
+        auto_heal_splits: bool = True,
+        split_tolerance: float = 0.005,
+    ) -> Tuple[List[str], Dict[str, str]]:
+        """
         Fetch and store price data in batches via yf.download with throttling between chunks.
 
         Groups tickers needing full history separately from tickers needing incremental
-        updates, skips already up-to-date tickers, and isolates per-ticker errors so a
-        single bad symbol does not abort the rest of the batch.
+        updates, skips already up-to-date tickers, detects corporate-action price
+        restatements (splits/bonuses/dividends) by overlapping the latest stored date,
+        and automatically triggers a full refresh for any affected ticker.
 
         Returns:
             Tuple of (succeeded_tickers, errors_by_ticker).
@@ -123,23 +252,23 @@ class PriceCollector(BaseCollector):
         errors: Dict[str, str] = {}
 
         full_history: List[str] = []
-        incremental: List[Tuple[str, datetime, datetime]] = []
+        incremental: List[Tuple[str, datetime, Optional[float]]] = []
         today = datetime.now().date()
 
         for ticker in tickers:
             try:
-                latest_date = self._get_latest_date(table_name, ticker)
-                if latest_date is None:
+                latest_bar = self._get_latest_price_bar(table_name, ticker)
+                if latest_bar is None:
                     full_history.append(ticker)
                     continue
 
-                start_date = latest_date + timedelta(days=1)
-                if start_date.date() > today:
+                latest_date, latest_close = latest_bar
+                if (latest_date + timedelta(days=1)).date() > today:
                     logger.debug(f"No new data needed for {ticker}")
                     succeeded.append(ticker)
                     continue
 
-                incremental.append((ticker, latest_date, start_date))
+                incremental.append((ticker, latest_date, latest_close))
             except Exception as e:
                 logger.error(f"Error preparing batch fetch for {ticker}: {e}")
                 errors[ticker] = str(e)
@@ -150,10 +279,17 @@ class PriceCollector(BaseCollector):
             jobs.append((chunk, {}, None))
         for i in range(0, len(incremental), batch_size):
             chunk_items = incremental[i:i + batch_size]
-            min_start = min(item[2] for item in chunk_items)
-            latest_map = {item[0]: item[1] for item in chunk_items}
+            # Overlap latest_date by 1 bar when auto_heal_splits is enabled so we can
+            # compare the stored close against Yahoo's newly adjusted close.
+            min_start = min(
+                item[1] if auto_heal_splits else item[1] + timedelta(days=1)
+                for item in chunk_items
+            )
+            latest_map = {item[0]: (item[1], item[2]) for item in chunk_items}
             chunk_tickers = [item[0] for item in chunk_items]
             jobs.append((chunk_tickers, {'start': min_start.strftime('%Y-%m-%d')}, latest_map))
+
+        split_heal_tickers: List[str] = []
 
         for job_idx, (chunk_tickers, dl_kwargs, latest_map) in enumerate(jobs):
             try:
@@ -161,6 +297,7 @@ class PriceCollector(BaseCollector):
                     tickers=chunk_tickers,
                     period='max' if latest_map is None else None,
                     group_by='ticker',
+                    auto_adjust=True,
                     progress=False,
                     threads=False,
                     **dl_kwargs,
@@ -174,10 +311,26 @@ class PriceCollector(BaseCollector):
                     try:
                         data = self._extract_ticker_frame(batch_df, ticker)
                         if latest_map is not None and not data.empty:
+                            latest_date, stored_close = latest_map[ticker]
                             idx = data.index
                             if getattr(idx, 'tz', None) is not None:
                                 idx = idx.tz_localize(None)
-                            data = data[idx > latest_map[ticker]]
+
+                            if auto_heal_splits and stored_close and stored_close > 0:
+                                overlap_rows = data[idx == latest_date]
+                                if not overlap_rows.empty and 'Close' in overlap_rows.columns:
+                                    fetched_close = float(overlap_rows['Close'].iloc[-1])
+                                    rel_diff = abs(fetched_close - stored_close) / stored_close
+                                    if rel_diff > split_tolerance:
+                                        logger.info(
+                                            f"Detected corporate-action price adjustment for {ticker} "
+                                            f"on {latest_date.date()} (stored={stored_close:.2f}, "
+                                            f"fetched={fetched_close:.2f}); scheduling full refresh"
+                                        )
+                                        split_heal_tickers.append(ticker)
+                                        continue
+
+                            data = data[idx > latest_date]
 
                         if data.empty:
                             logger.debug(f"No new price data for {ticker}")
@@ -200,6 +353,15 @@ class PriceCollector(BaseCollector):
             if pause_seconds > 0 and job_idx < len(jobs) - 1:
                 time.sleep(pause_seconds)
 
+        if split_heal_tickers:
+            healed_ok, healed_errs = self.refresh_data_batch(
+                split_heal_tickers,
+                batch_size=batch_size,
+                pause_seconds=pause_seconds,
+            )
+            succeeded.extend(healed_ok)
+            errors.update(healed_errs)
+
         return succeeded, errors
 
     def refresh_data(self, ticker: str) -> None:
@@ -207,7 +369,7 @@ class PriceCollector(BaseCollector):
         Refresh the complete historical price data for a ticker.
         
         Retrieves the entire historical dataset from yFinance, processes and validates the data, 
-        and replaces any existing records in the database associated with the ticker.
+        and atomically replaces any existing records in the database associated with the ticker.
         
         Args:
             ticker (str): The stock ticker symbol.
@@ -229,12 +391,8 @@ class PriceCollector(BaseCollector):
                 logger.warning(f"No valid data after processing for {ticker}")
                 return
 
-            # Replace existing data
-            self._delete_existing_data(table_name, ticker)
-            self._ensure_table_schema(table_name, processed_data)
-            
             required_columns = ['date', 'open', 'high', 'low', 'close', 'volume', 'ticker']
-            self._save_to_database(processed_data, table_name, required_columns)
+            self._replace_ticker_data(processed_data, table_name, ticker, required_columns)
             
             logger.info(f"Successfully refreshed {len(processed_data)} price records for {ticker}")
 

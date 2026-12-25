@@ -339,11 +339,19 @@ class CoppockCurveStrategy(BaseStrategy):
             elif self.method == 'directional' and self.dir_require_prior_trend:
                 signal_method_buffer = max(self.sustain_days * 2, 10)
 
-            min_periods = min_periods_indicator + signal_method_buffer + self.strength_window + 21 + 5
+            # Strength normalization uses min_periods=1, so indicator warmup does not need strength_window
+            min_periods = min_periods_indicator + signal_method_buffer + 21 + 5
+
+            query_from_date = start_date
+            if start_date:
+                buffer_cal_days = int(min_periods * 1.6) + 15
+                query_from_date = (
+                    pd.to_datetime(start_date) - pd.DateOffset(days=buffer_cal_days)
+                ).strftime("%Y-%m-%d")
 
             data = self.price_repo.get_historical_prices(
                 tickers=tickers_list,
-                from_date=start_date,
+                from_date=query_from_date,
                 to_date=end_date,
                 lookback=min_periods if not (start_date or end_date) else None,
             )
@@ -394,6 +402,12 @@ class CoppockCurveStrategy(BaseStrategy):
                 return pd.DataFrame(index=empty_index)
 
             signals = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            if start_date and not latest_only:
+                start_dt = pd.to_datetime(start_date)
+                signals = signals[signals.index.get_level_values('date') >= start_dt]
+            if end_date and not latest_only:
+                end_dt = pd.to_datetime(end_date)
+                signals = signals[signals.index.get_level_values('date') <= end_dt]
             if latest_only:
                 signals = signals.groupby(level='ticker', group_keys=False).tail(1)
 

@@ -145,15 +145,25 @@ class VolatilityBreakout(BaseStrategy):
         if price_data.empty:
             return pd.DataFrame(index=empty_index)
 
-        # Validate that there is sufficient data for computation.
-        if ("ticker" in price_data.index.names and 
-            price_data.groupby(level='ticker').size().min() < self.params['lookback_period'] + 10) or \
-           ("ticker" not in price_data.index.names and 
-            len(price_data) < self.params['lookback_period'] + 10):
-            self.logger.warning("Insufficient data to generate volatility breakout signals for provided ticker(s).")
-            return pd.DataFrame()
-
         lb = int(self.params['lookback_period'])
+        min_required = lb + 10
+
+        # Filter out individually short tickers (e.g., recent IPOs) instead of aborting the whole batch.
+        if "ticker" in price_data.index.names:
+            counts = price_data.groupby(level='ticker').size()
+            valid_tickers = counts[counts >= min_required].index.tolist()
+            dropped = len(counts) - len(valid_tickers)
+            if dropped > 0:
+                self.logger.warning(
+                    f"Skipping {dropped} ticker(s) with fewer than {min_required} bars for VolatilityBreakout."
+                )
+            if not valid_tickers:
+                return pd.DataFrame(index=empty_index)
+            price_data = price_data.loc[valid_tickers].sort_index()
+        elif len(price_data) < min_required:
+            self.logger.warning("Insufficient data to generate volatility breakout signals for provided ticker(s).")
+            return pd.DataFrame(index=empty_index)
+
         vm = self.params['volatility_multiplier']
         eps = 1e-6  # To prevent division by zero
 

@@ -82,15 +82,13 @@ def test_orchestrator_skips_double_fetch_only_for_succeeded_refreshes():
             "OK.NS",
             "FAIL_PRICE.NS",
         ]
+        orchestrator.price_collector.refresh_data_batch.return_value = (
+            ["OK.NS"],
+            {"FAIL_PRICE.NS": "transient network error"},
+        )
         orchestrator.price_collector.fetch_and_save_batch.side_effect = (
             lambda tickers, batch_size, pause_seconds: (list(tickers), {})
         )
-
-        def refresh_price(ticker):
-            if ticker == "FAIL_PRICE.NS":
-                raise RuntimeError("transient network error")
-
-        orchestrator.price_collector.refresh_data.side_effect = refresh_price
 
         results = orchestrator.run_collection_cycle(["OK.NS", "FAIL_PRICE.NS", "OTHER.NS"])
 

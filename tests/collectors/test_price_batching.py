@@ -68,12 +68,21 @@ def test_fetch_and_save_batch_groups_jobs_filters_overlap_and_throttles():
             name="Date",
         )
 
-        def fake_download(tickers, period=None, group_by=None, progress=False, threads=False, start=None):
+        def fake_download(
+            tickers,
+            period=None,
+            group_by=None,
+            auto_adjust=True,
+            progress=False,
+            threads=False,
+            start=None,
+        ):
             if period == "max":
                 assert tickers == ["NEW.NS"]
                 return _multi_ticker_df(["NEW.NS"], tz_dates_new)
             assert tickers == ["INC.NS"]
-            return _multi_ticker_df(["INC.NS"], tz_dates_inc)
+            # Match stored close (202.0) on three_days_ago so split-healing does not trigger
+            return _multi_ticker_df(["INC.NS"], tz_dates_inc, offset=99.0)
 
         with (
             patch("src.collectors.price_collector.yf.download", side_effect=fake_download) as mock_dl,
@@ -133,5 +142,132 @@ def test_fetch_and_save_batch_isolates_chunk_failures():
         assert succeeded == ["GOOD.NS"]
         assert "BAD.NS" in errors
         assert "429" in errors["BAD.NS"]
+    finally:
+        engine.dispose()
+
+
+def test_fetch_and_save_batch_auto_heals_stock_split():
+    """If Yahoo's adjusted close on latest_date differs >0.5%, trigger full refresh."""
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        collector = PriceCollector(engine)
+        today = datetime.now().date()
+        d1 = today - timedelta(days=4)
+        d2 = today - timedelta(days=3)
+        d3 = today - timedelta(days=1)
+
+        # Pre-split prices stored in DB (200 -> 204)
+        seed = pd.DataFrame(
+            [
+                {
+                    "date": pd.Timestamp(d1),
+                    "open": 198.0, "high": 205.0, "low": 196.0, "close": 200.0,
+                    "volume": 500, "ticker": "SPLIT.NS",
+                    "updated_at": datetime.now(), "data_source": "yfinance",
+                },
+                {
+                    "date": pd.Timestamp(d2),
+                    "open": 200.0, "high": 208.0, "low": 199.0, "close": 204.0,
+                    "volume": 600, "ticker": "SPLIT.NS",
+                    "updated_at": datetime.now(), "data_source": "yfinance",
+                },
+            ]
+        )
+        collector._ensure_table_schema("daily_prices", seed)
+        collector._save_to_database(
+            seed, "daily_prices", ["date", "open", "high", "low", "close", "volume", "ticker"]
+        )
+
+        # Yahoo now returns post-2:1-split prices (100, 102, 105)
+        def fake_download(tickers, period=None, **kwargs):
+            if period == "max":
+                dates = pd.DatetimeIndex([pd.Timestamp(d1), pd.Timestamp(d2), pd.Timestamp(d3)], name="Date")
+                return pd.concat(
+                    {
+                        "SPLIT.NS": pd.DataFrame(
+                            {
+                                "Open": [99.0, 100.0, 102.0],
+                                "High": [102.5, 104.0, 106.0],
+                                "Low": [98.0, 99.5, 101.0],
+                                "Close": [100.0, 102.0, 105.0],
+                                "Volume": [1000, 1200, 1300],
+                            },
+                            index=dates,
+                        )
+                    },
+                    axis=1,
+                )
+            dates = pd.DatetimeIndex([pd.Timestamp(d2), pd.Timestamp(d3)], name="Date")
+            return pd.concat(
+                {
+                    "SPLIT.NS": pd.DataFrame(
+                        {
+                            "Open": [100.0, 102.0],
+                            "High": [104.0, 106.0],
+                            "Low": [99.5, 101.0],
+                            "Close": [102.0, 105.0],
+                            "Volume": [1200, 1300],
+                        },
+                        index=dates,
+                    )
+                },
+                axis=1,
+            )
+
+        with (
+            patch("src.collectors.price_collector.yf.download", side_effect=fake_download) as mock_dl,
+            patch("src.collectors.price_collector.time.sleep"),
+        ):
+            succeeded, errors = collector.fetch_and_save_batch(["SPLIT.NS"], pause_seconds=0.0)
+
+        assert errors == {}
+        assert succeeded == ["SPLIT.NS"]
+        # First incremental call detected the 50% adjustment; second call did period='max'
+        assert mock_dl.call_count == 2
+
+        with engine.connect() as conn:
+            closes = [
+                r[0]
+                for r in conn.execute(
+                    text("SELECT close FROM daily_prices WHERE ticker='SPLIT.NS' ORDER BY date")
+                ).fetchall()
+            ]
+        # Entire history is now cleanly adjusted (100, 102, 105 — no 200->105 seam!)
+        assert closes == [100.0, 102.0, 105.0]
+    finally:
+        engine.dispose()
+
+
+def test_refresh_data_batch_preserves_existing_rows_on_empty_response():
+    """If yfinance returns empty data on refresh, existing DB history must not be wiped."""
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        collector = PriceCollector(engine)
+        seed = pd.DataFrame(
+            [
+                {
+                    "date": pd.Timestamp("2025-06-13"),
+                    "open": 100.0, "high": 105.0, "low": 99.0, "close": 102.0,
+                    "volume": 500, "ticker": "DELISTED.NS",
+                    "updated_at": datetime.now(), "data_source": "yfinance",
+                }
+            ]
+        )
+        collector._ensure_table_schema("daily_prices", seed)
+        collector._save_to_database(
+            seed, "daily_prices", ["date", "open", "high", "low", "close", "volume", "ticker"]
+        )
+
+        with patch("src.collectors.price_collector.yf.download", return_value=pd.DataFrame()):
+            succeeded, errors = collector.refresh_data_batch(["DELISTED.NS"], pause_seconds=0.0)
+
+        assert succeeded == []
+        assert "DELISTED.NS" in errors
+
+        with engine.connect() as conn:
+            count = conn.execute(
+                text("SELECT COUNT(*) FROM daily_prices WHERE ticker='DELISTED.NS'")
+            ).scalar()
+        assert count == 1
     finally:
         engine.dispose()

@@ -217,7 +217,7 @@ class GarchXStrategyStrategy(BaseStrategy):
         risk_params = {
             'stop_loss_pct': self.params.get('stop_loss_pct'),
             'take_profit_pct': self.params.get('take_profit_pct'),
-            'trailing_stop_pct': self.params.get('trail_stop_pct'),
+            'trailing_stop_pct': self.params.get('trailing_stop_pct', self.params.get('trail_stop_pct', 0.0)),
             'slippage_pct': self.params.get('slippage_pct'),
             'transaction_cost_pct': self.params.get('transaction_cost_pct'),
         }

@@ -131,14 +131,20 @@ class KSTStrategy(BaseStrategy):
 
         self._validate_parameters() # Validate strategy parameters
 
-        # Initialize RiskManager using risk parameters from the merged params
+        # Support both nested 'risk_params' dict (from Hyperopt search_space) and flat top-level risk keys
+        nested_risk = self.params.get('risk_params') if isinstance(self.params.get('risk_params'), dict) else {}
         risk_params = {
-            'stop_loss_pct': float(self.params.get('stop_loss_pct', default_params['stop_loss_pct'])),
-            'take_profit_pct': float(self.params.get('take_profit_pct', default_params['take_profit_pct'])),
-            'trailing_stop_pct': float(self.params.get('trailing_stop_pct', default_params['trailing_stop_pct'])),
-            'slippage_pct': float(self.params.get('slippage_pct', default_params['slippage_pct'])),
-            'transaction_cost_pct': float(self.params.get('transaction_cost_pct', default_params['transaction_cost_pct']))
+            'stop_loss_pct': float(self.params.get('stop_loss_pct', nested_risk.get('stop_loss_pct', default_params['stop_loss_pct']))),
+            'take_profit_pct': float(self.params.get('take_profit_pct', nested_risk.get('take_profit_pct', default_params['take_profit_pct']))),
+            'trailing_stop_pct': float(self.params.get('trailing_stop_pct', nested_risk.get('trailing_stop_pct', default_params['trailing_stop_pct']))),
+            'slippage_pct': float(self.params.get('slippage_pct', nested_risk.get('slippage_pct', default_params['slippage_pct']))),
+            'transaction_cost_pct': float(self.params.get('transaction_cost_pct', nested_risk.get('transaction_cost_pct', default_params['transaction_cost_pct']))),
         }
+        if nested_risk:
+            # Explicit nested Hyperopt risk_params override unchanged default_params
+            for rk in ('stop_loss_pct', 'take_profit_pct', 'trailing_stop_pct', 'slippage_pct', 'transaction_cost_pct'):
+                if rk in nested_risk and rk not in (params or {}):
+                    risk_params[rk] = float(nested_risk[rk])
         self.risk_manager = RiskManager(**risk_params)
 
         self.logger = logging.getLogger(self.__class__.__name__)

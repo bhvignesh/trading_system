@@ -127,8 +127,10 @@ class PerformanceEvaluator:
             'ulcer_index': ulcer_index,
         }
 
-        # Calculate harmonic mean (excluding signal accuracy)
+        # Calculate harmonic mean (legacy) and scale-consistent risk-adjusted composite
         metrics['harmonic_mean'] = PerformanceEvaluator.harmonic_mean(metrics)
+        metrics['composite_risk_adjusted'] = PerformanceEvaluator.composite_risk_adjusted(metrics)
+        metrics['active_days'] = float((returns.abs() > 1e-12).sum())
 
         # Clean metrics (replace NaN/inf)
         for k, v in metrics.items():
@@ -248,6 +250,11 @@ class PerformanceEvaluator:
         # Calculate metrics
         metrics = PerformanceEvaluator._calculate_metrics_from_returns(portfolio_returns, annualization_factor)
 
+        # Count trade entries across the portfolio (new non-zero positions)
+        filled_exp_curr = exposure_df.fillna(0.0)
+        trade_entries = (filled_exp_curr != filled_exp_curr.shift(1).fillna(0.0)) & (filled_exp_curr != 0.0)
+        metrics['num_trades'] = float(trade_entries.to_numpy().sum())
+
         # Vectorized Signal Accuracy for Multi-Ticker
         valid_mask = signals_prev_df.notna() & returns_df.notna() & (signals_prev_df != 0)
         total_non_zero_signals = int(valid_mask.to_numpy().sum())
@@ -297,6 +304,9 @@ class PerformanceEvaluator:
         
         # Calculate metrics using the common helper function
         metrics = PerformanceEvaluator._calculate_metrics_from_returns(strategy_returns, annualization_factor)
+        pos_series = df_copy['position'].fillna(0.0)
+        trade_entries = (pos_series != pos_series.shift(1).fillna(0.0)) & (pos_series != 0.0)
+        metrics['num_trades'] = float(trade_entries.sum())
 
         # Log metrics to MLflow if a run is active (distinguish from portfolio)
         if mlflow.active_run():
@@ -350,6 +360,19 @@ class PerformanceEvaluator:
 
 
     @staticmethod
+    def composite_risk_adjusted(metrics: Dict[str, float]) -> float:
+        """Compute scale-consistent risk-adjusted score: 0.5 * clip(Sortino) + 0.5 * clip(Calmar).
+
+        Avoids harmonic_mean's win_rate distortion where a [0, 1] win rate dominates
+        ratios on [1, 20]. Clipped to [-5, 5] to prevent single-lucky-trade blowups.
+        """
+        sortino = metrics.get('sortino_ratio', 0.0)
+        calmar = metrics.get('calmar_ratio', 0.0)
+        sortino = float(np.clip(sortino if np.isfinite(sortino) else 0.0, -5.0, 5.0))
+        calmar = float(np.clip(calmar if np.isfinite(calmar) else 0.0, -5.0, 5.0))
+        return 0.5 * sortino + 0.5 * calmar
+
+    @staticmethod
     def _get_metric_names() -> List[str]:
         """
         Return the standard list of metrics computed by this evaluator.
@@ -362,7 +385,8 @@ class PerformanceEvaluator:
             'sortino_ratio', 'calmar_ratio', 'omega_ratio', 'win_rate',
             'recovery_factor', 'max_drawdown', 'drawdown_duration',
             'annualized_volatility', 'ulcer_index', 'harmonic_mean',
-            'signal_accuracy' # Added new metric
+            'composite_risk_adjusted', 'active_days', 'num_trades',
+            'signal_accuracy'
         ]
 
     @staticmethod

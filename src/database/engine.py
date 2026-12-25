@@ -2,8 +2,8 @@
 
 import time
 import logging
-from sqlalchemy import create_engine, exc, event, text, Index
-from sqlalchemy.pool import StaticPool, QueuePool
+from sqlalchemy import create_engine, exc, event, inspect, text
+from sqlalchemy.pool import NullPool, StaticPool, QueuePool
 from sqlalchemy.orm import sessionmaker
 from .config import DatabaseConfig
 
@@ -36,12 +36,18 @@ def create_db_engine(config: DatabaseConfig):
     
     # Configure engine parameters based on database type
     if is_sqlite:
+        is_in_memory = ":memory:" in config.url or config.url.rstrip("/") == "sqlite://"
         engine_kwargs.update({
-            "poolclass": StaticPool,
+            # StaticPool is required for :memory: DBs so all connections share one DB;
+            # file-backed SQLite uses NullPool so concurrent threads get separate connections
+            # and WAL + busy_timeout work without cross-thread transaction collisions.
+            "poolclass": StaticPool if is_in_memory else NullPool,
             "connect_args": {
                 "check_same_thread": False,
                 "timeout": 60,
-                "isolation_level": None  # Enable autocommit mode
+                # Disable pysqlite implicit BEGIN so SQLAlchemy controls transactions
+                # explicitly via the 'begin' event listener below.
+                "isolation_level": None,
             }
         })
     else: # This block is for PostgreSQL or other server-based DBs
@@ -99,6 +105,11 @@ def _configure_sqlite_optimizations(engine):
         cursor.execute("PRAGMA optimize")
         cursor.close()
 
+    @event.listens_for(engine, "begin")
+    def do_begin(conn):
+        # Emit explicit BEGIN so commit() and rollback() work with isolation_level=None.
+        conn.exec_driver_sql("BEGIN")
+
 def _setup_performance_monitoring(engine):
     """
     Set up performance monitoring for database operations.
@@ -135,39 +146,36 @@ def _create_indexes(engine):
     """
     indexes = [
         # Price data indexes
-        "CREATE INDEX IF NOT EXISTS idx_daily_prices_ticker_date ON daily_prices(ticker, date)",
-        "CREATE INDEX IF NOT EXISTS idx_daily_prices_date ON daily_prices(date)",
-        "CREATE INDEX IF NOT EXISTS idx_daily_prices_ticker ON daily_prices(ticker)",
+        ("daily_prices", "CREATE INDEX IF NOT EXISTS idx_daily_prices_ticker_date ON daily_prices(ticker, date)"),
+        ("daily_prices", "CREATE INDEX IF NOT EXISTS idx_daily_prices_date ON daily_prices(date)"),
+        ("daily_prices", "CREATE INDEX IF NOT EXISTS idx_daily_prices_ticker ON daily_prices(ticker)"),
         
         # Company info indexes
-        "CREATE INDEX IF NOT EXISTS idx_company_info_ticker ON company_info(ticker)",
-        "CREATE INDEX IF NOT EXISTS idx_company_info_updated_at ON company_info(updated_at)",
+        ("company_info", "CREATE INDEX IF NOT EXISTS idx_company_info_ticker ON company_info(ticker)"),
+        ("company_info", "CREATE INDEX IF NOT EXISTS idx_company_info_updated_at ON company_info(updated_at)"),
         
         # Financial statements indexes
-        "CREATE INDEX IF NOT EXISTS idx_balance_sheet_ticker_date ON balance_sheet(ticker, date)",
-        "CREATE INDEX IF NOT EXISTS idx_income_statement_ticker_date ON income_statement(ticker, date)",
-        "CREATE INDEX IF NOT EXISTS idx_cash_flow_ticker_date ON cash_flow(ticker, date)",
+        ("balance_sheet", "CREATE INDEX IF NOT EXISTS idx_balance_sheet_ticker_date ON balance_sheet(ticker, date)"),
+        ("income_statement", "CREATE INDEX IF NOT EXISTS idx_income_statement_ticker_date ON income_statement(ticker, date)"),
+        ("cash_flow", "CREATE INDEX IF NOT EXISTS idx_cash_flow_ticker_date ON cash_flow(ticker, date)"),
         
         # Refresh state indexes
-        "CREATE INDEX IF NOT EXISTS idx_refresh_state_ticker ON refresh_state(ticker)",
-        "CREATE INDEX IF NOT EXISTS idx_refresh_state_last_full_refresh ON refresh_state(last_full_refresh)",
+        ("refresh_state", "CREATE INDEX IF NOT EXISTS idx_refresh_state_ticker ON refresh_state(ticker)"),
+        ("refresh_state", "CREATE INDEX IF NOT EXISTS idx_refresh_state_last_full_refresh ON refresh_state(last_full_refresh)"),
         
         # Signal storage indexes
-        "CREATE INDEX IF NOT EXISTS idx_signals_ticker_date ON signals(ticker, date)",
-        "CREATE INDEX IF NOT EXISTS idx_signals_strategy ON signals(strategy_name)",
+        ("signals", "CREATE INDEX IF NOT EXISTS idx_signals_ticker_date ON signals(ticker, date)"),
+        ("signals", "CREATE INDEX IF NOT EXISTS idx_signals_strategy ON signals(strategy_name)"),
     ]
     
-    with engine.connect() as conn:
-        transaction = conn.begin() # Start a transaction
-        try:
-            for index_sql in indexes:
-                try:
-                    conn.execute(text(index_sql))
-                except exc.OperationalError as e:
-                    if "already exists" not in str(e).lower() and "duplicate" not in str(e).lower():
-                        logger.warning(f"Failed to create index: {e}")
-            transaction.commit() # Commit all changes
-        except Exception:
-            transaction.rollback() # Rollback on any error
-            raise
+    with engine.begin() as conn:
+        existing_tables = set(inspect(conn).get_table_names())
+        for table_name, index_sql in indexes:
+            if table_name not in existing_tables:
+                continue
+            try:
+                conn.execute(text(index_sql))
+            except exc.OperationalError as e:
+                if "already exists" not in str(e).lower() and "duplicate" not in str(e).lower():
+                    logger.warning(f"Failed to create index: {e}")
 

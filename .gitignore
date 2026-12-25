@@ -13,6 +13,9 @@ src/data/trading_system.db
 src/data/trading_system.db-journal
 /data/
 mlruns/
+mlflow.db
+mlflow.db-*
+mlartifacts/
 cache_dir/
 hyperopt_cache/
 

@@ -10,7 +10,8 @@ import logging
 import numpy as np
 import pandas as pd
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Type, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Type, Tuple, Union
 import mlflow
 from hyperopt import fmin, tpe, Trials, STATUS_OK, space_eval
 import hashlib
@@ -34,6 +35,7 @@ logger.setLevel(logging.INFO)
 # Hyperopt minimizes loss, so a higher positive loss is worse.
 DEFAULT_NO_TRADE_LOSS = 100.0
 DEFAULT_EVAL_FAILURE_LOSS = 100.0
+DEFAULT_ARTIFACTS_DIR = Path(__file__).resolve().parents[2] / "optimization_artifacts"
 
 
 class StrategyOptimizer:
@@ -64,7 +66,8 @@ class StrategyOptimizer:
         min_trades: int = 10,
         max_evals: int = 50,
         run_name: str = "StrategyOptimization",
-        n_jobs: int = -1
+        n_jobs: int = -1,
+        artifacts_dir: Optional[Union[str, Path]] = None,
     ):
         """
         Initialize the strategy optimizer.
@@ -120,6 +123,7 @@ class StrategyOptimizer:
              self.risk_thresholds['max_drawdown'] = -abs(self.risk_thresholds['max_drawdown'])
 
         self.n_jobs = n_jobs if n_jobs > 0 else max(1, cpu_count())
+        self.artifacts_dir = Path(artifacts_dir) if artifacts_dir is not None else DEFAULT_ARTIFACTS_DIR
         self._evaluation_cache: Dict[str, Tuple[Optional[MetricsDict], Optional[Dict[str, MetricsDict]]]] = {}
         self._fold_ranges = self._compute_fold_ranges()
 
@@ -820,17 +824,18 @@ class StrategyOptimizer:
                  param_history_df = pd.DataFrame(param_history)
 
                  try:
+                      self.artifacts_dir.mkdir(parents=True, exist_ok=True)
                       report_suffix = f"{self.strategy_class.__name__}"
-                      portfolio_csv = f"optimization_artefact_{report_suffix}_portfolio_performance.csv"
-                      history_csv = f"optimization_artefact_{report_suffix}_param_history.csv"
-                      params_json_file = f"optimization_artefact_{report_suffix}_bestparams.json"
+                      portfolio_csv = self.artifacts_dir / f"optimization_artifact_{report_suffix}_portfolio_performance.csv"
+                      history_csv = self.artifacts_dir / f"optimization_artifact_{report_suffix}_param_history.csv"
+                      params_json_file = self.artifacts_dir / f"optimization_artifact_{report_suffix}_bestparams.json"
 
                       if not portfolio_report_df.empty:
                           portfolio_report_df.to_csv(portfolio_csv, index=False)
-                          mlflow.log_artifact(portfolio_csv)
+                          mlflow.log_artifact(str(portfolio_csv))
                       if not param_history_df.empty:
                           param_history_df.to_csv(history_csv, index=False)
-                          mlflow.log_artifact(history_csv)
+                          mlflow.log_artifact(str(history_csv))
                       
                       # Serialize best_params for JSON (handle numpy types)
                       serializable_best_params_for_json = {}
@@ -848,7 +853,7 @@ class StrategyOptimizer:
                       
                       with open(params_json_file, "w") as f:
                            json.dump(serializable_best_params_for_json, f, indent=4)
-                      mlflow.log_artifact(params_json_file)
+                      mlflow.log_artifact(str(params_json_file))
                       logger.info(f"Saved reports: {portfolio_csv}, {history_csv}, {params_json_file}")
 
                  except Exception as io_error:

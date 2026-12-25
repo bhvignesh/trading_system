@@ -411,6 +411,10 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
 
     if not output_df.empty:
         logger.info("\n" + output_df.head(30).to_string(index=False))
+    elif args.allocate:
+        logger.info(
+            f"No tickers exceeded min_conviction={args.min_conviction:.2f} — holding 100% cash."
+        )
     return output_df
 
 

@@ -12,7 +12,8 @@ import logging
 import numpy as np
 import pandas as pd
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Type, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Type, Tuple, Union
 import mlflow
 from hyperopt import fmin, tpe, Trials, STATUS_OK, space_eval
 import hashlib
@@ -29,6 +30,8 @@ from src.optimizer.strategy_factory import (
 # Configure module-level logger
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+DEFAULT_ARTIFACTS_DIR = Path(__file__).resolve().parents[3] / "optimization_artifacts"
 
 class StrategyOptimizer:
     """
@@ -54,7 +57,8 @@ class StrategyOptimizer:
         risk_thresholds: Optional[Dict[str, float]] = None,
         max_evals: int = 50,
         run_name: str = "StrategyOptimization",
-        n_jobs: int = -1
+        n_jobs: int = -1,
+        artifacts_dir: Optional[Union[str, Path]] = None,
     ):
         """
         Initialize the strategy optimizer.
@@ -105,6 +109,7 @@ class StrategyOptimizer:
         
         # Determine number of parallel jobs
         self.n_jobs = n_jobs if n_jobs > 0 else max(1, cpu_count())
+        self.artifacts_dir = Path(artifacts_dir) if artifacts_dir is not None else DEFAULT_ARTIFACTS_DIR
         
         # Initialize evaluation cache for repeated parameter evaluations
         self._evaluation_cache = {}
@@ -627,21 +632,26 @@ class StrategyOptimizer:
             
             param_history_df = pd.DataFrame(param_history)
             
-            # Save reports as artifacts
-            ticker_performance.to_csv("optimization_artefact" + self.strategy_class.__name__ + "_ticker_performance.csv")
-            param_history_df.to_csv("optimization_artefact" + self.strategy_class.__name__ + "_param_history.csv")
-            
-            mlflow.log_artifact("optimization_artefact" + self.strategy_class.__name__ + "_ticker_performance.csv")
-            mlflow.log_artifact("optimization_artefact" + self.strategy_class.__name__ + "_param_history.csv")
+            # Save reports as artifacts inside optimization_artifacts/
+            self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+            prefix = f"optimization_artifact_{self.strategy_class.__name__}"
+            ticker_perf_csv = self.artifacts_dir / f"{prefix}_ticker_performance.csv"
+            param_hist_csv = self.artifacts_dir / f"{prefix}_param_history.csv"
+            best_params_file = self.artifacts_dir / f"{prefix}_bestparams.json"
 
-            best_params_file = "optimization_artefact" + self.strategy_class.__name__ + "_bestparams.json"
+            ticker_performance.to_csv(ticker_perf_csv)
+            param_history_df.to_csv(param_hist_csv)
+
+            mlflow.log_artifact(str(ticker_perf_csv))
+            mlflow.log_artifact(str(param_hist_csv))
+
             serializable_best_params = {
                 k: (v.tolist() if isinstance(v, np.ndarray) else v.item() if hasattr(v, "item") else v)
                 for k, v in best_params.items()
             }
             with open(best_params_file, "w") as file:
                 json.dump(serializable_best_params, file, indent=4, default=str)
-            mlflow.log_artifact(best_params_file)
+            mlflow.log_artifact(str(best_params_file))
             
             return best_params, ticker_performance, param_history_df
         

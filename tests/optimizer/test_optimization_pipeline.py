@@ -172,3 +172,53 @@ def test_optimize_strategy_for_scope_persists_train_val_oos_to_sqlite(tmp_path, 
         assert active["oos_score"].iloc[0] is not None
     finally:
         engine.dispose()
+
+
+def test_resolve_scope_tickers_prefers_nse_and_deduplicates_global(tmp_path):
+    db_config = DatabaseConfig(url=f"sqlite:///{tmp_path / 'dedup.db'}")
+    engine = create_db_engine(db_config)
+    try:
+        rows = pd.DataFrame(
+            {
+                "date": ["2024-01-02"] * 4,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+                "volume": 1000,
+                "ticker": ["RELIANCE.BO", "RELIANCE.NS", "TCS.BO", "INFY.NS"],
+                "data_source": "yfinance",
+            }
+        )
+        with engine.begin() as conn:
+            rows.to_sql("daily_prices", conn, index=False)
+
+        # Without universe_membership: deduplicates RELIANCE.BO/NS preferring .NS
+        assert resolve_scope_tickers(engine, "global", "*") == [
+            "INFY.NS",
+            "RELIANCE.NS",
+            "TCS.BO",
+        ]
+
+        # With universe_membership: restricts global scope to active universe (preferring .NS)
+        uni = pd.DataFrame(
+            {
+                "as_of_date": ["2026-12-25", "2026-12-25"],
+                "ticker": ["RELIANCE.NS", "TCS.NS"],
+                "symbol": ["RELIANCE", "TCS"],
+                "company_name": ["Reliance", "TCS"],
+                "industry": ["Energy", "IT"],
+                "isin": ["INE002A01018", "INE467B01029"],
+                "index_name": ["NIFTY 100", "NIFTY 100"],
+                "market_cap_tier": ["large_cap", "large_cap"],
+            }
+        )
+        with engine.begin() as conn:
+            uni.to_sql("universe_membership", conn, if_exists="append", index=False)
+
+        assert resolve_scope_tickers(engine, "global", "*") == [
+            "RELIANCE.NS",
+            "TCS.BO",
+        ]
+    finally:
+        engine.dispose()

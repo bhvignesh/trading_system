@@ -82,3 +82,25 @@ def test_garch_model_uses_injected_price_repo():
     strat = instantiate_strategy(GARCHModel, {}, price_repo=repo)
     assert not hasattr(strat, "db_engine")
     assert strat.price_repo is repo
+
+
+def test_keltner_long_only_false_and_volatility_breakout_use_atr():
+    repo = _FakePriceRepo(_synthetic_multi_prices(n_days=160))
+
+    kc = instantiate_strategy(
+        KeltnerChannelStrategy,
+        {"long_only": False, "kc_span": 20, "atr_span": 10},
+        price_repo=repo,
+    )
+    kc_out = kc.generate_signals(["AAA.NS", "BBB.NS"], start_date="2024-01-01", end_date="2024-08-15")
+    assert not kc_out.empty
+    assert list(kc_out.index.names) == ["ticker", "date"]
+
+    vb = instantiate_strategy(
+        VolatilityBreakout,
+        {"use_atr": True, "atr_period": 14.0, "lookback_period": 20.0, "long_only": False},
+        price_repo=repo,
+    )
+    vb_out = vb.generate_signals(["AAA.NS", "BBB.NS"], start_date="2024-01-01", end_date="2024-08-15")
+    assert not vb_out.empty
+    assert list(vb_out.index.names) == ["ticker", "date"]

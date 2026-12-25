@@ -93,3 +93,18 @@ def test_allocator_rebalance_actions_buy_add_hold_trim_sell():
     assert df.loc["TRIM_ME.NS", "action"] == "TRIM"
     assert df.loc["EXIT_ME.NS", "action"] == "SELL"
     assert df.loc["EXIT_ME.NS", "target_weight"] == 0.0
+
+
+def test_allocator_respects_row_level_scope_aware_strategy_weights():
+    """Row-level strategy_weight lets a strategy vote in mid_cap (val>0) while staying muted in large_cap (val<=0)."""
+    signals = pd.DataFrame(
+        [
+            {"ticker": "LARGE.NS", "strategy_name": "sma", "signal": 1, "signal_strength": 1.0, "strategy_weight": 0.0},
+            {"ticker": "MID.NS", "strategy_name": "sma", "signal": 1, "signal_strength": 1.0, "strategy_weight": 1.67},
+        ]
+    )
+    alloc = SignalStrengthAllocator(AllocationConfig(min_conviction=0.20))
+    conv = alloc.compute_ticker_convictions(signals)
+
+    assert "LARGE.NS" not in conv.index
+    assert conv["MID.NS"] == 1.0

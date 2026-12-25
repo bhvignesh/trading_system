@@ -90,9 +90,13 @@ class KeltnerChannelStrategy(BaseStrategy):
         self.params['kc_span'] = int(self.params['kc_span'])
         self.params['atr_span'] = int(self.params['atr_span'])
 
-        # Ensure non-risk parameters are positive
+        # Ensure non-risk numeric parameters are positive
         for k, v in self.params.items():
-            if k not in ['stop_loss', 'take_profit', 'trailing_stop_pct'] and v <= 0:
+            if (
+                k not in ['stop_loss', 'take_profit', 'trailing_stop_pct', 'long_only']
+                and not isinstance(v, bool)
+                and v <= 0
+            ):
                 raise ValueError(f"Parameter {k} must be positive")
         if self.params['stop_loss'] < 0 or self.params['take_profit'] < 0:
             raise ValueError("Risk parameters cannot be negative")

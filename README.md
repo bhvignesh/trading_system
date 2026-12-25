@@ -1,140 +1,167 @@
-# Project Overview
+# Trading System
 
-This project implements a comprehensive trading system with modular components for data management, strategy execution, and strategy optimization. It features systematic trading strategies across multiple asset classes, with robust backtesting and optimization capabilities.
+A modular algorithmic trading, backtesting, walk-forward hyperparameter optimization, and daily signal/fund-allocation platform built for Indian equities (NSE/BSE).
 
-## Source Code Documentation
+## Architecture Overview
 
-### Core Components:
+The system follows a clean layered architecture with explicit dependency injection:
 
-1. **Data Collection (`src/collectors/`)**:
-   - `base_collector.py`: Abstract base class defining the interface for all data collectors
-   - `price_collector.py`: Handles collection of daily market price data from various sources
-   - `info_collector.py`: Retrieves and stores company information and metadata
-   - `statements_collector.py`: Manages collection of financial statements and fundamental data
-   - `data_collector.py`: Orchestrates the overall data collection process with error handling
+1. **Database Layer (`src/database/`)**
+   - `config.py`: SQLite configuration dataclass (`DatabaseConfig.default()` points to `data/trading_system.db`).
+   - `engine.py`: SQLAlchemy engine factory with WAL/cache pragmas, explicit transaction handling (`BEGIN` listener + `NullPool` for file-backed SQLite), and connection helpers.
+   - `utils.py`, `remove_duplicates.py`: Query helpers and deduplication utilities.
 
-2. **Strategy Implementation (`src/strategies/`)**:
-   - **Base Classes**:
-     - `base_strat.py`: Core abstract class defining the strategy interface
-     - `risk_management.py`: Risk control and position sizing functionality
-   
-   - **Strategy Categories**:
-     - **Value Strategies**: Graham's Defensive, Acquirer's Multiple, Deep Value, Piotroski F-Score
-     - **Momentum Strategies**: SMA Crossover, MACD, KST (Know Sure Thing)
-     - **Mean Reversion**: Statistical arbitrage and mean reversion techniques
-     - **Breakout Strategies**: Various breakout detection and trading methods
-     - **Advanced Strategies**: Enhanced market pressure and ML-based approaches
+2. **Data Access Layer (`src/data/`)**
+   - `executor.py`: Parameterized `QueryExecutor` with slow-query logging and error wrapping (`exceptions.py`).
+   - `cache.py`: Bounded `TTLCache` for read-heavy repositories.
+   - `price_repository.py`: Historical OHLCV retrieval (`PriceRepository`).
+   - `fundamentals_repository.py`: Company info and financial statements retrieval with numeric coercion (`FundamentalsRepository`).
+   - `signal_repository.py`: Idempotent `INSERT OR REPLACE` persistence for daily signals (`SignalRepository`).
+   - `params_repository.py`: Hierarchical optimal parameter store (`StrategyParamsRepository` with `ticker -> market_cap_sector -> sector -> market_cap -> global` fallback).
 
-3. **Optimization Framework (`src/optimizer/`)**:
-   - `strategy_optimizer.py`: Main optimization engine with hyperparameter tuning
-   - `performance_evaluator.py`: Strategy performance metrics calculation
-   - `sensitivity_analyzer.py`: Parameter sensitivity analysis tools
-   - `search_space.py`: Hyperparameter search space definitions
-   - **Ticker-Level Optimization**: Specialized optimization at individual asset level
+3. **Data Collectors (`src/collectors/`)**
+   - `price_collector.py`: Batched `yfinance` OHLCV downloader (`fetch_and_save_batch`, `refresh_data_batch`) with automatic corporate-action / split healing on incremental updates.
+   - `info_collector.py`, `statements_collector.py`: Company metadata and balance sheet / income statement / cash flow ingestion.
+   - `universe_collector.py`: Fetches official NSE Nifty 100, Midcap 150, and Smallcap 250 constituent lists into dated `universe_membership` snapshots.
+   - `data_collector.py`: Orchestrates incremental or full refreshes with throttling and deterministic refresh buckets.
 
-4. **Database Management (`src/database/`)**:
-   - `config.py`: Database configuration and connection settings
-   - `engine.py`: SQLAlchemy engine setup and management
-   - `remove_duplicates.py`: Data cleaning and deduplication utilities
-   - `utils.py`: General database helper functions
+4. **Trading Strategies (`src/strategies/`)**
+   - `base_strat.py`: Lightweight `BaseStrategy` abstract base class receiving injected repositories (no god-object DB coupling).
+   - `risk_management.py`: Vectorized `RiskManager` applying stop-loss, take-profit, per-trade trailing stop-loss, slippage, and transaction costs.
+   - `buy_and_hold_baseline.py`: Buy-and-hold benchmark strategy.
+   - **49 strategies across 6 families**: `momentum/`, `mean_reversion/`, `trend_following/`, `volatility/`, `breakout/`, `value/`, and `advanced/` (`garchx`, `prophet_momentum`, `pairs_trading`, `enhanced_market_pressure`).
+
+5. **Optimization & Sensitivity (`src/optimizer/`)**
+   - `strategy_factory.py`: Dependency-injecting factory for instantiating strategies cleanly across optimizers and pipelines.
+   - `performance_evaluator.py`: Portfolio and single-asset metrics including Sortino (MAR=0 RMS downside deviation), Calmar, Sharpe, Max Drawdown, trade count, and `composite_risk_adjusted` (`0.5 * clip(Sortino, -5, 5) + 0.5 * clip(Calmar, -5, 5)`).
+   - `strategy_optimizer.py` & `ticker_level/`: Walk-forward cross-validation using Hyperopt TPE and MLflow tracking, saving CSV/JSON reports into `optimization_artifacts/`.
+   - `search_space.py`, `sensitivity_analyzer.py`: Hyperparameter search spaces and parameter perturbation analysis.
+
+6. **Pipelines & Fund Allocator (`src/pipelines/`, `src/allocator/`)**
+   - `src/pipelines/optimize.py`: Strict `Train (2016-2023 CV) -> Validation (2024-2025-06) -> Locked OOS (2025-07+)` optimization pipeline with equal-weight Buy-and-Hold benchmark comparison and `strategy_params` persistence.
+   - `src/pipelines/daily_signals.py`: End-of-day signal runner supporting optional price refresh, 60-day median turnover liquidity filtering, parameter-batched inference, and SQLite signal persistence.
+   - `src/allocator/fund_allocator.py`: `SignalStrengthAllocator` combining validation-weighted conviction, inverse-volatility sizing, sector & single-position caps, and natural cash preservation into actionable `BUY`/`ADD`/`HOLD`/`TRIM`/`SELL` orders.
+
+---
+
+## Setup (`uv`)
+
+This project uses Python 3.11+ and [`uv`](https://docs.astral.sh/uv/) for dependency management (`pyproject.toml` + `uv.lock`).
+
+```bash
+# Install dependencies into .venv
+uv sync
+
+# Run tests
+uv run pytest -q
+```
+
+> **VS Code:** Select `.venv/bin/python` as the Python interpreter.
+
+---
+
+## Common CLI Workflows
+
+### 1. Sync Universe & Update Market Data
+```bash
+# Daily incremental update (auto split-healing) using legacy Excel ticker list
+uv run python main.py
+
+# Sync official NSE Nifty 500 constituents and run incremental update
+uv run python main.py --sync-universe --universe-source nifty500
+
+# Full historical price rebuild (batched)
+uv run python main.py --full-refresh
+```
+
+### 2. Walk-Forward Optimization & Validation
+```bash
+# Optimize specific Tier-1 strategies globally (Train: 2016-2023, Val: 2024-2025-06)
+uv run python -m src.pipelines.optimize --strategies sma_crossover rsi --scope global --max-evals 25
+
+# Optimize per market-cap tier (large_cap / mid_cap / small_cap)
+uv run python -m src.pipelines.optimize --strategies macd supertrend --scope market_cap --max-evals 25
+
+# Optimize all 27 Tier-1 fast vectorized strategies
+uv run python -m src.pipelines.optimize --all-fast --scope global --max-evals 30
+```
+
+### 3. Daily EOD Signals & Fund Allocation
+```bash
+# Run all active strategies from strategy_params, filter by >= 5 Cr daily turnover, and allocate INR 10L
+uv run python -m src.pipelines.daily_signals --all-active --min-median-turnover 50000000 --allocate --capital 1000000
+
+# Refresh prices first and export daily orders to CSV
+uv run python -m src.pipelines.daily_signals --update-prices --all-active --allocate --output-csv daily_orders.csv
+```
+
+### 4. Testing
+```bash
+# Run full unit & integration test suite (offline, fast)
+uv run pytest -q
+
+# Opt-in live network collector E2E test
+RUN_LIVE_E2E=1 uv run pytest tests/collectors/e2e_test.py
+```
+
+---
 
 ## Directory Structure
 
-├── **src/**  
-│   ├── **config/**  
-│   │   ├── `settings.py` – (Empty) Placeholder for application-wide settings.  
-│   │   ├── `logging_config.py` – Logging configuration utility function.  
-│   │   └── `__init__.py` – (Empty) Config module initializer.  
-│   │  
-│   ├── **database/**  
-│   │   ├── `config.py` – Database configuration dataclass and default settings.  
-│   │   ├── `engine.py` – Creates and manages SQLAlchemy database engines.  
-│   │   ├── `remove_duplicates.py` – Functions to identify and remove duplicate records.  
-│   │   ├── `utils.py` – Utility for running SQL queries and returning pandas DataFrames.  
-│   │   └── `__init__.py` – (Empty) Database module initializer.  
-│   │  
-│   ├── **collectors/**  
-│   │   ├── `base_collector.py` – Abstract base class for all data collectors.  
-│   │   ├── `data_collector.py` – Orchestrates the overall data collection process.  
-│   │   ├── `info_collector.py` – Collects company information using yfinance.  
-│   │   ├── `price_collector.py` – Collects and stores daily market price data.  
-│   │   ├── `statements_collector.py` – Collects financial statements and fundamentals.  
-│   │   └── `__init__.py` – (Empty) Collectors module initializer.  
-│   │  
-│   ├── **optimizer/**  
-│   │   ├── `performance_evaluator.py` – Portfolio and single-asset performance metrics.  
-│   │   ├── `search_space.py` – Hyperparameter search space definitions for strategies.  
-│   │   ├── `sensitivity_analyzer.py` – Sensitivity analysis for strategy parameters.  
-│   │   ├── `strategy_optimizer.py` – Main engine for optimizing trading strategies.  
-│   │   ├── **ticker_level/**  
-│   │   │   ├── `performance_evaluator.py` – Ticker-level performance metrics.  
-│   │   │   ├── `strategy_optimizer.py` – Ticker-level strategy optimization.  
-│   │   │   ├── `sensitivity_analyzer.py` – Ticker-level sensitivity analysis.  
-│   │   │   └── `usage_example.py` – Example usage of ticker-level optimization modules.  
-│   │  
-│   ├── **strategies/**  
-│   │   ├── `base_strat.py` – Abstract base class for all trading strategies.  
-│   │   ├── `risk_management.py` – Risk management and position sizing logic.  
-│   │   ├── `buy_and_hold_baseline.py` – Buy-and-hold benchmark strategy.  
-│   │   ├── **advanced/**  
-│   │   │   ├── `enhanced_market_pressure_strat.py` – Market pressure indicator strategy.  
-│   │   │   ├── `garchx_strat.py` – GARCH-X volatility modeling and trading strategy.  
-│   │   │   ├── `pairs_trading_strat.py` – Statistical arbitrage pairs trading.  
-│   │   │   └── `prophet_momentum_strat.py` – Prophet-based momentum strategy.  
-│   │   ├── **breakout/**  
-│   │   │   ├── `cup_and_handle_strat.py` – Cup-and-handle breakout pattern strategy.  
-│   │   │   └── `triangle_breakout_strat.py` – Triangle breakout trading strategy.  
-│   │   ├── **mean_reversion/**  
-│   │   │   ├── `cci_oscillator_strat.py` – Commodity Channel Index mean reversion.  
-│   │   │   ├── `disparity_index_strat.py` – Disparity Index mean reversion strategy.  
-│   │   │   ├── `relative_strength_index_strat.py` – RSI-based mean reversion.  
-│   │   │   ├── `stochastic_oscillator_strat.py` – Stochastic Oscillator mean reversion.  
-│   │   │   └── `williams_percent_r_start.py` – Williams %R mean reversion strategy.  
-│   │   ├── **momentum/**  
-│   │   │   ├── `awesome_oscillator_strat.py` – Awesome Oscillator momentum strategy.  
-│   │   │   ├── `coppock_curve_strat.py` – Coppock Curve momentum strategy.  
-│   │   │   ├── `know_sure_thing_strat.py` – Know Sure Thing (KST) momentum strategy.  
-│   │   │   ├── `macd_strat.py` – MACD momentum strategy.  
-│   │   │   ├── `relative_vigor_index_strat.py` – Relative Vigor Index momentum strategy.  
-│   │   │   ├── `sma_crossover_strat.py` – SMA crossover momentum strategy.  
-│   │   │   └── `true_strength_index_strat.py` – True Strength Index momentum strategy.  
-│   │   ├── **trend_following/**  
-│   │   │   ├── `adx_strat.py` – ADX trend following strategy.  
-│   │   │   ├── `aroon_strat.py` – Aroon trend following strategy.  
-│   │   │   ├── `choppiness_index.py` – Choppiness Index trend following strategy.  
-│   │   │   ├── `donchian_channel_strat.py` – Donchian Channel breakout strategy.  
-│   │   │   ├── `ichimoku_cloud_strat.py` – Ichimoku Cloud trend following strategy.  
-│   │   │   └── `parabolic_sar_strat.py` – Parabolic SAR trend following strategy.  
-│   │   ├── **value/**  
-│   │   │   ├── `acquirer_multiple.py` – Acquirer’s Multiple value strategy.  
-│   │   │   ├── `buffets_qarp_strat.py` – Buffett’s QARP value strategy.  
-│   │   │   ├── `deep_value_strat.py` – Deep value investing strategy.  
-│   │   │   ├── `dividend_yield_strat.py` – Dividend yield value strategy.
-│   │   │   ├── `ev_ebidta_private_equity_strat.py` – EV/EBITDA private equity screener.  
-│   │   │   ├── `grahams_defensive_strat.py` – Graham’s defensive value strategy.  
-│   │   │   ├── `greenblatts_earnings_yield_strat.py` – Greenblatt’s earnings yield strategy.
-│   │   │   ├── `insider_activist_strat.py` – Insider/activist investor screener.  
-│   │   │   ├── `low_price_sales_start.py` – Low price-to-sales value strategy.  
-│   │   │   ├── `magic_formula_start.py` – Magic Formula value strategy.  
-│   │   │   ├── `montiers_c_score_strat.py` – Montier’s C-Score value trap screener.  
-│   │   │   ├── `net_net_start.py` – Graham’s Net-Net value strategy.  
-│   │   │   ├── `oshaugnessy_tending_value_strat.py` – O'Shaughnessy trending value strategy.  
-│   │   │   ├── `piotroski_f_score_strat.py` – Piotroski F-Score value strategy.  
-│   │   │   ├── `scholls_pb_strat.py` – Schloss’ Low P/B value strategy.  
-│   │   │   ├── `small_cap_value_strat.py` – Small-cap value screener strategy.  
-│   │   │   └── **unified_class/components/**  
-│   │   │       ├── `config.py` – Configurations for unified value strategy.  
-│   │   │       ├── `data_manager.py` – Data management for unified value strategy.  
-│   │   │       ├── `financial_metrics.py` – Financial metrics for value strategies.  
-│   │   │       └── `value_strategy.py` – Unified value strategy logic and interface.  
-│   │   │   └── `value_screener_strat.py` – Value screener using unified components.  
-│   │   ├── **volatality/**  
-│   │   │   ├── `atr_trailing_stops_strat.py` – ATR trailing stops volatility strategy.  
-│   │   │   ├── `bollinger_bands_strat.py` – Bollinger Bands volatility strategy.  
-│   │   │   ├── `garch_strat.py` – GARCH volatility modeling strategy.  
-│   │   │   ├── `keltner_channel_strat.py` – Keltner Channel volatility strategy.  
-│   │   │   ├── `supertrend_strat.py` – Supertrend volatility strategy.  
-│   │   │   ├── `volatality_squeeze_strat.py` – Volatility squeeze strategy.  
-│   │   │   └── `volatility_breakout_strat.py` – Volatility breakout strategy.
+```text
+trading_system/
+├── main.py                         # CLI entrypoint for universe sync & market data ingestion
+├── pyproject.toml                  # Project metadata and dependencies (PEP 621 / uv)
+├── uv.lock                         # Locked dependency graph
+├── data/                           # Local SQLite database (gitignored)
+├── models/                         # Cached statistical/ML model artifacts (garchx, prophet)
+├── optimization_artifacts/         # Optimizer CSV/JSON reports (new runs gitignored)
+├── src/
+│   ├── allocator/
+│   │   └── fund_allocator.py       # SignalStrengthAllocator & AllocationConfig
+│   ├── collectors/
+│   │   ├── base_collector.py       # Abstract collector interface
+│   │   ├── data_collector.py       # Multi-phase throttled ingestion orchestrator
+│   │   ├── info_collector.py       # Company metadata collector
+│   │   ├── price_collector.py      # Batched OHLCV collector with auto split-healing
+│   │   ├── statements_collector.py # Financial statement collector
+│   │   └── universe_collector.py   # NSE Nifty 500 constituent snapshot collector
+│   ├── config/
+│   │   ├── logging_config.py       # Logging setup
+│   │   └── settings.py             # Application settings placeholder
+│   ├── data/
+│   │   ├── cache.py                # Bounded TTLCache
+│   │   ├── exceptions.py           # Data access exception hierarchy
+│   │   ├── executor.py             # Parameterized SQL QueryExecutor
+│   │   ├── fundamentals_repository.py
+│   │   ├── params_repository.py    # Hierarchical strategy_params store
+│   │   ├── price_repository.py
+│   │   └── signal_repository.py    # Idempotent signals upsert store
+│   ├── database/
+│   │   ├── config.py               # DatabaseConfig
+│   │   ├── engine.py               # SQLAlchemy engine & SQLite transaction hooks
+│   │   ├── remove_duplicates.py    # Deduplication utilities
+│   │   └── utils.py                # DataFrame SQL query helper
+│   ├── optimizer/
+│   │   ├── performance_evaluator.py
+│   │   ├── search_space.py
+│   │   ├── sensitivity_analyzer.py
+│   │   ├── strategy_factory.py
+│   │   ├── strategy_optimizer.py
+│   │   └── ticker_level/           # Per-ticker optimization & sensitivity modules
+│   ├── pipelines/
+│   │   ├── daily_signals.py        # Daily EOD signal + allocation CLI
+│   │   └── optimize.py             # Train/Val/OOS optimization + benchmark CLI
+│   └── strategies/
+│       ├── base_strat.py           # BaseStrategy interface & ticker normalization
+│       ├── buy_and_hold_baseline.py
+│       ├── risk_management.py      # Vectorized RiskManager (SL/TP/TSL/costs)
+│       ├── advanced/               # EnhancedMarketPressure, GarchX, PairsTrading, ProphetMomentum
+│       ├── breakout/               # CupAndHandle, TriangleBreakout, VolumeBreakout
+│       ├── mean_reversion/         # CCI, DisparityIndex, RSI, Stochastic, Williams%R
+│       ├── momentum/               # AwesomeOscillator, Coppock, KST, MACD, RVI, SMA, TSI
+│       ├── trend_following/        # ADX, Aroon, Choppiness, Donchian, Ichimoku, ParabolicSAR
+│       ├── value/                  # 16 fundamental value strategies (Graham, Piotroski, Magic Formula, etc.)
+│       └── volatility/             # ATRTrailingStops, Bollinger, GARCH, Keltner, Supertrend, Squeeze, Breakout
+└── tests/                          # Pytest suite mirroring src/ (allocator, collectors, data, database, optimizer, pipelines, strategies)
 ```
-

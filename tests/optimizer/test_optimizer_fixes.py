@@ -165,6 +165,7 @@ def test_optimizers_context_manager_and_pickle_drop_engine():
 def test_ticker_level_optimizer_runs_and_writes_best_params_json(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mlflow.set_tracking_uri(f"sqlite:///{tmp_path / 'mlflow.db'}")
+    artifacts_dir = tmp_path / "optimization_artifacts"
     with TickerOptimizer(
         strategy_class=_FakeStrategy,
         db_config=None,
@@ -175,15 +176,29 @@ def test_ticker_level_optimizer_runs_and_writes_best_params_json(tmp_path, monke
         cv_folds=1,
         max_evals=1,
         n_jobs=1,
+        artifacts_dir=artifacts_dir,
     ) as opt:
         best_params, perf_df, hist_df = opt.run_optimization()
 
     assert best_params == {"window": 10}
     assert not perf_df.empty
     assert not hist_df.empty
-    best_json = tmp_path / "optimization_artefact_FakeStrategy_bestparams.json"
+    best_json = artifacts_dir / "optimization_artifact__FakeStrategy_bestparams.json"
     assert best_json.exists()
     assert json.loads(best_json.read_text()) == {"window": 10}
+
+    default_opt = PortfolioOptimizer(
+        strategy_class=_FakeStrategy,
+        db_config=None,
+        search_space={},
+        tickers=["AAA.NS"],
+        start_date="2024-01-01",
+        end_date="2024-01-20",
+        cv_folds=1,
+        max_evals=1,
+        n_jobs=1,
+    )
+    assert default_opt.artifacts_dir.name == "optimization_artifacts"
 
 
 def test_sensitivity_analyzers_handle_lists_booleans_and_int_types():

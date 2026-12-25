@@ -107,7 +107,7 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -121,7 +121,7 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
         composite score.
 
         Args:
-            tickers (Union[str, List[str]]): A single ticker or a list of tickers.
+            ticker (Union[str, List[str]]): A single ticker or a list of tickers.
             start_date (str, optional): Start date (YYYY-MM-DD) to filter the results.
             end_date (str, optional): End date (YYYY-MM-DD) to filter the results.
             initial_position (int): Not used in this strategy.
@@ -132,6 +132,7 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
               ['ticker', 'date', 'roe', 'fcf_yield', 'debt_to_equity', 'pe_ratio',
                'pb_ratio', 'final_score']
         """
+        tickers = ticker
         try:
             # Retrieve complete financial data for income statement, balance sheet, and cash flow.
             income_stmt = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)

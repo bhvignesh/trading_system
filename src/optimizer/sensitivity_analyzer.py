@@ -106,13 +106,16 @@ class SensitivityAnalyzer:
         Returns:
             List[Dict[str, Any]]: List of unique parameter sets to evaluate.
         """
-        samples_set = set() # Use a set to store tuples of params to ensure uniqueness
+        seen_keys = set()
+        samples: List[Dict[str, Any]] = []
 
-        # Function to add a sample to the set after converting to tuple
         def add_sample(param_dict):
-            # Ensure order for hashing/comparison
-            param_tuple = tuple(sorted(param_dict.items()))
-            samples_set.add(param_tuple)
+            key = json.dumps(param_dict, sort_keys=True, default=str)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                samples.append(param_dict.copy())
+                return True
+            return False
 
         # 1. Add the base parameters
         add_sample(self.base_params)
@@ -166,16 +169,11 @@ class SensitivityAnalyzer:
                      perturbed_count += 1
 
                  # Only add if at least one param was perturbed and it's a new combination
-                 if perturbed_count > 0:
-                      param_tuple = tuple(sorted(sample.items()))
-                      if param_tuple not in samples_set:
-                           samples_set.add(param_tuple)
-                           added_random += 1
+                 if perturbed_count > 0 and add_sample(sample):
+                     added_random += 1
 
-        # Convert set of tuples back to list of dicts
-        final_samples = [dict(param_tuple) for param_tuple in samples_set]
-        logger.info(f"Generated {len(final_samples)} unique parameter samples for sensitivity analysis.")
-        return final_samples
+        logger.info(f"Generated {len(samples)} unique parameter samples for sensitivity analysis.")
+        return samples
 
     def _evaluate_sample(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """

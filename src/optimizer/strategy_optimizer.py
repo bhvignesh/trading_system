@@ -296,6 +296,30 @@ class StrategyOptimizer:
             logger.error(traceback.format_exc())
             return {}
 
+    def close(self) -> None:
+        """Dispose of the lazily created database engine and reset cached repositories."""
+        if self._engine is not None:
+            self._engine.dispose()
+            self._engine = None
+        self._price_repo = None
+        self._fundamentals_repo = None
+        self._signal_repo = None
+
+    def __enter__(self) -> "StrategyOptimizer":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __getstate__(self) -> Dict[str, Any]:
+        """Exclude live SQLAlchemy engine/repositories when pickling for multiprocessing."""
+        state = self.__dict__.copy()
+        state['_engine'] = None
+        state['_price_repo'] = None
+        state['_fundamentals_repo'] = None
+        state['_signal_repo'] = None
+        return state
+
     def _get_repos(self):
         """Return shared repositories for the current process, creating them once."""
         if self._price_repo is None and self.db_config is not None:

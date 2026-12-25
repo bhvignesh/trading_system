@@ -57,7 +57,7 @@ class AcquirersMultipleStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -72,7 +72,7 @@ class AcquirersMultipleStrategy(BaseStrategy):
         threshold parameters.
         
         Args:
-            tickers (Union[str, List[str]]): Single ticker or list of tickers to analyze.
+            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
             start_date (str, optional): Start date (YYYY-MM-DD) to filter the results.
             end_date (str, optional): End date (YYYY-MM-DD) to filter the results.
             initial_position (int): (Not used in this strategy.)
@@ -84,6 +84,7 @@ class AcquirersMultipleStrategy(BaseStrategy):
                'market_cap', 'acquirers_multiple', 'signal']
               where acquirers_multiple is the final score.
         """
+        tickers = ticker
         try:
             # Retrieve complete financial data (all available historical dates) for income statement and balance sheet.
             income_stmt = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)

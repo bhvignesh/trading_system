@@ -440,7 +440,7 @@ class PairsTradingStrategy(BaseStrategy):
 
     def generate_signals(
         self, 
-        tickers: Union[str, List[str], Tuple[str, str]],
+        ticker: Union[str, List[str], Tuple[str, str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -456,7 +456,7 @@ class PairsTradingStrategy(BaseStrategy):
             - A single ticker (str) is not supported, as pairs trading requires at least two securities.
 
         Args:
-            tickers (Union[str, List[str], Tuple[str, str]]): Ticker symbols to be considered.
+            ticker (Union[str, List[str], Tuple[str, str]]): Ticker symbols to be considered.
             start_date (str, optional): Start date for historical data filtering ('YYYY-MM-DD').
             end_date (str, optional): End date for historical data filtering ('YYYY-MM-DD').
             initial_position (int): The starting trading position.
@@ -471,6 +471,7 @@ class PairsTradingStrategy(BaseStrategy):
                 - Trade returns and cumulative performance.
                 - Exit type information and associated tickers with the hedge ratio.
         """
+        tickers = ticker
         t0 = perf_counter()
         if isinstance(tickers, tuple) and len(tickers) == 2:
             ticker1, ticker2 = tickers

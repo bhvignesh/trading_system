@@ -76,7 +76,7 @@ class DeepValueStrategy(BaseStrategy):
         }
         self.params = {**self.default_params, **(params or {})}
 
-    def generate_signals(self, tickers: Union[str, List[str]], 
+    def generate_signals(self, ticker: Union[str, List[str]], 
                          start_date: Optional[str] = None,
                          end_date: Optional[str] = None,
                          initial_position: int = 0,
@@ -94,7 +94,7 @@ class DeepValueStrategy(BaseStrategy):
             6. Filters by market cap and generates a final signal.
         
         Args:
-            tickers: Single ticker (str) or list of tickers.
+            ticker: Single ticker (str) or list of tickers.
             start_date: Not used (for ABC compatibility).
             end_date: Not used (for ABC compatibility).
             initial_position: Not used in this strategy.
@@ -105,7 +105,7 @@ class DeepValueStrategy(BaseStrategy):
                 market_cap, price, pe_ratio, pb_ratio, dividend_yield, debt_to_equity,
                 value_score, and signal.
         """
-        ticker_list = [tickers] if isinstance(tickers, str) else tickers
+        ticker_list = [ticker] if isinstance(ticker, str) else ticker
         try:
             # Step 1: Retrieve and merge financial statement data across the three statements.
             combined_fin = self._get_all_financials_with_dates(ticker_list)

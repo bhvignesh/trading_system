@@ -70,7 +70,7 @@ class MagicFormulaStrategy(BaseStrategy):
         if params:
             self.params.update(params)
 
-    def generate_signals(self, tickers: Union[str, List[str]], start_date: Optional[str] = None,
+    def generate_signals(self, ticker: Union[str, List[str]], start_date: Optional[str] = None,
                          end_date: Optional[str] = None, initial_position: int = 0,
                          latest_only: bool = False) -> pd.DataFrame:
         """
@@ -82,7 +82,7 @@ class MagicFormulaStrategy(BaseStrategy):
         within each reporting date group.
 
         Args:
-            tickers: Single ticker symbol (str) or list of ticker symbols.
+            ticker: Single ticker symbol (str) or list of ticker symbols.
             start_date: Not used (maintained for base class compatibility).
             end_date: Not used (maintained for base class compatibility).
             initial_position: Not used (maintained for base class compatibility).
@@ -94,6 +94,7 @@ class MagicFormulaStrategy(BaseStrategy):
                 - ebit, enterprise_value, earnings_yield, return_on_capital,
                   signal, and final_score.
         """
+        tickers = ticker
         try:
             # Retrieve and merge financial statements for the given ticker(s)
             financial_data = self._get_processed_financials(tickers)

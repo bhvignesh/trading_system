@@ -93,7 +93,7 @@ class MontiersCScoreStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -107,7 +107,7 @@ class MontiersCScoreStrategy(BaseStrategy):
         red flags (each scored 0/1) and outputs the final C-Score (ranging from 0 to 6).
         
         Args:
-            tickers (Union[str, List[str]]): Single ticker or list of tickers to analyze.
+            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
             start_date (str, optional): Start date (YYYY-MM-DD) to filter the results.
             end_date (str, optional): End date (YYYY-MM-DD) to filter the results.
             initial_position (int): (Not used in this strategy.)
@@ -121,6 +121,7 @@ class MontiersCScoreStrategy(BaseStrategy):
                  'inventory_growth', 'flag_inventory_growth', 'working_capital_change', 
                  'flag_working_capital_decline', 'c_score', 'close']
         """
+        tickers = ticker
         try:
             # Retrieve all available financial data for the ticker(s)
             income_df = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)

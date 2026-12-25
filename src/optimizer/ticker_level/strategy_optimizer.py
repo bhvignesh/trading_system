@@ -20,7 +20,7 @@ import json
 from multiprocessing import Pool, cpu_count
 from functools import partial
 
-from optimizer.ticker_level.performance_evaluator import PerformanceEvaluator
+from src.optimizer.ticker_level.performance_evaluator import PerformanceEvaluator
 from src.optimizer.strategy_factory import (
     create_data_repositories,
     instantiate_strategy,
@@ -169,8 +169,8 @@ class StrategyOptimizer:
         Returns:
             str: Cache key string.
         """
-        # Sort keys for stable serialization
-        serialized = json.dumps(params, sort_keys=True)
+        # Sort keys for stable serialization (default=str handles numpy scalars)
+        serialized = json.dumps(params, sort_keys=True, default=str)
         return hashlib.md5(serialized.encode()).hexdigest()
 
     def _generate_signals_batch(
@@ -252,6 +252,30 @@ class StrategyOptimizer:
         except Exception as e:
             logger.error(f"Error generating signals: {e}", exc_info=True)
             return {}
+
+    def close(self) -> None:
+        """Dispose of the lazily created database engine and reset cached repositories."""
+        if self._engine is not None:
+            self._engine.dispose()
+            self._engine = None
+        self._price_repo = None
+        self._fundamentals_repo = None
+        self._signal_repo = None
+
+    def __enter__(self) -> "StrategyOptimizer":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __getstate__(self) -> Dict[str, Any]:
+        """Exclude live SQLAlchemy engine/repositories when pickling for multiprocessing."""
+        state = self.__dict__.copy()
+        state['_engine'] = None
+        state['_price_repo'] = None
+        state['_fundamentals_repo'] = None
+        state['_signal_repo'] = None
+        return state
 
     def _get_repos(self):
         """Return shared repositories for the current process, creating them once."""
@@ -610,10 +634,14 @@ class StrategyOptimizer:
             mlflow.log_artifact("optimization_artefact" + self.strategy_class.__name__ + "_ticker_performance.csv")
             mlflow.log_artifact("optimization_artefact" + self.strategy_class.__name__ + "_param_history.csv")
 
-            json_string = json.dumps("optimization_artefact" + best_params, indent=4)
-
-            with open("optimization_artefact" + self.strategy_class.__name__ + "_bestparams.json", "w") as file:
-                file.write(json_string)
+            best_params_file = "optimization_artefact" + self.strategy_class.__name__ + "_bestparams.json"
+            serializable_best_params = {
+                k: (v.tolist() if isinstance(v, np.ndarray) else v.item() if hasattr(v, "item") else v)
+                for k, v in best_params.items()
+            }
+            with open(best_params_file, "w") as file:
+                json.dump(serializable_best_params, file, indent=4, default=str)
+            mlflow.log_artifact(best_params_file)
             
             return best_params, ticker_performance, param_history_df
         

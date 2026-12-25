@@ -64,33 +64,39 @@ class PerformanceEvaluator:
         # Create a working copy to avoid modifying the original
         df = df.copy()
         
-        # Calculate returns
-        df['daily_return'] = df['close'].pct_change().fillna(0)
-        df['strategy_return'] = df['daily_return'] * df['position'].shift(1).fillna(0)
-        
+        # Calculate returns (drop leading day 0 where pct_change/shift is undefined)
+        df['daily_return'] = df['close'].pct_change()
+        df['strategy_return'] = df['daily_return'] * df['position'].shift(1)
+        strategy_returns = df['strategy_return'].iloc[1:].fillna(0.0) if len(df) > 1 else pd.Series(dtype=float)
+        if strategy_returns.empty:
+            return {k: 0.0 for k in PerformanceEvaluator._get_metric_names()}
+
         # Compute cumulative and annualized returns
-        strategy_returns = df['strategy_return']
-        cum_return = (1 + strategy_returns).cumprod().iloc[-1] - 1
-        n_periods = len(df)
-        ann_return = ((1 + cum_return) ** (annualization_factor / n_periods)) - 1 if n_periods > 0 else 0
+        cum_return = float((1 + strategy_returns).prod() - 1)
+        n_periods = len(strategy_returns)
+        base = 1 + cum_return
+        if n_periods > 0:
+            ann_return = -1.0 if base < 0 else float((base ** (annualization_factor / n_periods)) - 1)
+        else:
+            ann_return = 0.0
 
         # Calculate risk metrics
-        mean_ret = strategy_returns.mean()
-        std_ret = strategy_returns.std()
+        mean_ret = float(strategy_returns.mean())
+        std_ret = float(strategy_returns.std())
         
         # Sharpe Ratio (assuming 0 risk-free rate for simplicity)
-        sharpe = (mean_ret / std_ret * np.sqrt(annualization_factor)) if std_ret > 0 else 0
+        sharpe = (mean_ret / std_ret * np.sqrt(annualization_factor)) if std_ret > 1e-9 else 0.0
         
-        # Sortino Ratio (focusing on downside risk)
-        negative_returns = df.loc[df['strategy_return'] < 0, 'strategy_return']
-        downside_std = negative_returns.std() if not negative_returns.empty else 1e-6
-        sortino = (mean_ret / downside_std * np.sqrt(annualization_factor)) if downside_std > 0 else 0
+        # Sortino Ratio (Downside Deviation below MAR = 0 across all periods)
+        downside_diff = np.minimum(strategy_returns.to_numpy(dtype=float), 0.0)
+        downside_std = float(np.sqrt(np.mean(downside_diff ** 2)))
+        sortino = (mean_ret / downside_std * np.sqrt(annualization_factor)) if downside_std > 1e-9 else 0.0
 
         # Drawdown analysis using vectorized operations
-        cum_returns = (1 + df['strategy_return']).cumprod()
+        cum_returns = (1 + strategy_returns).cumprod()
         rolling_max = cum_returns.cummax()
         drawdowns = (cum_returns / rolling_max - 1)
-        max_drawdown = drawdowns.min()
+        max_drawdown = float(drawdowns.min())
         
         # Calculate drawdown duration using efficient vectorized approach
         in_drawdown = (cum_returns < rolling_max).astype(int)
@@ -110,24 +116,24 @@ class PerformanceEvaluator:
             drawdown_duration = 0
 
         # Calmar Ratio
-        calmar = (ann_return / abs(max_drawdown)) if max_drawdown < 0 else 0
+        calmar = (ann_return / abs(max_drawdown)) if max_drawdown < -1e-9 else 0.0
         
         # Omega Ratio
-        gain = df.loc[df['strategy_return'] > 0, 'strategy_return'].sum()
-        loss = abs(df.loc[df['strategy_return'] < 0, 'strategy_return'].sum())
-        omega = (gain / loss) if loss > 0 else 10  # Cap at 10 to avoid infinity
+        gain = float(strategy_returns[strategy_returns > 0].sum())
+        loss = float(abs(strategy_returns[strategy_returns < 0].sum()))
+        omega = (gain / loss) if loss > 1e-9 else (10.0 if gain > 1e-9 else 1.0)
         
         # Win Rate
-        win_rate = (df['strategy_return'] > 0).mean()
+        win_rate = float((strategy_returns > 1e-9).mean())
         
         # Recovery Factor
-        recovery_factor = (cum_return / abs(max_drawdown)) if max_drawdown < 0 else 0
+        recovery_factor = (cum_return / abs(max_drawdown)) if max_drawdown < -1e-9 else 0.0
         
         # Annualized Volatility
-        ann_vol = std_ret * np.sqrt(annualization_factor)
+        ann_vol = float(std_ret * np.sqrt(annualization_factor))
         
         # Ulcer Index - measure of drawdown severity
-        ulcer_index = np.sqrt((drawdowns ** 2).mean())
+        ulcer_index = float(np.sqrt((drawdowns ** 2).mean()))
         
         # Compile metrics dictionary
         metrics = {
@@ -147,6 +153,10 @@ class PerformanceEvaluator:
         
         # Calculate harmonic mean of key performance metrics
         metrics['harmonic_mean'] = PerformanceEvaluator.harmonic_mean(metrics)
+
+        for k, v in metrics.items():
+            if np.isnan(v) or np.isinf(v):
+                metrics[k] = 0.0
         
         # Log metrics to MLflow if a run is active
         if mlflow.active_run():

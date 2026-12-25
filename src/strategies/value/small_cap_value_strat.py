@@ -106,7 +106,7 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
 
     def generate_signals(
         self,
-        tickers: Union[str, List[str]],
+        ticker: Union[str, List[str]],
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
@@ -131,7 +131,7 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
           7. Applies optional date range filtering or returns only the latest record per ticker.
 
         Args:
-            tickers (Union[str, List[str]]): Single ticker or list of tickers to analyze.
+            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
             start_date (str, optional): Filter results from this date (YYYY-MM-DD).
             end_date (str, optional): Filter results up to this date (YYYY-MM-DD).
             initial_position (int): (Not used in this strategy.)
@@ -144,6 +144,7 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
                'net_income', 'pe_ratio', 'pb_ratio', 'average_valuation',
                'insider_ownership', 'final_score']
         """
+        tickers = ticker
         try:
             # Retrieve all available financial statements data.
             bs = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)

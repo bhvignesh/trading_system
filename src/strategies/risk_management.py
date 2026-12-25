@@ -46,7 +46,6 @@ import pandas as pd
 import numpy as np
 import logging
 from typing import Dict, Optional, Union
-import numba
 
 # Initialize module logger
 logger = logging.getLogger(__name__)
@@ -177,25 +176,23 @@ class RiskManager:
         df.loc[short_mask, 'target_level'] = df['entry_price'] * (1 - self.take_profit_pct)
 
         # --- 4. Calculate Trailing Stop-Loss Level (if enabled) ---
-        trailing_stop_exit = pd.Series(False, index=df.index) # <<< Initialize default
+        trailing_stop_exit = pd.Series(False, index=df.index)
         if self.trailing_stop_pct > 0:
             df['entry_flag'] = entry_mask
             if initial_position != 0 and len(df) > 0 and not df.iloc[0]['entry_flag']:
-                 df.iat[0, df.columns.get_loc('entry_flag')] = True
+                df.iat[0, df.columns.get_loc('entry_flag')] = True
             df['trade_id'] = np.where(df['raw_position'] != 0, df['entry_flag'].cumsum(), np.nan)
-            df['trade_id'] = df['trade_id'].ffill()
             df['trailing_stop_level'] = np.nan
-            if long_mask.any(): # Avoid groupby if no long positions exist
-                # NO Groupby needed here as we are processing a single ticker's data
-                df['cummax_high'] = self._cummax_numba(df.loc[long_mask, 'high'].values)
-                df.loc[long_mask, 'trailing_stop_level'] = df['cummax_high'] * (1 - self.trailing_stop_pct)
-            if short_mask.any(): # Avoid groupby if no short positions exist
-                 df['cummin_low'] = self._cummin_numba(df.loc[short_mask, 'low'].values)
-                 df.loc[short_mask, 'trailing_stop_level'] = df['cummin_low'] * (1 + self.trailing_stop_pct)
+            if long_mask.any():
+                cummax_high = df.loc[long_mask].groupby('trade_id')['high'].cummax()
+                df.loc[long_mask, 'trailing_stop_level'] = cummax_high * (1 - self.trailing_stop_pct)
+            if short_mask.any():
+                cummin_low = df.loc[short_mask].groupby('trade_id')['low'].cummin()
+                df.loc[short_mask, 'trailing_stop_level'] = cummin_low * (1 + self.trailing_stop_pct)
             trailing_stop_exit = (
                 (long_mask & (df['low'] <= df['trailing_stop_level'])) |
                 (short_mask & (df['high'] >= df['trailing_stop_level']))
-            ).fillna(False) # <<< Apply fillna here
+            ).fillna(False)
         # else: # No need for else block if initialized above
             # trailing_stop_exit = pd.Series(False, index=df.index)
 
@@ -441,28 +438,18 @@ class RiskManager:
 
         return result_df
 
-    @numba.jit(nopython=True)
-    def _cummax_numba(self, arr: np.ndarray) -> np.ndarray:
-        """
-        Numba-optimized cumulative maximum.
-        """
-        result = np.empty_like(arr)
-        max_val = arr[0]
-        for i in range(len(arr)):
-            if arr[i] > max_val:
-                max_val = arr[i]
-            result[i] = max_val
-        return result
+    @staticmethod
+    def _cummax_numba(arr: np.ndarray) -> np.ndarray:
+        """Cumulative maximum of a 1-D array."""
+        arr = np.asarray(arr)
+        if arr.size == 0:
+            return arr.copy()
+        return np.maximum.accumulate(arr)
 
-    @numba.jit(nopython=True)
-    def _cummin_numba(self, arr: np.ndarray) -> np.ndarray:
-        """
-        Numba-optimized cumulative minimum.
-        """
-        result = np.empty_like(arr)
-        min_val = arr[0]
-        for i in range(len(arr)):
-            if arr[i] < min_val:
-                min_val = arr[i]
-            result[i] = min_val
-        return result
+    @staticmethod
+    def _cummin_numba(arr: np.ndarray) -> np.ndarray:
+        """Cumulative minimum of a 1-D array."""
+        arr = np.asarray(arr)
+        if arr.size == 0:
+            return arr.copy()
+        return np.minimum.accumulate(arr)

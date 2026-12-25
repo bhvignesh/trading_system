@@ -426,3 +426,100 @@ def classify_significance(
     if alpha_ann > 0 and (p_alpha_hac < alpha_level or p_timing < alpha_level):
         return "MARGINAL"
     return "NOT_SIGNIFICANT"
+
+
+def effective_number_of_bets(returns_df: pd.DataFrame) -> Dict[str, float]:
+    """Compute Effective Number of Independent Bets (N_eff) from return correlations.
+
+    Uses the eigenvalue participation ratio of the correlation matrix:
+        ``N_eff = (sum(lambda_i))^2 / sum(lambda_i^2)``
+
+    For ``K`` completely identical strategies, ``N_eff == 1.0``.
+    For ``K`` completely uncorrelated strategies, ``N_eff == K``.
+    """
+    if returns_df is None or returns_df.empty:
+        return {"n_strategies": 0.0, "n_eff": 0.0, "avg_pairwise_corr": 0.0}
+
+    # Keep columns with non-zero variance
+    valid = returns_df.loc[:, returns_df.std(ddof=1).fillna(0.0) > 1e-12]
+    k = valid.shape[1]
+    if k == 0:
+        return {"n_strategies": 0.0, "n_eff": 0.0, "avg_pairwise_corr": 0.0}
+    if k == 1:
+        return {"n_strategies": 1.0, "n_eff": 1.0, "avg_pairwise_corr": 1.0}
+
+    corr = valid.corr().fillna(0.0).to_numpy(dtype=float)
+    np.fill_diagonal(corr, 1.0)
+    eigvals = np.linalg.eigvalsh(corr)
+    eigvals = np.clip(eigvals, 0.0, None)
+    denom = float(np.sum(eigvals ** 2))
+    n_eff = float((np.sum(eigvals) ** 2) / denom) if denom > 1e-12 else 0.0
+
+    upper_tri = corr[np.triu_indices(k, k=1)]
+    avg_corr = float(np.mean(upper_tri)) if len(upper_tri) > 0 else 0.0
+
+    return {
+        "n_strategies": float(k),
+        "n_eff": float(n_eff),
+        "avg_pairwise_corr": float(avg_corr),
+    }
+
+
+def evaluate_ensemble_significance(
+    ensemble_returns: pd.Series,
+    benchmark_returns: pd.Series,
+    *,
+    n_trials: int = 1,
+    block_size: int = 5,
+    n_bootstrap: int = 2000,
+    annualization_factor: int = 252,
+) -> Dict[str, float]:
+    """Evaluate a single blended portfolio return stream against its benchmark."""
+    aligned = pd.concat(
+        [ensemble_returns.rename("ens"), benchmark_returns.rename("bnh")], axis=1
+    ).dropna()
+    if len(aligned) < 10:
+        return {}
+
+    r_ens = aligned["ens"]
+    r_bnh = aligned["bnh"]
+    n = len(r_ens)
+
+    cum_ens = float((1.0 + r_ens).prod() - 1.0)
+    ann_ens = float((1.0 + cum_ens) ** (annualization_factor / n) - 1.0) if (1.0 + cum_ens) > 0 else -1.0
+    vol_ens = float(r_ens.std(ddof=1) * np.sqrt(annualization_factor))
+    down_rms = float(np.sqrt(np.mean(np.minimum(r_ens.to_numpy(dtype=float), 0.0) ** 2)) * np.sqrt(annualization_factor))
+    sortino = float(ann_ens / down_rms) if down_rms > 1e-12 else 0.0
+    wealth = (1.0 + r_ens).cumprod()
+    max_dd = float((wealth / wealth.cummax() - 1.0).min())
+    calmar = float(ann_ens / abs(max_dd)) if abs(max_dd) > 1e-12 else 0.0
+
+    cum_bnh = float((1.0 + r_bnh).prod() - 1.0)
+    ann_bnh = float((1.0 + cum_bnh) ** (annualization_factor / n) - 1.0) if (1.0 + cum_bnh) > 0 else -1.0
+    wealth_bnh = (1.0 + r_bnh).cumprod()
+    bnh_max_dd = float((wealth_bnh / wealth_bnh.cummax() - 1.0).min())
+
+    hac = newey_west_alpha_test(r_ens, r_bnh, annualization_factor=annualization_factor)
+    dsr_res = deflated_sharpe_ratio(r_ens, n_trials=n_trials, annualization_factor=annualization_factor)
+    boot = block_bootstrap_excess_test(
+        r_ens, r_bnh, block_size=block_size, n_bootstrap=n_bootstrap, annualization_factor=annualization_factor
+    )
+
+    return {
+        "n_days": float(n),
+        "ann_return": ann_ens,
+        "bnh_ann_return": ann_bnh,
+        "ann_vol": vol_ens,
+        "sharpe": dsr_res["sharpe_ann"],
+        "sortino": sortino,
+        "calmar": calmar,
+        "max_drawdown": max_dd,
+        "bnh_max_drawdown": bnh_max_dd,
+        "alpha_ann": hac["alpha_ann"],
+        "beta": hac["beta"],
+        "t_alpha_hac": hac["t_alpha_hac"],
+        "p_alpha_hac": hac["p_alpha_hac"],
+        "dsr": dsr_res["dsr"],
+        "excess_mean_ann": boot["excess_mean_ann"],
+        "p_boot_excess": boot["p_boot_excess"],
+    }

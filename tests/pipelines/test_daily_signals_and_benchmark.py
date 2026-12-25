@@ -147,3 +147,52 @@ def test_equal_weight_benchmark_and_daily_signals_to_allocator_end_to_end(tmp_pa
     )
     assert not orders.empty
     assert (orders["target_weight"] <= 0.10 + 1e-9).all()
+
+
+def test_daily_signals_factors_and_market_regime_throttle(tmp_path):
+    from src.pipelines.daily_signals import compute_latest_market_regime
+
+    db_config = DatabaseConfig(url=f"sqlite:///{tmp_path / 'factor_daily.db'}")
+    engine = create_db_engine(db_config)
+    dates = pd.bdate_range("2025-01-01", periods=300)
+    rng = np.random.default_rng(17)
+    rows = []
+    for i in range(6):
+        tk = f"F{i}.NS"
+        px = 100.0 * np.cumprod(1.0 + rng.normal(0.0005 + i * 0.0002, 0.012, len(dates)))
+        for dt, c in zip(dates, px):
+            rows.append(
+                {
+                    "ticker": tk,
+                    "date": dt.strftime("%Y-%m-%d"),
+                    "open": float(c * 0.998),
+                    "high": float(c * 1.01),
+                    "low": float(c * 0.99),
+                    "close": float(c),
+                    "volume": 500_000,
+                    "data_source": "yfinance",
+                }
+            )
+    with engine.begin() as conn:
+        pd.DataFrame(rows).to_sql("daily_prices", conn, index=False)
+
+    regime = compute_latest_market_regime(
+        PriceRepository(QueryExecutor(engine)), [f"F{i}.NS" for i in range(6)]
+    )
+    engine.dispose()
+
+    assert regime["regime"] in {"BULL_CALM", "CHOPPY_CAUTION", "CRISIS_DEFENSIVE"}
+    assert 0.25 <= regime["exposure_multiplier"] <= 1.0
+
+    sig_df, weights, _, _ = generate_daily_signals(
+        db_config=db_config,
+        strategy_names=[],
+        tickers=[f"F{i}.NS" for i in range(6)],
+        lookback_days=1000,
+        persist_signals=True,
+        include_factors=True,
+        factor_weight=3.0,
+    )
+    assert not sig_df.empty
+    assert "factor_low_volatility_bab" in set(sig_df["strategy_name"])
+    assert weights["factor_low_volatility_bab"] == 3.0

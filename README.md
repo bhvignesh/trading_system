@@ -37,10 +37,16 @@ The system follows a clean layered architecture with explicit dependency injecti
    - `strategy_optimizer.py` & `ticker_level/`: Walk-forward cross-validation using Hyperopt TPE and MLflow tracking, saving CSV/JSON reports into `optimization_artifacts/`.
    - `search_space.py`, `sensitivity_analyzer.py`: Hyperparameter search spaces and parameter perturbation analysis.
 
-6. **Pipelines & Fund Allocator (`src/pipelines/`, `src/allocator/`)**
+6. **Cross-Sectional Factors & Market Regime (`src/factors/`)**
+   - `cross_sectional.py`: Zero-lookahead, cap-tier-neutral cross-sectional factors (`residual_momentum`, `momentum_12_1`, `low_volatility_bab`, `overnight_drift`, `high_52w_proximity`, `reversal_5d_sector_neutral`, and `+60`-day SEBI-lagged `fundamental_quality_value`).
+   - `market_regime.py`: Breadth (50/200-DMA), volatility ratio (`vol_20d / vol_120d`), and cross-sectional dispersion classifier (`BULL_CALM` 100%, `CHOPPY_CAUTION` 60%, `CRISIS_DEFENSIVE` 25% exposure throttle).
+
+7. **Pipelines, Hypothesis Testing & Fund Allocator (`src/pipelines/`, `src/allocator/`)**
    - `src/pipelines/optimize.py`: Strict `Train (2016-2023 CV) -> Validation (2024-2025-06) -> Locked OOS (2025-07+)` optimization pipeline with equal-weight Buy-and-Hold benchmark comparison and `strategy_params` persistence.
-   - `src/pipelines/daily_signals.py`: End-of-day signal runner supporting optional price refresh, 60-day median turnover liquidity filtering, parameter-batched inference, and SQLite signal persistence.
-   - `src/allocator/fund_allocator.py`: `SignalStrengthAllocator` combining validation-weighted conviction, inverse-volatility sizing, sector & single-position caps, and natural cash preservation into actionable `BUY`/`ADD`/`HOLD`/`TRIM`/`SELL` orders.
+   - `src/optimizer/hypothesis_testing.py` & `src/pipelines/validate_significance.py`: Newey-West HAC Jensen's alpha, Deflated Sharpe Ratio (DSR), exact all-shifts circular timing permutation, circular block bootstrap, $N_{\text{eff}}$, and BH-FDR / Holm-Bonferroni corrections.
+   - `src/pipelines/validate_ensemble.py`: Long-horizon net-of-cost factor, regime-throttle, and multi-strategy ensemble validation (`--evaluate-oos` for final locked holdout).
+   - `src/pipelines/daily_signals.py`: Production end-of-day signal & allocation runner (`--factors-only`, `--all-active`, optional `--update-prices`, 60-day turnover liquidity filter, market-regime exposure throttle, SQLite upsert).
+   - `src/allocator/fund_allocator.py`: `SignalStrengthAllocator` combining scope-aware validation-weighted conviction, inverse-volatility sizing, sector & single-position caps, and regime-adjusted cash preservation into `BUY`/`ADD`/`HOLD`/`TRIM`/`SELL` orders.
 
 ---
 
@@ -88,14 +94,26 @@ uv run python -m src.pipelines.optimize --all-fast --scope global --max-evals 30
 
 ### 3. Daily EOD Signals & Fund Allocation
 ```bash
-# Run all active strategies from strategy_params, filter by >= 5 Cr daily turnover, and allocate INR 10L
+# Fast production run (~35s): validated cross-sectional factors + market regime throttle + allocator
+uv run python -m src.pipelines.daily_signals --factors-only --min-median-turnover 50000000 --allocate --capital 1000000
+
+# Hybrid production run: all active technical strategies + cross-sectional factors + regime throttle
 uv run python -m src.pipelines.daily_signals --all-active --min-median-turnover 50000000 --allocate --capital 1000000
 
 # Refresh prices first and export daily orders to CSV
-uv run python -m src.pipelines.daily_signals --update-prices --all-active --allocate --output-csv daily_orders.csv
+uv run python -m src.pipelines.daily_signals --update-prices --factors-only --min-median-turnover 50000000 --allocate --output-csv daily_orders.csv
 ```
 
-### 4. Testing
+### 4. Statistical Hypothesis Testing & Factor Audit
+```bash
+# Audit statistical significance across all validated strategy_params rows (HAC alpha, DSR, timing, BH-FDR)
+uv run python -m src.pipelines.validate_significance --scope-type market_cap --n-trials 12
+
+# Long-horizon net-of-cost factor, regime-throttle, and technical N_eff validation
+uv run python -m src.pipelines.validate_ensemble
+```
+
+### 5. Testing
 ```bash
 # Run full unit & integration test suite (offline, fast)
 uv run pytest -q
@@ -142,7 +160,11 @@ trading_system/
 │   │   ├── engine.py               # SQLAlchemy engine & SQLite transaction hooks
 │   │   ├── remove_duplicates.py    # Deduplication utilities
 │   │   └── utils.py                # DataFrame SQL query helper
+│   ├── factors/
+│   │   ├── cross_sectional.py      # Orthogonal cross-sectional & lag-safe fundamental factors
+│   │   └── market_regime.py        # Breadth, volatility ratio, dispersion & exposure throttle
 │   ├── optimizer/
+│   │   ├── hypothesis_testing.py   # HAC alpha, DSR, circular-shift timing, N_eff, BH-FDR
 │   │   ├── performance_evaluator.py
 │   │   ├── search_space.py
 │   │   ├── sensitivity_analyzer.py
@@ -150,8 +172,10 @@ trading_system/
 │   │   ├── strategy_optimizer.py
 │   │   └── ticker_level/           # Per-ticker optimization & sensitivity modules
 │   ├── pipelines/
-│   │   ├── daily_signals.py        # Daily EOD signal + allocation CLI
-│   │   └── optimize.py             # Train/Val/OOS optimization + benchmark CLI
+│   │   ├── daily_signals.py        # Daily EOD signal, regime throttle & allocation CLI
+│   │   ├── optimize.py             # Train/Val/OOS optimization + benchmark CLI
+│   │   ├── validate_ensemble.py    # Factor, regime & ensemble statistical audit CLI
+│   │   └── validate_significance.py # Strategy-level hypothesis testing CLI
 │   └── strategies/
 │       ├── base_strat.py           # BaseStrategy interface & ticker normalization
 │       ├── buy_and_hold_baseline.py

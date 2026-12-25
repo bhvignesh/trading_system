@@ -60,7 +60,8 @@ class StrategyOptimizer:
         initial_position: int = 0,
         cv_folds: int = 3,
         risk_thresholds: Optional[Dict[str, float]] = None,
-        optimization_metric: str = 'harmonic_mean',
+        optimization_metric: str = 'composite_risk_adjusted',
+        min_trades: int = 10,
         max_evals: int = 50,
         run_name: str = "StrategyOptimization",
         n_jobs: int = -1
@@ -107,6 +108,7 @@ class StrategyOptimizer:
         self.cv_folds = max(1, cv_folds)
         self.max_evals = max_evals
         self.optimization_metric = optimization_metric
+        self.min_trades = max(0, min_trades)
 
         self.risk_thresholds = risk_thresholds or {
             'max_drawdown': -0.30,
@@ -486,6 +488,7 @@ class StrategyOptimizer:
         
         if avg_portfolio_metrics: 
             avg_portfolio_metrics['harmonic_mean'] = PerformanceEvaluator.harmonic_mean(avg_portfolio_metrics)
+            avg_portfolio_metrics['composite_risk_adjusted'] = PerformanceEvaluator.composite_risk_adjusted(avg_portfolio_metrics)
         else: 
             avg_portfolio_metrics = {k: 0.0 for k in PerformanceEvaluator._get_metric_names()}
 
@@ -521,6 +524,24 @@ class StrategyOptimizer:
         logger.info(f"Finished CV for params: {params}. Avg Portfolio Harmonic Mean: {avg_portfolio_metrics.get('harmonic_mean', 'N/A'):.4f}")
         return result
 
+
+    def evaluate_period(
+        self,
+        params: Dict[str, Any],
+        start_date: str,
+        end_date: str,
+    ) -> Optional[MetricsDict]:
+        """Evaluate fixed ``params`` on a single untouched Validation or OOS date window."""
+        period_start = pd.to_datetime(start_date)
+        period_end = pd.to_datetime(end_date)
+        if period_end <= period_start:
+            raise ValueError("end_date must be after start_date")
+
+        strategy_instance = self._create_strategy(params)
+        signals_dict = self._generate_signals_batch(strategy_instance, period_start, period_end)
+        if not signals_dict:
+            return None
+        return PerformanceEvaluator.compute_portfolio_metrics(signals_dict)
 
     def _calculate_risk_penalty(self, portfolio_metrics: MetricsDict) -> float:
         """
@@ -627,9 +648,15 @@ class StrategyOptimizer:
                 }
 
             is_no_effective_trade = (
-                np.isclose(avg_portfolio_metrics.get('annualized_volatility', 0.0), 0.0, atol=1e-7) and
-                np.isclose(avg_portfolio_metrics.get('cumulative_return', 0.0), 0.0, atol=1e-7) and
-                np.isclose(avg_portfolio_metrics.get('max_drawdown', 0.0), 0.0, atol=1e-7)
+                (
+                    np.isclose(avg_portfolio_metrics.get('annualized_volatility', 0.0), 0.0, atol=1e-7)
+                    and np.isclose(avg_portfolio_metrics.get('cumulative_return', 0.0), 0.0, atol=1e-7)
+                    and np.isclose(avg_portfolio_metrics.get('max_drawdown', 0.0), 0.0, atol=1e-7)
+                )
+                or (
+                    self.min_trades > 0
+                    and avg_portfolio_metrics.get('num_trades', 0.0) < self.min_trades
+                )
             )
 
             if is_no_effective_trade:

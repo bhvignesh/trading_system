@@ -318,7 +318,7 @@ def compute_equal_weight_benchmark(
     else:
         close_wide = prices[["close"]].sort_index()
 
-    daily_rets = close_wide.pct_change().mean(axis=1, skipna=True).dropna()
+    daily_rets = close_wide.pct_change(fill_method=None).mean(axis=1, skipna=True).dropna()
     if daily_rets.empty:
         return None
 

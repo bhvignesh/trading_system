@@ -225,7 +225,7 @@ class PerformanceEvaluator:
         close_df = combined_df.xs('close', level=1, axis=1)
         exposure_df = combined_df.xs('exposure', level=1, axis=1)
         signal_df = combined_df.xs('signal', level=1, axis=1)
-        returns_df = close_df.pct_change()  # First row will be NaN
+        returns_df = close_df.pct_change(fill_method=None)  # First row will be NaN
         exposure_prev_df = exposure_df.shift(1)  # First row will be NaN
         signals_prev_df = signal_df.shift(1)
 
@@ -297,7 +297,7 @@ class PerformanceEvaluator:
         df_copy = df.copy()
 
         # Calculate returns based on the asset's own position
-        df_copy['daily_return'] = df_copy['close'].pct_change()
+        df_copy['daily_return'] = df_copy['close'].pct_change(fill_method=None)
         # Assume 'position' column dictates holding based on *previous* day's signal/decision
         df_copy['strategy_return'] = df_copy['daily_return'] * df_copy['position'].shift(1)
         strategy_returns = df_copy['strategy_return'].fillna(0.0) # Fill NaNs from pct_change and shift

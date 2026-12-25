@@ -114,12 +114,24 @@ def test_optimize_strategy_for_scope_persists_train_val_oos_to_sqlite(tmp_path, 
     mlflow.set_tracking_uri(f"sqlite:///{tmp_path / 'mlflow.db'}")
     db_config = DatabaseConfig(url=f"sqlite:///{tmp_path / 'opt.db'}")
 
-    # Seed minimal daily_prices so resolve_scope_tickers finds AAA.NS
+    # Seed daily_prices so resolve_scope_tickers and equal-weight benchmark work end-to-end
     engine = create_db_engine(db_config)
     try:
+        dates = pd.bdate_range("2024-01-01", "2024-12-31")
+        price_rows = pd.DataFrame(
+            {
+                "date": dates.strftime("%Y-%m-%d"),
+                "open": 100.0,
+                "high": 102.0,
+                "low": 99.0,
+                "close": np.linspace(100.0, 120.0, len(dates)),
+                "volume": 10000,
+                "ticker": "AAA.NS",
+                "data_source": "yfinance",
+            }
+        )
         with engine.begin() as conn:
-            conn.execute(text("CREATE TABLE daily_prices (ticker TEXT, date TEXT, close REAL)"))
-            conn.execute(text("INSERT INTO daily_prices VALUES ('AAA.NS', '2024-01-01', 100.0)"))
+            price_rows.to_sql("daily_prices", conn, index=False)
         assert resolve_scope_tickers(engine, "global", "*") == ["AAA.NS"]
     finally:
         engine.dispose()

@@ -1,9 +1,8 @@
 """Repository for persisting and reading generated trading signals.
 
-Note: Extracted verbatim from BaseStrategy. Currently ``save_signals`` uses
-``to_sql(..., if_exists='append')`` just like the original code (even though
-the old comment mentioned INSERT OR REPLACE). Fixing duplicate-signal upsert
-behavior is tracked separately so this refactor stays behavior-preserving.
+Uses idempotent SQLite ``INSERT OR REPLACE`` keyed on
+``UNIQUE(ticker, date, strategy_name)`` so daily signal generation can be
+re-run safely without raising duplicate-key errors.
 """
 
 from datetime import datetime
@@ -17,6 +16,21 @@ from src.data.cache import TTLCache
 from src.data.executor import QueryExecutor
 
 REQUIRED_SIGNAL_COLUMNS = ["ticker", "date", "signal", "signal_strength"]
+
+SIGNALS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticker VARCHAR(20) NOT NULL,
+    date DATE NOT NULL,
+    strategy_name VARCHAR(100) NOT NULL,
+    signal INTEGER,
+    signal_strength FLOAT,
+    confidence FLOAT,
+    metadata TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(ticker, date, strategy_name)
+)
+"""
 
 
 class SignalRepository:
@@ -100,10 +114,10 @@ class SignalRepository:
         self,
         signals_df: pd.DataFrame,
         strategy_name: str,
-        confidence: float = 1.0,
+        confidence: Optional[float] = 1.0,
         metadata: Optional[Dict] = None,
     ) -> None:
-        """Persist generated signals to the ``signals`` table."""
+        """Persist generated signals to the ``signals`` table via idempotent upsert."""
         if signals_df.empty:
             return
 
@@ -113,24 +127,44 @@ class SignalRepository:
         if missing_cols:
             raise ValueError(f"Missing required columns: {missing_cols}")
 
-        signals_to_save = signals_df.copy()
-        signals_to_save["strategy_name"] = strategy_name
-        signals_to_save["confidence"] = confidence
-        signals_to_save["metadata"] = str(metadata) if metadata else None
-        signals_to_save["created_at"] = datetime.now()
+        signals_to_save = signals_df[REQUIRED_SIGNAL_COLUMNS].copy()
+        signals_to_save["date"] = pd.to_datetime(signals_to_save["date"]).dt.strftime(
+            "%Y-%m-%d"
+        )
+        now_ts = datetime.now().isoformat(sep=" ")
+        meta_str = str(metadata) if metadata else None
+
+        records = [
+            {
+                "ticker": str(row["ticker"]),
+                "date": row["date"],
+                "strategy_name": strategy_name,
+                "signal": int(row["signal"]) if pd.notna(row["signal"]) else None,
+                "signal_strength": (
+                    float(row["signal_strength"])
+                    if pd.notna(row["signal_strength"])
+                    else None
+                ),
+                "confidence": float(confidence) if confidence is not None else None,
+                "metadata": meta_str,
+                "created_at": now_ts,
+            }
+            for _, row in signals_to_save.iterrows()
+        ]
+
+        upsert_sql = text("""
+            INSERT OR REPLACE INTO signals
+            (ticker, date, strategy_name, signal, signal_strength, confidence, metadata, created_at)
+            VALUES
+            (:ticker, :date, :strategy_name, :signal, :signal_strength, :confidence, :metadata, :created_at)
+        """)
 
         try:
             with self.executor.engine.begin() as conn:
-                signals_to_save.to_sql(
-                    "signals",
-                    conn,
-                    if_exists="append",
-                    index=False,
-                    method="multi",
-                    chunksize=1000,
-                )
+                conn.execute(text(SIGNALS_TABLE_SQL))
+                conn.execute(upsert_sql, records)
             self.logger.info(
-                f"Saved {len(signals_to_save)} signals for strategy {strategy_name}"
+                f"Saved {len(records)} signals for strategy {strategy_name}"
             )
         except Exception as e:
             self.logger.error(f"Error saving signals: {e}")

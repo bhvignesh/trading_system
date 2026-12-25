@@ -30,9 +30,10 @@ from sqlalchemy import inspect, text
 import src.optimizer.search_space as search_spaces
 from src.collectors.universe_collector import UniverseCollector
 from src.config.logging_config import configure_logging
-from src.data import StrategyParamsRepository
+from src.data import PriceRepository, QueryExecutor, StrategyParamsRepository
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
+from src.optimizer.performance_evaluator import PerformanceEvaluator
 from src.optimizer.strategy_optimizer import StrategyOptimizer
 
 logger = logging.getLogger(__name__)
@@ -287,6 +288,70 @@ def resolve_scope_tickers(
     return selected
 
 
+def compute_equal_weight_benchmark(
+    price_repo: PriceRepository,
+    tickers: List[str],
+    start_date: str,
+    end_date: str,
+) -> Optional[Dict[str, float]]:
+    """Compute equal-weight buy-and-hold benchmark metrics over [start_date, end_date].
+
+    Comparing strategy validation/OOS metrics against an equal-weight buy-and-hold
+    of the exact same ticker universe isolates true strategy alpha from bull-market
+    beta and survivor-universe drift.
+    """
+    if not tickers:
+        return None
+
+    try:
+        prices = price_repo.get_historical_prices(
+            tickers, from_date=start_date, to_date=end_date
+        )
+    except Exception as e:
+        logger.warning(f"Failed to compute benchmark over {start_date}..{end_date}: {e}")
+        return None
+    if prices.empty or "close" not in prices.columns:
+        return None
+
+    if isinstance(prices.index, pd.MultiIndex):
+        close_wide = prices["close"].unstack(level=0).sort_index()
+    else:
+        close_wide = prices[["close"]].sort_index()
+
+    daily_rets = close_wide.pct_change().mean(axis=1, skipna=True).dropna()
+    if daily_rets.empty:
+        return None
+
+    return PerformanceEvaluator._calculate_metrics_from_returns(daily_rets)
+
+
+def _compute_excess_metrics(
+    strategy_metrics: Optional[Dict[str, float]],
+    benchmark_metrics: Optional[Dict[str, float]],
+) -> Dict[str, float]:
+    """Compute strategy minus equal-weight buy-and-hold excess return/ratio deltas."""
+    if not strategy_metrics or not benchmark_metrics:
+        return {}
+    return {
+        "excess_cumulative_return": float(
+            strategy_metrics.get("cumulative_return", 0.0)
+            - benchmark_metrics.get("cumulative_return", 0.0)
+        ),
+        "excess_annualized_return": float(
+            strategy_metrics.get("annualized_return", 0.0)
+            - benchmark_metrics.get("annualized_return", 0.0)
+        ),
+        "excess_sharpe_ratio": float(
+            strategy_metrics.get("sharpe_ratio", 0.0)
+            - benchmark_metrics.get("sharpe_ratio", 0.0)
+        ),
+        "excess_composite_risk_adjusted": float(
+            strategy_metrics.get("composite_risk_adjusted", 0.0)
+            - benchmark_metrics.get("composite_risk_adjusted", 0.0)
+        ),
+    }
+
+
 def optimize_strategy_for_scope(
     *,
     strategy_name: str,
@@ -344,14 +409,30 @@ def optimize_strategy_for_scope(
             float(val_metrics.get(optimization_metric, 0.0)) if val_metrics else None
         )
 
+        # Equal-weight Buy-and-Hold benchmark over exact same tickers & dates
+        price_repo, _, _ = optimizer._get_repos()
+        val_benchmark = (
+            compute_equal_weight_benchmark(price_repo, tickers, val_start, val_end)
+            if price_repo is not None
+            else None
+        )
+        val_excess = _compute_excess_metrics(val_metrics, val_benchmark)
+
         # Optional locked holdout evaluation
         oos_metrics = None
         oos_score = None
+        oos_benchmark = None
+        oos_excess: Dict[str, float] = {}
         if oos_start and oos_end:
             oos_metrics = optimizer.evaluate_period(best_params, oos_start, oos_end)
             oos_score = (
                 float(oos_metrics.get(optimization_metric, 0.0)) if oos_metrics else None
             )
+            if price_repo is not None:
+                oos_benchmark = compute_equal_weight_benchmark(
+                    price_repo, tickers, oos_start, oos_end
+                )
+                oos_excess = _compute_excess_metrics(oos_metrics, oos_benchmark)
 
     summary = {
         "strategy_name": strategy_name,
@@ -361,11 +442,18 @@ def optimize_strategy_for_scope(
         "best_params": best_params,
         "train_score": train_score,
         "val_score": val_score,
+        "val_excess_ann_return": val_excess.get("excess_annualized_return"),
+        "val_excess_composite": val_excess.get("excess_composite_risk_adjusted"),
         "oos_score": oos_score,
+        "oos_excess_ann_return": oos_excess.get("excess_annualized_return"),
         "metrics": {
             "train": train_report.iloc[0].to_dict() if not train_report.empty else {},
             "validation": val_metrics or {},
+            "validation_benchmark": val_benchmark or {},
+            "validation_excess": val_excess,
             "oos": oos_metrics or {},
+            "oos_benchmark": oos_benchmark or {},
+            "oos_excess": oos_excess,
         },
         "status": "ok",
     }
@@ -504,6 +592,7 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
                     "tickers": len(tickers),
                     "train_score": res.get("train_score"),
                     "val_score": res.get("val_score"),
+                    "val_excess_ann": res.get("val_excess_ann_return"),
                     "oos_score": res.get("oos_score"),
                     "status": res.get("status"),
                 }

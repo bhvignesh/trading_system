@@ -1,0 +1,418 @@
+# trading_system/src/pipelines/daily_signals.py
+
+"""Daily EOD signal generation & fund allocation pipeline (Phases 3 & 4).
+
+Workflow:
+    1. Optionally run fast incremental price update (with auto split-healing).
+    2. Load universe tickers + sector / market-cap metadata from ``universe_membership``
+       (falling back to ``daily_prices`` if universe table is empty).
+    3. Apply optional 60-day median daily traded value liquidity filter.
+    4. Resolve hierarchical optimal parameters from ``strategy_params`` per ticker,
+       batching tickers that share identical parameters into one vectorized call.
+    5. Persist latest signals to SQLite ``signals`` table via idempotent upsert.
+    6. Optionally run ``SignalStrengthAllocator`` using validated strategy weights
+       and 20-day realized volatility to output an actionable BUY/SELL table.
+
+Usage examples:
+    uv run python -m src.pipelines.daily_signals --strategies sma_crossover rsi --allocate --capital 1000000
+    uv run python -m src.pipelines.daily_signals --update-prices --all-active --allocate --output-csv daily_orders.csv
+"""
+
+import argparse
+import json
+import logging
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+from sqlalchemy import text
+
+from src.allocator import AllocationConfig, SignalStrengthAllocator
+from src.collectors.price_collector import PriceCollector
+from src.collectors.universe_collector import UniverseCollector
+from src.config.logging_config import configure_logging
+from src.data import (
+    FundamentalsRepository,
+    PriceRepository,
+    QueryExecutor,
+    SignalRepository,
+    StrategyParamsRepository,
+    TTLCache,
+)
+from src.database.config import DatabaseConfig
+from src.database.engine import create_db_engine
+from src.optimizer.strategy_factory import instantiate_strategy
+from src.pipelines.optimize import FAST_STRATEGY_REGISTRY, resolve_scope_tickers
+
+logger = logging.getLogger(__name__)
+
+
+def filter_liquid_tickers(
+    price_repo: PriceRepository,
+    tickers: List[str],
+    min_median_turnover: float = 0.0,
+    lookback_days: int = 60,
+) -> List[str]:
+    """Keep tickers whose trailing median daily traded value (close * volume) meets threshold."""
+    if not tickers or min_median_turnover <= 0:
+        return list(tickers)
+
+    prices = price_repo.get_historical_prices(tickers, lookback=lookback_days)
+    if prices.empty or "close" not in prices.columns or "volume" not in prices.columns:
+        return []
+
+    df = prices.reset_index()
+    if "ticker" not in df.columns and len(tickers) == 1:
+        df["ticker"] = tickers[0]
+    df["turnover"] = df["close"] * df["volume"]
+    medians = (
+        df.sort_values(["ticker", "date"])
+        .groupby("ticker")["turnover"]
+        .apply(lambda s: s.tail(lookback_days).median())
+    )
+    liquid = [t for t in tickers if float(medians.get(t, 0.0)) >= min_median_turnover]
+    logger.info(
+        f"Liquidity filter (>= {min_median_turnover:,.0f}): kept {len(liquid)}/{len(tickers)} tickers"
+    )
+    return liquid
+
+
+def compute_trailing_volatility_and_close(
+    price_repo: PriceRepository,
+    tickers: List[str],
+    vol_window: int = 20,
+    annualization_factor: int = 252,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Compute trailing annualized volatility and latest closing price per ticker."""
+    if not tickers:
+        return {}, {}
+
+    prices = price_repo.get_historical_prices(tickers, lookback=vol_window + 5)
+    if prices.empty or "close" not in prices.columns:
+        return {}, {}
+
+    vols: Dict[str, float] = {}
+    closes: Dict[str, float] = {}
+
+    if isinstance(prices.index, pd.MultiIndex):
+        for tk, grp in prices.groupby(level=0):
+            s = grp["close"].dropna()
+            if s.empty:
+                continue
+            closes[str(tk)] = float(s.iloc[-1])
+            rets = s.pct_change().dropna().tail(vol_window)
+            if len(rets) >= 5:
+                vol = float(rets.std() * np.sqrt(annualization_factor))
+                if np.isfinite(vol) and vol > 0:
+                    vols[str(tk)] = vol
+    else:
+        s = prices["close"].dropna()
+        if not s.empty and len(tickers) == 1:
+            closes[tickers[0]] = float(s.iloc[-1])
+            rets = s.pct_change().dropna().tail(vol_window)
+            if len(rets) >= 5:
+                vol = float(rets.std() * np.sqrt(annualization_factor))
+                if np.isfinite(vol) and vol > 0:
+                    vols[tickers[0]] = vol
+
+    return vols, closes
+
+
+def _load_ticker_metadata(db_engine, tickers: List[str]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Map tickers to (market_cap_tier, sector/industry) from latest universe_membership."""
+    tiers: Dict[str, str] = {}
+    sectors: Dict[str, str] = {}
+    try:
+        uc = UniverseCollector(db_engine)
+        uni = uc.get_latest_universe()
+    except Exception:
+        return tiers, sectors
+
+    if uni.empty:
+        return tiers, sectors
+
+    by_ticker = uni.set_index("ticker")
+    by_base = uni.drop_duplicates(subset=["symbol"]).set_index("symbol")
+
+    for tk in tickers:
+        row = None
+        if tk in by_ticker.index:
+            row = by_ticker.loc[tk]
+        else:
+            base = tk.rsplit(".", 1)[0]
+            if base in by_base.index:
+                row = by_base.loc[base]
+        if row is not None:
+            if isinstance(row, pd.DataFrame):
+                row = row.iloc[0]
+            if pd.notna(row.get("market_cap_tier")):
+                tiers[tk] = str(row["market_cap_tier"])
+            if pd.notna(row.get("industry")):
+                sectors[tk] = str(row["industry"])
+    return tiers, sectors
+
+
+def _extract_latest_rows(raw_df: pd.DataFrame, strategy_name: str) -> pd.DataFrame:
+    """Extract the most recent signal row per ticker into a standardized flat DataFrame."""
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame()
+
+    df = raw_df.reset_index()
+    if "ticker" not in df.columns or "date" not in df.columns or "signal" not in df.columns:
+        return pd.DataFrame()
+
+    df["date"] = pd.to_datetime(df["date"])
+    latest = df.sort_values(["ticker", "date"]).groupby("ticker", as_index=False).tail(1)
+
+    if "signal_strength" not in latest.columns:
+        latest["signal_strength"] = latest["signal"].abs().astype(float)
+    if "position" not in latest.columns:
+        latest["position"] = latest["signal"]
+
+    cols = ["ticker", "date", "signal", "signal_strength", "position"]
+    if "close" in latest.columns:
+        cols.append("close")
+    out = latest[cols].copy()
+    out["strategy_name"] = strategy_name
+    return out
+
+
+def generate_daily_signals(
+    *,
+    db_config: DatabaseConfig,
+    strategy_names: List[str],
+    tickers: List[str],
+    lookback_days: int = 400,
+    min_median_turnover: float = 0.0,
+    persist_signals: bool = True,
+) -> Tuple[pd.DataFrame, Dict[str, float], Dict[str, str], Dict[str, float]]:
+    """Run strategies with resolved optimal params and persist latest signals to SQLite.
+
+    Returns:
+        (signals_df, strategy_quality_weights, sectors_map, closes_map)
+    """
+    engine = create_db_engine(db_config)
+    try:
+        cache = TTLCache(ttl_seconds=3600)
+        executor = QueryExecutor(engine)
+        price_repo = PriceRepository(executor, cache=cache)
+        fundamentals_repo = FundamentalsRepository(executor, cache=cache)
+        signal_repo = SignalRepository(executor)
+        params_repo = StrategyParamsRepository(engine)
+
+        liquid_tickers = filter_liquid_tickers(
+            price_repo, tickers, min_median_turnover=min_median_turnover
+        )
+        if not liquid_tickers:
+            return pd.DataFrame(), {}, {}, {}
+
+        tiers_map, sectors_map = _load_ticker_metadata(engine, liquid_tickers)
+        now = datetime.now()
+        from_date = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+        to_date = now.strftime("%Y-%m-%d")
+
+        # Pull validated quality weights per strategy from strategy_params (fallback 1.0)
+        active_params_df = params_repo.list_active_params()
+        strategy_weights: Dict[str, float] = {}
+        for s_name in strategy_names:
+            sub = (
+                active_params_df[active_params_df["strategy_name"] == s_name]
+                if not active_params_df.empty
+                else pd.DataFrame()
+            )
+            if not sub.empty and sub["val_score"].notna().any():
+                strategy_weights[s_name] = float(sub["val_score"].dropna().mean())
+            else:
+                strategy_weights[s_name] = 1.0
+
+        all_frames: List[pd.DataFrame] = []
+        closes_map: Dict[str, float] = {}
+
+        for s_name in strategy_names:
+            if s_name not in FAST_STRATEGY_REGISTRY:
+                logger.warning(f"Unknown strategy '{s_name}'; skipping")
+                continue
+
+            cls, _ = FAST_STRATEGY_REGISTRY[s_name].load()
+
+            # Group tickers that resolve to identical parameter dicts -> 1 batch call per group
+            param_groups: Dict[str, Tuple[Dict[str, Any], List[str]]] = {}
+            for tk in liquid_tickers:
+                resolved = (
+                    params_repo.resolve_params(
+                        s_name,
+                        ticker=tk,
+                        market_cap_tier=tiers_map.get(tk),
+                        sector=sectors_map.get(tk),
+                    )
+                    or {}
+                )
+                key = json.dumps(resolved, sort_keys=True, default=str)
+                if key not in param_groups:
+                    param_groups[key] = (resolved, [])
+                param_groups[key][1].append(tk)
+
+            strat_frames: List[pd.DataFrame] = []
+            for param_dict, group_tickers in param_groups.values():
+                try:
+                    strat = instantiate_strategy(
+                        cls,
+                        param_dict,
+                        db_config=db_config,
+                        price_repo=price_repo,
+                        fundamentals_repo=fundamentals_repo,
+                        signal_repo=signal_repo,
+                    )
+                    raw = strat.generate_signals(
+                        ticker=group_tickers,
+                        start_date=from_date,
+                        end_date=to_date,
+                        latest_only=False,
+                    )
+                    latest = _extract_latest_rows(raw, s_name)
+                    if not latest.empty:
+                        strat_frames.append(latest)
+                        if "close" in latest.columns:
+                            for _, r in latest.iterrows():
+                                if pd.notna(r["close"]):
+                                    closes_map[str(r["ticker"])] = float(r["close"])
+                except Exception as e:
+                    logger.error(
+                        f"Strategy {s_name} failed for batch of {len(group_tickers)} tickers: {e}"
+                    )
+
+            if strat_frames:
+                strat_df = pd.concat(strat_frames, ignore_index=True)
+                all_frames.append(strat_df)
+                if persist_signals:
+                    conf = max(0.0, float(strategy_weights.get(s_name, 1.0)))
+                    signal_repo.save_signals(
+                        strat_df[["ticker", "date", "signal", "signal_strength"]],
+                        strategy_name=s_name,
+                        confidence=conf,
+                    )
+
+        combined = pd.concat(all_frames, ignore_index=True) if all_frames else pd.DataFrame()
+        return combined, strategy_weights, sectors_map, closes_map
+    finally:
+        engine.dispose()
+
+
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate daily EOD Buy/Sell signals and optional fund allocation."
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        "--strategies",
+        nargs="+",
+        choices=sorted(FAST_STRATEGY_REGISTRY.keys()),
+        help="Registered fast strategies to run.",
+    )
+    group.add_argument(
+        "--all-active",
+        action="store_true",
+        help="Run all registered fast strategies that have active rows in strategy_params.",
+    )
+    parser.add_argument(
+        "--update-prices",
+        action="store_true",
+        help="Run incremental batched price update (with auto split-healing) before signals.",
+    )
+    parser.add_argument("--market-cap-tier", choices=["large_cap", "mid_cap", "small_cap"], default=None)
+    parser.add_argument("--max-tickers", type=int, default=None)
+    parser.add_argument("--min-median-turnover", type=float, default=0.0)
+    parser.add_argument("--allocate", action="store_true", help="Run SignalStrengthAllocator on today's signals.")
+    parser.add_argument("--capital", type=float, default=1_000_000.0)
+    parser.add_argument("--max-positions", type=int, default=20)
+    parser.add_argument("--max-position-weight", type=float, default=0.10)
+    parser.add_argument("--max-sector-weight", type=float, default=0.25)
+    parser.add_argument("--min-conviction", type=float, default=0.15)
+    parser.add_argument("--output-csv", type=Path, default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
+    configure_logging()
+    args = _parse_args(argv)
+    db_config = DatabaseConfig.default()
+
+    engine = create_db_engine(db_config)
+    try:
+        scope_type = "market_cap" if args.market_cap_tier else "global"
+        scope_value = args.market_cap_tier or "*"
+        tickers = resolve_scope_tickers(engine, scope_type, scope_value, max_tickers=args.max_tickers)
+
+        if args.all_active:
+            params_repo = StrategyParamsRepository(engine)
+            active_df = params_repo.list_active_params()
+            strategy_names = [
+                s for s in active_df["strategy_name"].unique().tolist()
+                if s in FAST_STRATEGY_REGISTRY
+            ] if not active_df.empty else []
+        else:
+            strategy_names = args.strategies
+
+        if args.update_prices and tickers:
+            pc = PriceCollector(engine)
+            pc.fetch_and_save_batch(tickers)
+    finally:
+        engine.dispose()
+
+    if not strategy_names or not tickers:
+        logger.warning("No strategies or tickers to run.")
+        return pd.DataFrame()
+
+    signals_df, strat_weights, sectors_map, closes_map = generate_daily_signals(
+        db_config=db_config,
+        strategy_names=strategy_names,
+        tickers=tickers,
+        min_median_turnover=args.min_median_turnover,
+        persist_signals=True,
+    )
+
+    if signals_df.empty:
+        logger.warning("No daily signals generated.")
+        return pd.DataFrame()
+
+    if args.allocate:
+        engine = create_db_engine(db_config)
+        try:
+            price_repo = PriceRepository(QueryExecutor(engine))
+            vols_map, latest_closes = compute_trailing_volatility_and_close(price_repo, tickers)
+            closes_map.update(latest_closes)
+        finally:
+            engine.dispose()
+
+        allocator = SignalStrengthAllocator(
+            AllocationConfig(
+                capital=args.capital,
+                max_positions=args.max_positions,
+                max_position_weight=args.max_position_weight,
+                max_sector_weight=args.max_sector_weight,
+                min_conviction=args.min_conviction,
+            )
+        )
+        output_df = allocator.allocate(
+            signals_df,
+            strategy_weights=strat_weights,
+            volatilities=vols_map,
+            sectors=sectors_map,
+            close_prices=closes_map,
+        )
+    else:
+        output_df = signals_df.sort_values(["ticker", "strategy_name"]).reset_index(drop=True)
+
+    if args.output_csv and not output_df.empty:
+        output_df.to_csv(args.output_csv, index=False)
+        logger.info(f"Saved daily output to {args.output_csv}")
+
+    if not output_df.empty:
+        logger.info("\n" + output_df.head(30).to_string(index=False))
+    return output_df
+
+
+if __name__ == "__main__":
+    main()

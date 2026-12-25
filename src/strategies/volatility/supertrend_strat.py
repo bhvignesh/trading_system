@@ -6,7 +6,8 @@ import logging
 from typing import Dict, Optional, Tuple, Union, List
 
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 
 
@@ -55,11 +56,19 @@ class SupertrendStrategy(BaseStrategy):
     The strategy supports both full backtesting (using a clear start_date and end_date)
     and latest signal forecasting (by setting latest_only=True).
     """
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         default_params = {'lookback': 10, 'multiplier': 3.0, 'long_only': True}
         if params:
             default_params.update(params)
-        super().__init__(db_config, default_params)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger = logging.getLogger(self.__class__.__name__)
         self.long_only = bool(self.params.get('long_only', True))
         # Initialize RiskManager with risk-related parameters from params (if provided)
@@ -102,34 +111,32 @@ class SupertrendStrategy(BaseStrategy):
                           raw signals with normalized strength, risk-managed positions,
                           trade returns, cumulative returns, and exit event annotations.
         """
-        # Retrieve historical OHLC data with a sufficient lookback period for indicator stability.
-        data = self._get_price_data(ticker, start_date, end_date, latest_only)
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
+        data = self._get_price_data(tickers_list, start_date, end_date, latest_only)
         if data.empty:
             self.logger.warning("No historical data found.")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
-        # Process the data per ticker.
-        if isinstance(ticker, list):
-            groups = []
-            # The data is assumed to be a multi-index DataFrame (ticker, date)
-            for t, group in data.groupby(level=0):
-                group = group.reset_index(level=0, drop=True).sort_index()
-                group = self._calculate_supertrend(group)
-                group = self._generate_trading_signals(group)
-                group = self._apply_risk_management(group, initial_position)
-                group['ticker'] = t
-                groups.append(group)
-            signals = pd.concat(groups).sort_index()
-            signals = signals.reset_index().set_index(['ticker', 'date']).sort_index()
-            if latest_only:
-                signals = signals.groupby('ticker', group_keys=False).tail(1)
-        else:
-            data = data.sort_index()
-            data = self._calculate_supertrend(data)
-            signals = self._generate_trading_signals(data)
-            signals = self._apply_risk_management(signals, initial_position)
-            if latest_only:
-                signals = signals.tail(1)
+        groups = []
+        keys = []
+        for t, group in data.groupby(level='ticker', sort=False):
+            group_dt = group.droplevel('ticker').sort_index()
+            group_dt = self._calculate_supertrend(group_dt)
+            group_dt = self._generate_trading_signals(group_dt)
+            group_dt = self._apply_risk_management(group_dt, initial_position)
+            groups.append(group_dt)
+            keys.append(t)
+
+        if not groups:
+            return pd.DataFrame(index=empty_index)
+
+        signals = pd.concat(groups, keys=keys, names=['ticker', 'date']).sort_index()
+        if latest_only:
+            signals = signals.groupby(level='ticker', group_keys=False).tail(1)
         return signals
 
     def _get_price_data(
@@ -158,7 +165,7 @@ class SupertrendStrategy(BaseStrategy):
         lookback = int(self.params['lookback'])
         min_records = max(lookback * 3, 252)  # Minimum records for indicator stability.
         try:
-            return self.get_historical_prices(
+            return self.price_repo.get_historical_prices(
                 tickers=ticker,
                 from_date=start_date,
                 to_date=end_date,

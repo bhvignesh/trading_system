@@ -1,6 +1,7 @@
 # trading_system/src/strategies/volatility/keltner_channel.py
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
 import pandas as pd
@@ -53,11 +54,19 @@ class KeltnerChannelStrategy(BaseStrategy):
             - slippage (float): Slippage percentage (default: 0.001).
             - transaction_cost (float): Transaction cost percentage (default: 0.001).
     """
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Keltner Channel Strategy with database configuration and parameters.
         """
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self._validate_params()
         self.risk_manager = self._init_risk_manager()
 
@@ -134,16 +143,20 @@ class KeltnerChannelStrategy(BaseStrategy):
         Raises:
             DataRetrievalError: If data retrieval or signal generation fails.
         """
-        self.logger.info(f"Processing ticker: {ticker} with parameters: {self.params}")
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
 
-        # Determine extra lookback period for stable indicator calculation.
+        self.logger.info(f"Processing ticker(s): {tickers_list} with parameters: {self.params}")
+
         max_lookback = max(self.params['kc_span'], self.params['atr_span'])
-        required_bars = max_lookback * 2  # Buffer period
+        required_bars = max_lookback * 2
 
         try:
-            data = self._fetch_data(ticker, start_date, end_date, required_bars, latest_only)
+            data = self._fetch_data(tickers_list, start_date, end_date, required_bars, latest_only)
             if data.empty:
-                return pd.DataFrame()
+                return pd.DataFrame(index=empty_index)
 
             # Compute technical indicators and raw signals in a vectorized manner.
             signals = self._calculate_components(data)
@@ -183,13 +196,13 @@ class KeltnerChannelStrategy(BaseStrategy):
             pd.DataFrame: DataFrame containing historical price data.
         """
         if latest_only:
-            return self.get_historical_prices(ticker, lookback=lookback)
+            return self.price_repo.get_historical_prices(ticker, lookback=lookback)
 
         if start_date and end_date:
             adjusted_start = (pd.to_datetime(start_date) - timedelta(days=lookback)).strftime('%Y-%m-%d')
-            return self.get_historical_prices(ticker, from_date=adjusted_start, to_date=end_date)
+            return self.price_repo.get_historical_prices(ticker, from_date=adjusted_start, to_date=end_date)
         
-        return self.get_historical_prices(ticker, lookback=lookback)
+        return self.price_repo.get_historical_prices(ticker, lookback=lookback)
 
     def _calculate_components(self, prices: pd.DataFrame) -> pd.DataFrame:
         """

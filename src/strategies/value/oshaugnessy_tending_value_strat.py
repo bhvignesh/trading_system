@@ -7,7 +7,9 @@ import numpy as np
 from datetime import timedelta
 from typing import Dict, Optional, Union, List
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class TrendingValueStrategy(BaseStrategy):
@@ -44,7 +46,14 @@ class TrendingValueStrategy(BaseStrategy):
     Default parameter values have been chosen to optimize for the Indian market (NSE and BSE).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Trending Value strategy.
         
@@ -60,7 +69,14 @@ class TrendingValueStrategy(BaseStrategy):
                 - momentum_12m_days: 365 (lookback period for 12-month momentum)
                 - min_market_cap: 100e6 (minimum market cap requirement)
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.params = params or {
             'w_pe': 1.0,
             'w_ps': 1.0,
@@ -107,8 +123,8 @@ class TrendingValueStrategy(BaseStrategy):
         """
         try:
             # Retrieve complete financial data (all available dates) for income statement and balance sheet.
-            income_df = self.get_financials(tickers, statement_type='income_statement', lookback=None)
-            balance_df = self.get_financials(tickers, statement_type='balance_sheet', lookback=None)
+            income_df = self.fundamentals_repo.get_financials(tickers, statement_type='income_statement', lookback=None)
+            balance_df = self.fundamentals_repo.get_financials(tickers, statement_type='balance_sheet', lookback=None)
 
             # Validate that both financial statements have been retrieved.
             if income_df.empty or balance_df.empty:
@@ -211,7 +227,7 @@ class TrendingValueStrategy(BaseStrategy):
         """
         # Ensure that 'date' and 'ticker' are explicit columns.
         for df in [income_stmt, balance_sheet]:
-            if not isinstance(df.index, pd.MultiIndex):
+            if 'ticker' not in df.columns or 'date' not in df.columns:
                 df.reset_index(inplace=True)
             # If missing, add a dummy ticker column.
             if 'ticker' not in df.columns or df['ticker'].isnull().all():
@@ -237,11 +253,9 @@ class TrendingValueStrategy(BaseStrategy):
                 self.logger.warning(f"Missing {col} in balance sheet.")
                 return pd.DataFrame()
 
-        # Rename the net income column for clarity.
-        income_stmt = income_stmt.rename(columns={net_inc_col: 'net_income'})
-
-        # Select only the required columns.
-        income_filtered = income_stmt[['ticker', 'date', 'net_income', 'total_revenue']]
+        # Select only required columns without duplicating an existing 'net_income' column.
+        income_filtered = income_stmt[['ticker', 'date', 'total_revenue']].copy()
+        income_filtered['net_income'] = income_stmt[net_inc_col].values
         balance_filtered = balance_sheet[['ticker', 'date', 'ordinary_shares_number', 'common_stock_equity']]
 
         # Perform an inner join on 'ticker' and 'date'.
@@ -268,7 +282,7 @@ class TrendingValueStrategy(BaseStrategy):
         # Determine the date range from the fundamental data.
         min_date = merged_data['date'].min().strftime('%Y-%m-%d')
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
-        price_df = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+        price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
         if price_df.empty:
             return pd.DataFrame()
         # Reset index so that 'ticker' and 'date' are explicit columns.
@@ -276,9 +290,9 @@ class TrendingValueStrategy(BaseStrategy):
         if 'ticker' not in price_df.columns:
             price_df['ticker'] = tickers if isinstance(tickers, str) else tickers[0]
         price_df['date'] = pd.to_datetime(price_df['date'])
-        # Sort both dataframes for merge_asof.
-        price_df = price_df.sort_values(['ticker', 'date'])
-        merged_data = merged_data.sort_values(['ticker', 'date'])
+        # Sort by date first as required by merge_asof(on='date', by='ticker').
+        price_df = price_df.sort_values(['date', 'ticker'])
+        merged_data = merged_data.sort_values(['date', 'ticker'])
         aligned = pd.merge_asof(
             merged_data,
             price_df[['ticker', 'date', 'close']],
@@ -315,7 +329,7 @@ class TrendingValueStrategy(BaseStrategy):
         extended_from_date = (min_date - pd.Timedelta(days=buffer_days)).strftime('%Y-%m-%d')
         extended_to_date = max_date.strftime('%Y-%m-%d')
 
-        ext_price_df = self.get_historical_prices(tickers, from_date=extended_from_date, to_date=extended_to_date)
+        ext_price_df = self.price_repo.get_historical_prices(tickers, from_date=extended_from_date, to_date=extended_to_date)
         if ext_price_df.empty:
             self.logger.warning("Extended price data retrieval failed for momentum calculation.")
             data['momentum'] = np.nan
@@ -324,15 +338,15 @@ class TrendingValueStrategy(BaseStrategy):
         if 'ticker' not in ext_price_df.columns:
             ext_price_df['ticker'] = tickers if isinstance(tickers, str) else tickers[0]
         ext_price_df['date'] = pd.to_datetime(ext_price_df['date'])
-        ext_price_df = ext_price_df.sort_values(['ticker', 'date'])
+        ext_price_df = ext_price_df.sort_values(['date', 'ticker'])
 
         # Create copies for calculating 6-month and 12-month target dates.
         df_mom = data.copy()
         df_mom['target_date_6'] = df_mom['date'] - pd.Timedelta(days=self.params['momentum_6m_days'])
         df_mom['target_date_12'] = df_mom['date'] - pd.Timedelta(days=self.params['momentum_12m_days'])
 
-        # Calculate price 6 months ago using merge_asof.
-        df_mom = df_mom.sort_values(['ticker', 'target_date_6'])
+        # Calculate price 6 months ago using merge_asof (use right-side 'close_6').
+        df_mom = df_mom.sort_values(['target_date_6', 'ticker'])
         mom6 = pd.merge_asof(
             df_mom,
             ext_price_df[['ticker', 'date', 'close']],
@@ -342,10 +356,10 @@ class TrendingValueStrategy(BaseStrategy):
             direction='backward',
             suffixes=('', '_6')
         )
-        mom6.rename(columns={'close': 'price_6'}, inplace=True)
+        df_mom['price_6'] = mom6['close_6'].values
 
-        # Calculate price 12 months ago.
-        df_mom = df_mom.sort_values(['ticker', 'target_date_12'])
+        # Calculate price 12 months ago (use right-side 'close_12').
+        df_mom = df_mom.sort_values(['target_date_12', 'ticker'])
         mom12 = pd.merge_asof(
             df_mom,
             ext_price_df[['ticker', 'date', 'close']],
@@ -355,11 +369,7 @@ class TrendingValueStrategy(BaseStrategy):
             direction='backward',
             suffixes=('', '_12')
         )
-        mom12.rename(columns={'close': 'price_12'}, inplace=True)
-
-        # Add the retrieved historical prices to the main dataframe.
-        df_mom['price_6'] = mom6['price_6'].values
-        df_mom['price_12'] = mom12['price_12'].values
+        df_mom['price_12'] = mom12['close_12'].values
 
         # Calculate 6-month and 12-month momentum returns.
         df_mom['momentum_6'] = np.where(df_mom['price_6'] > 0,

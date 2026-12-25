@@ -16,13 +16,24 @@ Filter out false signals that might occur due to gaps
 import pandas as pd
 import numpy as np
 import logging
-from typing import Dict, Optional, Union, List
-from scipy.stats import beta, kstest, norm
+from typing import Dict, Optional, Union, List, Tuple
+from scipy.stats import beta, kstest, norm, ksone
 import warnings
 
-from src.strategies.base_strat import BaseStrategy
+try:
+    from numpy.lib.stride_tricks import sliding_window_view
+    _HAS_SLIDING_WINDOW = True
+except ImportError:
+    sliding_window_view = None
+    _HAS_SLIDING_WINDOW = False
+
+from src.data import PriceRepository
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
+
+_SAFE_EPS = 1e-9
+
 
 class EnhancedMarketPressureStrategy(BaseStrategy):
     """
@@ -41,7 +52,13 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
     - Statistical significance testing to validate signals
     """
     
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Enhanced Market Pressure Analysis Strategy.
 
@@ -79,7 +96,9 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
         }
 
         params = params or default_params
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         
         # Initialize strategy parameters
         self.window = int(params.get('window', default_params['window']))
@@ -105,6 +124,24 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
             'transaction_cost_pct': params.get('transaction_cost_pct', 0.001),
         }
         self.risk_manager = RiskManager(**risk_params)
+
+    @staticmethod
+    def _rolling_mean(series: pd.Series, window: int, min_periods: Optional[int] = None) -> pd.Series:
+        """Attempt to compute rolling mean with Numba acceleration; fallback to default."""
+        rolling_kwargs = {'window': window, 'min_periods': min_periods}
+        try:
+            return series.rolling(engine='numba', **rolling_kwargs).mean()
+        except Exception:
+            return series.rolling(**rolling_kwargs).mean()
+
+    @staticmethod
+    def _rolling_std(series: pd.Series, window: int, min_periods: Optional[int] = None) -> pd.Series:
+        """Attempt to compute rolling std with Numba acceleration; fallback to default."""
+        rolling_kwargs = {'window': window, 'min_periods': min_periods}
+        try:
+            return series.rolling(engine='numba', **rolling_kwargs).std()
+        except Exception:
+            return series.rolling(**rolling_kwargs).std()
     
     def generate_signals(
         self,
@@ -127,86 +164,55 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: DataFrame containing signals and performance metrics.
         """
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
         try:
-            # Define lookback buffer to ensure we have enough data for the window
+            tickers_list = normalize_tickers(ticker)
+            if not tickers_list:
+                return pd.DataFrame(index=empty_index)
+
             lookback_buffer = 2 * self.window
-            
-            # Retrieve historical price data
             if start_date and end_date:
-                data = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
+                data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
             else:
-                data = self.get_historical_prices(ticker, lookback=lookback_buffer)
-                data = data.sort_index()
-            
-            # Process multiple tickers if provided
-            if isinstance(ticker, list):
-                signals_list = []
-                for t, group in data.groupby(level=0):
-                    if not self._validate_data(group, min_records=self.window):
-                        self.logger.warning(f"Insufficient data for {t}: required at least {self.window} records.")
-                        continue
-                    
-                    # Calculate signals for a single ticker
-                    sig = self._calculate_signals_single(group)
-                    
-                    # Apply risk management
-                    sig = self.risk_manager.apply(sig, initial_position)
-                    
-                    # Calculate performance metrics
-                    sig['daily_return'] = sig['close'].pct_change().fillna(0)
-                    sig['strategy_return'] = sig['daily_return'] * sig['position'].shift(1).fillna(0)
-                    
-                    # Rename risk-managed return columns for clarity
-                    sig.rename(columns={
+                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_buffer).sort_index()
+
+            if data.empty:
+                return pd.DataFrame(index=empty_index)
+
+            signals_list = []
+            processed_keys = []
+            for t, group_multi in data.groupby(level='ticker', sort=False):
+                group = group_multi.droplevel('ticker')
+                if not self._validate_data(group, min_records=self.window):
+                    self.logger.warning(f"Insufficient data for {t}: required at least {self.window} records.")
+                    continue
+
+                sig = self._calculate_signals_single(group)
+                sig = self.risk_manager.apply(sig, initial_position)
+                sig['daily_return'] = sig['close'].pct_change().fillna(0)
+                sig['strategy_return'] = sig['daily_return'] * sig['position'].shift(1).fillna(0)
+                sig.rename(
+                    columns={
                         'return': 'rm_strategy_return',
                         'cumulative_return': 'rm_cumulative_return',
-                        'exit_type': 'rm_action'
-                    }, inplace=True)
-                    
-                    # Add ticker column
-                    sig['ticker'] = t
-                    signals_list.append(sig)
-                
-                if not signals_list:
-                    return pd.DataFrame()
-                    
-                signals = pd.concat(signals_list)
-                
-                # If latest_only is True, take only the last row per ticker
-                if latest_only:
-                    signals = signals.groupby('ticker').tail(1)
-            else:
-                # Process single ticker
-                if not self._validate_data(data, min_records=self.window):
-                    self.logger.warning(f"Insufficient data for {ticker}: required at least {self.window} records.")
-                    return pd.DataFrame()
-                
-                # Calculate signals for the single ticker
-                signals = self._calculate_signals_single(data)
-                
-                # Apply risk management
-                signals = self.risk_manager.apply(signals, initial_position)
-                
-                # Calculate performance metrics
-                signals['daily_return'] = signals['close'].pct_change().fillna(0)
-                signals['strategy_return'] = signals['daily_return'] * signals['position'].shift(1).fillna(0)
-                
-                # Rename risk-managed return columns
-                signals.rename(columns={
-                    'return': 'rm_strategy_return',
-                    'cumulative_return': 'rm_cumulative_return',
-                    'exit_type': 'rm_action'
-                }, inplace=True)
-                
-                # Return only the latest signal if requested
-                if latest_only:
-                    signals = signals.iloc[[-1]].copy()
-            
+                        'exit_type': 'rm_action',
+                    },
+                    inplace=True,
+                )
+                signals_list.append(sig)
+                processed_keys.append(t)
+
+            if not signals_list:
+                return pd.DataFrame(index=empty_index)
+
+            signals = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            if latest_only:
+                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
             return signals
-            
+
         except Exception as e:
             self.logger.error(f"Error generating signals for {ticker}: {str(e)}")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
     
     def _calculate_signals_single(self, data: pd.DataFrame) -> pd.DataFrame:
         """
@@ -218,107 +224,85 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
         3. Computes buying and selling pressure metrics
         4. Detects divergences between price trends and pressure trends
         5. Generates trading signals based on pressure and divergences
-        
-        Args:
-            data (pd.DataFrame): Historical price data for a single ticker with OHLCV columns.
-            
-        Returns:
-            pd.DataFrame: DataFrame with calculated signals and metrics.
         """
-        # Ensure data is sorted by date
-        data = data.sort_index()
-        df = data.copy()
+        df = data.sort_index().copy()
+        window = self.window
+        if df.empty:
+            return df
         
-        # Calculate normalized position: (close - low) / (high - low)
-        df['range'] = df['high'] - df['low']
-        df['norm_pos'] = np.where(
-            df['range'] > 0,
-            (df['close'] - df['low']) / df['range'],
-            0.5  # Default to middle when range is zero
-        )
+        high = df['high'].to_numpy(copy=False)
+        low = df['low'].to_numpy(copy=False)
+        close = df['close'].to_numpy(copy=False)
+        price_range = high - low
+        df['range'] = price_range
+        norm_pos = np.full_like(price_range, 0.5, dtype=np.float64)
+        valid_range = price_range > 0
+        norm_pos[valid_range] = (close[valid_range] - low[valid_range]) / price_range[valid_range]
+        df['norm_pos'] = np.clip(norm_pos, 0.0, 1.0)
         
-        # Calculate volatility metrics
-        df['volatility'] = df['range'].rolling(window=self.window).std().fillna(0)
-        df['vol_ratio'] = df['volatility'] / df['volatility'].rolling(window=self.window).mean().replace(0, 1e-9).fillna(1)
-        
-        # Volatility-adjusted position
+        volatility = self._rolling_std(df['range'], window=window, min_periods=window).fillna(0.0)
+        df['volatility'] = volatility
+        vol_mean = self._rolling_mean(volatility, window=window, min_periods=window)
+        vol_mean = vol_mean.where(vol_mean.abs() > _SAFE_EPS, 1.0)
+        df['vol_ratio'] = (df['volatility'] / vol_mean).replace([np.inf, -np.inf], 0.0).fillna(0.0)
         df['vap'] = df['norm_pos'] * (1 + df['vol_ratio'])
         
-        # Z-score normalization of position
-        df['z_pos'] = (df['norm_pos'] - df['norm_pos'].rolling(window=self.window).mean()) / \
-                      df['norm_pos'].rolling(window=self.window).std().replace(0, 1e-9).fillna(1)
+        norm_mean = self._rolling_mean(df['norm_pos'], window=window, min_periods=window)
+        norm_std = self._rolling_std(df['norm_pos'], window=window, min_periods=window)
+        safe_norm_std = norm_std.where(norm_std.abs() > _SAFE_EPS, 1.0)
+        df['z_pos'] = ((df['norm_pos'] - norm_mean) / safe_norm_std).replace([np.inf, -np.inf], 0.0).fillna(0.0)
         
-        # Initialize columns for pressure metrics
         df['buying_pressure'] = np.nan
         df['selling_pressure'] = np.nan
         df['market_pressure'] = np.nan
         df['pressure_significance'] = np.nan
         
-        # Process data using vectorized operations where possible
-        buying_pressure = []
-        selling_pressure = []
-        market_pressure = []
-        pressure_significance = []
+        norm_positions = df['norm_pos'].to_numpy(dtype=np.float64, copy=False)
+        volumes = None
+        if self.volume_weighted and 'volume' in df.columns:
+            volumes = df['volume'].to_numpy(dtype=np.float64, copy=False)
+            volumes = np.nan_to_num(volumes, nan=0.0, posinf=0.0, neginf=0.0)
         
-        # Suppress warnings from scipy during distribution fitting
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            
-            # Process each window
-            for i in range(self.window, len(df)):
-                window_data = df.iloc[i-self.window:i]
-                positions = window_data['norm_pos'].values
-                
-                # Weight by volume if specified
-                weights = None
-                if self.volume_weighted and 'volume' in window_data.columns:
-                    weights = window_data['volume'].values
-                    if np.sum(weights) > 0:
-                        weights = weights / np.sum(weights)
-                    else:
-                        weights = None
-                
-                # Fit distribution and calculate pressure
-                try:
-                    if self.use_multiple_dists:
-                        result = self._fit_multiple_distributions(positions, weights)
-                        if result:
-                            buy_p, sell_p, pressure, sig = result
-                        else:
-                            buy_p, sell_p, pressure, sig = self._fit_beta_pressure(positions, weights)
-                    else:
-                        buy_p, sell_p, pressure, sig = self._fit_beta_pressure(positions, weights)
-                        
-                    buying_pressure.append(buy_p)
-                    selling_pressure.append(sell_p)
-                    market_pressure.append(pressure)
-                    pressure_significance.append(sig)
-                except:
-                    # Default values if fitting fails
-                    buying_pressure.append(np.nan)
-                    selling_pressure.append(np.nan)
-                    market_pressure.append(np.nan)
-                    pressure_significance.append(np.nan)
+        vectorized_success = False
+        if _HAS_SLIDING_WINDOW and len(df) > window:
+            try:
+                buy_arr, sell_arr, market_arr, sig_arr = self._compute_pressure_metrics_vectorized(
+                    norm_positions,
+                    volumes
+                )
+                idx_slice = df.index[window:]
+                df.loc[idx_slice, 'buying_pressure'] = buy_arr
+                df.loc[idx_slice, 'selling_pressure'] = sell_arr
+                df.loc[idx_slice, 'market_pressure'] = market_arr
+                df.loc[idx_slice, 'pressure_significance'] = sig_arr
+                vectorized_success = True
+            except Exception as err:
+                self.logger.debug(f"Vectorized pressure computation failed, falling back to loop: {err}")
         
-            # Add calculated metrics to dataframe
-            if len(buying_pressure) > 0:
-                df.loc[df.index[self.window:], 'buying_pressure'] = buying_pressure
-                df.loc[df.index[self.window:], 'selling_pressure'] = selling_pressure
-                df.loc[df.index[self.window:], 'market_pressure'] = market_pressure
-                df.loc[df.index[self.window:], 'pressure_significance'] = pressure_significance
+        if not vectorized_success:
+            self._calculate_pressure_fallback(
+                df,
+                norm_positions,
+                volumes
+            )
         
-        # Calculate trends for divergence detection
         df['price_trend'] = df['close'].pct_change(5).rolling(window=self.price_trend).mean().fillna(0)
         df['pressure_trend'] = df['market_pressure'].diff(5).rolling(window=self.pressure_trend).mean().fillna(0)
         
-        # Detect divergences
         df['divergence'] = 0
-        bull_div = (df['price_trend'] < (-1* self.bull_div_threshold)) & (df['pressure_trend'] > self.bull_div_threshold) & (df['pressure_significance'] > self.confidence_threshold * 0.8)
-        bear_div = (df['price_trend'] > self.bear_div_threshold) & (df['pressure_trend'] < (-1*self.bear_div_threshold)) & (df['pressure_significance'] > self.confidence_threshold * 0.8)
+        bull_div = (
+            (df['price_trend'] < (-1 * self.bull_div_threshold)) &
+            (df['pressure_trend'] > self.bull_div_threshold) &
+            (df['pressure_significance'] > self.confidence_threshold * 0.8)
+        )
+        bear_div = (
+            (df['price_trend'] > self.bear_div_threshold) &
+            (df['pressure_trend'] < (-1 * self.bear_div_threshold)) &
+            (df['pressure_significance'] > self.confidence_threshold * 0.8)
+        )
         df.loc[bull_div, 'divergence'] = 1
         df.loc[bear_div, 'divergence'] = -1
         
-        # Generate trading signals based on pressure and divergences
         df['signal'] = 0
         buy_conditions = (
             (df['market_pressure'] > self.pressure_threshold) & 
@@ -338,171 +322,269 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
             (df['pressure_significance'] > self.confidence_threshold * 0.9)
         )
         
-        # Set signals
         df.loc[buy_conditions, 'signal'] = 1
         df.loc[sell_conditions, 'signal'] = -1
         
-        # If long_only, convert sell signals to exit signals
         if self.long_only:
             df.loc[df['signal'] == -1, 'signal'] = 0
         
-        # Set signal strength based on pressure and significance
         df['signal_strength'] = 0.0
-        df.loc[buy_conditions | sell_conditions, 'signal_strength'] = (
-            df.loc[buy_conditions | sell_conditions, 'pressure_significance'] * 
-            df.loc[buy_conditions | sell_conditions, 'market_pressure'].abs()
+        signal_mask = buy_conditions | sell_conditions
+        df.loc[signal_mask, 'signal_strength'] = (
+            df.loc[signal_mask, 'pressure_significance'] * 
+            df.loc[signal_mask, 'market_pressure'].abs()
         )
         
-        # Return the needed columns
         return df[['open', 'close', 'high', 'low', 'norm_pos', 'market_pressure', 
                    'pressure_significance', 'divergence', 'signal', 'signal_strength']]
+
+    def _compute_pressure_metrics_vectorized(
+        self,
+        norm_positions: np.ndarray,
+        volumes: Optional[np.ndarray]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Compute buying/selling pressure and significance for each rolling window using vectorized operations.
+        """
+        window = self.window
+        n = norm_positions.shape[0]
+        if n <= window:
+            return (
+                np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64)
+            )
+        
+        if not _HAS_SLIDING_WINDOW:
+            raise RuntimeError("NumPy sliding_window_view is unavailable.")
+        
+        position_windows = sliding_window_view(norm_positions, window)
+        if position_windows.shape[0] == 0:
+            return (
+                np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                np.empty(0, dtype=np.float64)
+            )
+        
+        # Drop the final window to match legacy behavior (len - window results)
+        position_windows = position_windows[:-1]
+        beta_positions = np.clip(position_windows, 1e-6, 1 - 1e-6)
+        
+        if volumes is not None:
+            volume_windows = sliding_window_view(volumes, window)[:-1]
+            weight_sums = volume_windows.sum(axis=1, keepdims=True)
+            normalized_weights = np.divide(
+                volume_windows,
+                weight_sums,
+                out=np.full_like(volume_windows, 1.0 / window, dtype=np.float64),
+                where=weight_sums > 0
+            )
+        else:
+            normalized_weights = np.full_like(beta_positions, 1.0 / window, dtype=np.float64)
+        
+        if volumes is None:
+            means = beta_positions.mean(axis=1)
+            centered = beta_positions - means[:, None]
+            variances = np.mean(centered * centered, axis=1)
+        else:
+            means = np.sum(normalized_weights * beta_positions, axis=1)
+            centered = beta_positions - means[:, None]
+            variances = np.sum(normalized_weights * centered * centered, axis=1)
+        
+        variances = np.maximum(variances, 1e-9)
+        factor = (means * (1 - means)) / variances
+        valid_mask = factor > 1.0 + 1e-9
+        
+        alpha = np.empty_like(means)
+        beta_param = np.empty_like(means)
+        alpha[valid_mask] = means[valid_mask] * (factor[valid_mask] - 1)
+        beta_param[valid_mask] = (1 - means[valid_mask]) * (factor[valid_mask] - 1)
+        alpha[valid_mask] = np.maximum(alpha[valid_mask], 0.01)
+        beta_param[valid_mask] = np.maximum(beta_param[valid_mask], 0.01)
+        
+        selling = np.empty_like(means)
+        buying = np.empty_like(means)
+        market = np.empty_like(means)
+        
+        # Fallback for invalid beta parameters
+        fallback_mask = ~valid_mask
+        selling[fallback_mask] = 1 - means[fallback_mask]
+        buying[fallback_mask] = means[fallback_mask]
+        market[fallback_mask] = buying[fallback_mask] - selling[fallback_mask]
+        
+        if valid_mask.any():
+            selling_valid = beta.cdf(0.5, alpha[valid_mask], beta_param[valid_mask])
+            buying_valid = 1.0 - selling_valid
+            selling[valid_mask] = selling_valid
+            buying[valid_mask] = buying_valid
+            market[valid_mask] = buying_valid - selling_valid
+        
+        significance = self._ks_significance(position_windows)
+        
+        return buying, selling, market, significance
+
+    def _ks_significance(self, windows: np.ndarray) -> np.ndarray:
+        """
+        Calculate KS-test based significance against Uniform[0,1] for each window using vectorized operations.
+        """
+        num_windows, window = windows.shape
+        if window < 2 or num_windows == 0:
+            return np.zeros(num_windows, dtype=np.float64)
+        
+        clipped = np.clip(windows, 0.0, 1.0)
+        sorted_vals = np.sort(clipped, axis=1)
+        idx = np.arange(1, window + 1, dtype=np.float64)
+        
+        d_plus = idx / window - sorted_vals
+        d_minus = sorted_vals - (idx - 1) / window
+        d_stat = np.maximum(d_plus.max(axis=1), d_minus.max(axis=1))
+        
+        try:
+            p_values = ksone.sf(d_stat, window)
+        except Exception:
+            # Fallback to scalar kstest loop if ksone is unavailable
+            p_values = np.empty(num_windows, dtype=np.float64)
+            for i in range(num_windows):
+                _, p_value = kstest(sorted_vals[i], 'uniform')
+                p_values[i] = p_value
+        
+        p_values = np.clip(p_values, 0.0, 1.0)
+        return 1.0 - p_values
+    
+    def _calculate_pressure_fallback(
+        self,
+        df: pd.DataFrame,
+        norm_positions: np.ndarray,
+        volumes: Optional[np.ndarray]
+    ) -> None:
+        """
+        Fallback loop-based computation when the vectorized path is unavailable.
+        """
+        buying_pressure = []
+        selling_pressure = []
+        market_pressure = []
+        pressure_significance = []
+        
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for i in range(self.window, len(df)):
+                start = i - self.window
+                end = i
+                window_positions = norm_positions[start:end]
+                
+                weights = None
+                if volumes is not None:
+                    window_weights = volumes[start:end]
+                    weight_sum = np.sum(window_weights)
+                    if weight_sum > 0:
+                        weights = window_weights / weight_sum
+                
+                try:
+                    buy_p, sell_p, pressure, sig = self._fit_beta_pressure(window_positions, weights)
+                except Exception:
+                    buy_p = sell_p = pressure = sig = np.nan
+                
+                buying_pressure.append(buy_p)
+                selling_pressure.append(sell_p)
+                market_pressure.append(pressure)
+                pressure_significance.append(sig)
+        
+        if buying_pressure:
+            idx_slice = df.index[self.window:]
+            df.loc[idx_slice, 'buying_pressure'] = buying_pressure
+            df.loc[idx_slice, 'selling_pressure'] = selling_pressure
+            df.loc[idx_slice, 'market_pressure'] = market_pressure
+            df.loc[idx_slice, 'pressure_significance'] = pressure_significance
 
     def _fit_beta_pressure(self, positions, weights=None):
         """
         Fit a Beta distribution to positions and calculate pressure metrics.
         The significance test is now against a Uniform[0,1] distribution
         to determine if the observed positions are non-random.
-
-        Args:
-            positions (np.array): Normalized positions in [0,1] range.
-            weights (np.array, optional): Weights for each position.
-
-        Returns:
-            tuple: (buying_pressure, selling_pressure, market_pressure, significance)
         """
-        # Clip values to ensure they're in the (0,1) range for beta distribution
-        # and also for the KS test against 'uniform' which expects values in [0,1]
-        # Using a slightly wider clip for KS test against uniform, as it can handle 0 and 1.
-        beta_positions = np.clip(positions, 1e-6, 1 - 1e-6) # For beta fitting
-        ks_positions = np.clip(positions, 0, 1) # For KS test against uniform
+        beta_positions = np.clip(positions, 1e-6, 1 - 1e-6)
+        ks_positions = np.clip(positions, 0, 1)
 
-        # Default equal weights if none provided
-        if weights is None or len(positions) == 0: # Added check for empty positions
+        if weights is None or len(positions) == 0:
             if len(positions) == 0:
-                # If no positions, cannot fit, return neutral and no significance
                 return 0.5, 0.5, 0.0, 0.0
             weights = np.ones_like(beta_positions) / len(beta_positions)
-        elif np.sum(weights) == 0: # Handle case where sum of weights is zero
+        elif np.sum(weights) == 0:
             weights = np.ones_like(beta_positions) / len(beta_positions)
 
-
-        # Method of moments with weights for Beta distribution fitting
-        # Using beta_positions for fitting the Beta distribution
         mean = np.sum(weights * beta_positions)
         var = np.sum(weights * (beta_positions - mean)**2)
-
-        # Safeguard against zero variance
         var = max(var, 1e-9)
 
-        # Compute alpha and beta parameters for the Beta distribution
-        # (mean * (1-mean) / var) must be > 1 for alpha and beta to be positive
-        # Add a small epsilon if it's too close to 1 or less.
         factor = (mean * (1 - mean) / var)
         if factor <= 1:
-            # This can happen with very low variance or mean near 0 or 1
-            # Fallback to a weakly informative prior or simpler pressure calc
-            # For now, let's calculate pressure based on mean if Beta params are tricky
-            simple_buying_pressure = mean # If mean is high, buying pressure is high
+            simple_buying_pressure = mean
             simple_selling_pressure = 1 - mean
             simple_market_pressure = simple_buying_pressure - simple_selling_pressure
             
-            # Significance calculation can still proceed with ks_positions
             try:
-                # Test if ks_positions deviate significantly from a Uniform[0,1] distribution
-                # A Uniform[0,1] distribution is equivalent to a Beta(1,1) distribution
-                # For scipy.stats.kstest, the 'uniform' distribution is defined on [0,1] by default
                 _stat, p_value = kstest(ks_positions, 'uniform')
-                significance = 1 - p_value  # High significance if p_value is low (i.e., not uniform)
+                significance = 1 - p_value
             except Exception:
-                # Fallback significance based on standard deviation
-                # 0.288675 is approx. sqrt(1/12), the std of Uniform[0,1]
                 if len(ks_positions) > 1:
                     std_dev_positions = np.std(ks_positions)
                     significance = 1 - np.min([1.0, std_dev_positions / 0.288675])
                 else:
-                    significance = 0.0 # Not enough data for std dev
+                    significance = 0.0
             return simple_buying_pressure, simple_selling_pressure, simple_market_pressure, significance
 
         alpha = mean * (factor - 1)
         beta_param = (1 - mean) * (factor - 1)
-
-        # Ensure parameters are positive
         alpha = max(alpha, 0.01)
         beta_param = max(beta_param, 0.01)
 
-        # Calculate pressure metrics using the fitted Beta distribution
         buying_pressure = 1 - beta.cdf(0.5, alpha, beta_param)
         selling_pressure = beta.cdf(0.5, alpha, beta_param)
         market_pressure = buying_pressure - selling_pressure
 
-        # Calculate statistical significance by testing against a Uniform distribution
         try:
-            # Test if ks_positions deviate significantly from a Uniform[0,1] distribution
-            # A Uniform[0,1] distribution is equivalent to a Beta(1,1) distribution
-            # For scipy.stats.kstest, the 'uniform' distribution is defined on [0,1] by default
             _stat, p_value = kstest(ks_positions, 'uniform')
-            significance = 1 - p_value  # High significance if p_value is low (i.e., not uniform)
-        except Exception: # Catch more generic exceptions from kstest
-            # Fallback significance based on standard deviation
-            # 0.288675 is approx. sqrt(1/12), the std of Uniform[0,1]
+            significance = 1 - p_value
+        except Exception:
             if len(ks_positions) > 1:
                 std_dev_positions = np.std(ks_positions)
-                # Ensure std_dev_positions is not zero to avoid division by zero if 0.288675 is also zero (highly unlikely)
-                # or if std_dev_positions is extremely small leading to large ratio
                 significance = 1 - np.min([1.0, std_dev_positions / 0.288675 if 0.288675 > 1e-9 else 1.0])
             else:
-                significance = 0.0 # Not enough data for std dev
+                significance = 0.0
 
         return buying_pressure, selling_pressure, market_pressure, significance
     
     def _fit_multiple_distributions(self, positions, weights=None):
         """
         Fit multiple distributions and select the best one based on fit quality.
-        
-        This method tries both Beta distribution and transformed Normal distribution,
-        then selects the one that provides the better statistical fit to the data.
-        
-        Args:
-            positions (np.array): Normalized positions in [0,1] range.
-            weights (np.array, optional): Weights for each position.
-            
-        Returns:
-            tuple: (buying_pressure, selling_pressure, market_pressure, significance)
-                  or None if fitting fails
         """
         try:
-            # Fit Beta distribution
             beta_result = self._fit_beta_pressure(positions, weights)
             
-            # Fit transformed Normal distribution (logit transformation)
             transformed = -np.log(1/np.clip(positions, 1e-6, 1-1e-6) - 1)
             
-            # Default equal weights if none provided
             if weights is None:
                 weights = np.ones_like(positions) / len(positions)
             
-            # Fit normal to transformed data
             mean = np.sum(weights * transformed)
             var = np.sum(weights * (transformed - mean)**2)
             std = np.sqrt(max(var, 1e-9))
             
-            # Calculate pressure in transformed space
-            # 0.5 in [0,1] space maps to 0 in transformed space
             norm_buying_pressure = 1 - norm.cdf(0, mean, std)
             norm_selling_pressure = norm.cdf(0, mean, std)
             norm_market_pressure = norm_buying_pressure - norm_selling_pressure
             
-            # Calculate significance
             try:
                 ks_stat, p_value = kstest(transformed, 'norm', args=(mean, std))
                 norm_significance = 1 - p_value
-            except:
+            except Exception:
                 norm_significance = 0.5
             
-            # Select the distribution with better fit (higher significance)
             if norm_significance > beta_result[3]:
                 return norm_buying_pressure, norm_selling_pressure, norm_market_pressure, norm_significance
             else:
                 return beta_result
-        except:
+        except Exception:
             return None

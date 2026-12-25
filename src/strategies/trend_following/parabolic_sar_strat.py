@@ -3,10 +3,11 @@
 import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
-from src.strategies.base_strat import BaseStrategy
+from src.data import PriceRepository
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
-
+import numba
 
 class ParabolicSARStrategy(BaseStrategy):
     """
@@ -59,7 +60,13 @@ class ParabolicSARStrategy(BaseStrategy):
             - And columns added by RiskManager: 'position', 'return', 'cumulative_return', 'exit_type'.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Parabolic SAR strategy.
         
@@ -87,7 +94,9 @@ class ParabolicSARStrategy(BaseStrategy):
         if params:
             current_params.update(params)
         
-        super().__init__(db_config, current_params)
+        super().__init__(db_config=db_config, params=current_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         # Minimum data length required for calculations (primarily driven by ATR period)
         self.min_data_len = max(2, self.params.get('atr_period', 14))
@@ -118,74 +127,45 @@ class ParabolicSARStrategy(BaseStrategy):
                           For multiple tickers, includes a 'ticker' column.
                           Index is DatetimeIndex ('date').
         """
-        lookback = None
-        if not (start_date or end_date): # If no date range, use lookback
-            lookback = max(252, self.min_data_len + 50) # Ensure enough data plus buffer
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
 
-        price_data = self.get_historical_prices(
-            ticker,
+        lookback = None
+        if not (start_date or end_date):
+            lookback = max(252, self.min_data_len + 50)
+
+        price_data = self.price_repo.get_historical_prices(
+            tickers_list,
             lookback=lookback,
             from_date=start_date,
-            to_date=end_date
+            to_date=end_date,
         )
-
         if price_data.empty:
             self.logger.warning("No price data retrieved for Parabolic SAR. Returning empty DataFrame.")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
-        # --- SINGLE TICKER PROCESSING ---
-        if isinstance(ticker, str):
-            if not self._validate_data(price_data, min_records=self.min_data_len):
-                self.logger.warning(f"Insufficient data for ticker {ticker} (need {self.min_data_len} records).")
-                return pd.DataFrame()
-            result_df = self._process_single_ticker(price_data.copy(), initial_position) # Pass copy
+        all_results_list = []
+        processed_keys = []
+        for ticker_name, group_df in price_data.groupby(level='ticker', sort=False):
+            group_dt = group_df.droplevel('ticker')
+            if not self._validate_data(group_dt, min_records=self.min_data_len):
+                self.logger.warning(f"Insufficient data for ticker {ticker_name} (need {self.min_data_len} records). Skipping.")
+                continue
 
-        # --- MULTI-TICKER PROCESSING ---
-        else:
-            all_results_list = []
-            if not isinstance(price_data.index, pd.MultiIndex):
-                self.logger.error("Price data for multiple ticker is not MultiIndexed as expected. Ticker: %s", ticker)
-                return pd.DataFrame()
+            processed_df = self._process_single_ticker(group_dt.copy(), initial_position)
+            if not processed_df.empty:
+                all_results_list.append(processed_df)
+                processed_keys.append(ticker_name)
 
-            for ticker_name, group_df in price_data.groupby(level=0): # Group by first level (ticker)
-                # group_df has DatetimeIndex, name of group_df is ticker_name
-                group_df = group_df.droplevel(0) if isinstance(group_df.index, pd.MultiIndex) else group_df # Ensure simple DatetimeIndex
+        if not all_results_list:
+            self.logger.warning("No signals generated for any ticker.")
+            return pd.DataFrame(index=empty_index)
 
-                if not self._validate_data(group_df, min_records=self.min_data_len):
-                    self.logger.warning(f"Insufficient data for ticker {ticker_name} (need {self.min_data_len} records). Skipping.")
-                    continue
-                
-                processed_df = self._process_single_ticker(group_df.copy(), initial_position) # Pass copy
-                
-                if not processed_df.empty:
-                    processed_df['ticker'] = ticker_name # Add ticker column
-                    all_results_list.append(processed_df)
-            
-            if not all_results_list:
-                self.logger.warning("No signals generated for any ticker.")
-                return pd.DataFrame()
-
-            result_df = pd.concat(all_results_list)
-            result_df.index.name = 'date' # Ensure index is named 'date'
-            
-            result_df = result_df.reset_index().set_index(['ticker', 'date']).sort_index()
-            
-            # Sort by ticker first, then date, for consistent output order, though optimizer re-groups
-            if 'ticker' in result_df.columns:
-                 result_df = result_df.sort_values(by=['ticker', 'date'])
-            else: # Should not happen if multiple tickers were processed
-                 result_df = result_df.sort_index()
-
-
-        # --- HANDLE LATEST_ONLY ---
+        result_df = pd.concat(all_results_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
         if latest_only:
-            if result_df.empty:
-                return result_df # Return empty if no results
-            if isinstance(ticker, str): # Single ticker input
-                result_df = result_df.iloc[[-1]]
-            else: # List of tickers input, result_df has 'ticker' column
-                result_df = result_df.groupby('ticker', group_keys=False).tail(1)
-        
+            result_df = result_df.groupby(level='ticker', group_keys=False).tail(1)
         return result_df
 
 
@@ -284,12 +264,15 @@ class ParabolicSARStrategy(BaseStrategy):
         return result_with_rm
 
 
-    def _calculate_psar(self,
-                        high: np.ndarray,
-                        low: np.ndarray,
-                        initial_af: float = 0.02,
-                        max_af: float = 0.2,
-                        af_step: float = 0.02) -> tuple[np.ndarray, np.ndarray]:
+    @staticmethod
+    @numba.jit(nopython=True)
+    def _calculate_psar(
+        high: np.ndarray,
+        low: np.ndarray,
+        initial_af: float = 0.02,
+        max_af: float = 0.2,
+        af_step: float = 0.02
+    ) -> tuple[np.ndarray, np.ndarray]:
         """
         Calculate Parabolic SAR values and trend.
 
@@ -305,7 +288,7 @@ class ParabolicSARStrategy(BaseStrategy):
         """
         length = len(high)
         if length == 0:
-            return np.array([]), np.array([])
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
         
         sar = np.zeros(length)
         trend = np.zeros(length)  # 1 for uptrend, -1 for downtrend
@@ -377,6 +360,32 @@ class ParabolicSARStrategy(BaseStrategy):
         
         return sar, trend
 
+    @staticmethod
+    @numba.jit(nopython=True)
+    def _calculate_atr_numba(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: int) -> np.ndarray:
+        """
+        Numba-optimized ATR calculation.
+        """
+        length = len(high)
+        atr = np.full(length, np.nan)
+        true_range = np.full(length, np.nan)
+
+        for i in range(1, length):
+            tr1 = high[i] - low[i]
+            tr2 = abs(high[i] - close[i-1])
+            tr3 = abs(low[i] - close[i-1])
+            true_range[i] = max(tr1, tr2, tr3)
+
+        # Wilder's EMA for ATR
+        alpha = 1.0 / period
+        for i in range(period, length):
+            if i == period:
+                atr[i] = np.mean(true_range[1:i+1])  # Initial SMA
+            else:
+                atr[i] = alpha * true_range[i] + (1 - alpha) * atr[i-1]
+
+        return atr
+
     def _calculate_atr(self, price_data: pd.DataFrame, period: int = 14) -> pd.Series:
         """
         Calculate Average True Range (ATR).
@@ -392,20 +401,10 @@ class ParabolicSARStrategy(BaseStrategy):
             self.logger.error("Missing HLC columns for ATR calculation.")
             return pd.Series(np.nan, index=price_data.index)
             
-        high_s = price_data['high']
-        low_s = price_data['low']
-        close_s = price_data['close']
+        high = price_data['high'].values
+        low = price_data['low'].values
+        close = price_data['close'].values
         
-        prev_close = close_s.shift(1)
+        atr_values = self._calculate_atr_numba(high, low, close, period)
         
-        tr1 = high_s - low_s
-        tr2 = (high_s - prev_close).abs()
-        tr3 = (low_s - prev_close).abs()
-        
-        true_range = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1, skipna=False)
-        
-        # Using Wilder's smoothing for ATR (alpha = 1/period)
-        # min_periods=period ensures that we only get ATR values after enough data
-        atr = true_range.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
-        
-        return atr
+        return pd.Series(atr_values, index=price_data.index)

@@ -26,7 +26,9 @@ from typing import Dict, Optional, Union, List
 import numpy as np
 import pandas as pd
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class SmallCapValueScreenerStrategy(BaseStrategy):
@@ -66,7 +68,14 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
               - 'weight_valuation': Weight for average valuation difference (default 1.0).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Small-Cap Value Screener strategy.
 
@@ -74,7 +83,14 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
             db_config: Database configuration settings.
             params (dict, optional): Strategy parameter overrides.
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         # Default parameters optimized for the Indian market.
         self.params = params or {
             'max_market_cap': 5e9,              # Maximum market cap (e.g., 5 billion)
@@ -130,18 +146,18 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
         """
         try:
             # Retrieve all available financial statements data.
-            bs = self.get_financials(tickers, 'balance_sheet', lookback=None)
-            inc = self.get_financials(tickers, 'income_statement', lookback=None)
-            cf = self.get_financials(tickers, 'cash_flow', lookback=None)
+            bs = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
+            inc = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)
+            cf = self.fundamentals_repo.get_financials(tickers, 'cash_flow', lookback=None)
 
             # Validate data availability.
             if bs.empty or inc.empty or cf.empty:
                 self.logger.warning("Incomplete financial statements for tickers: %s", tickers)
                 return pd.DataFrame()
 
-            # Prepare dataframes by resetting index (if they are MultiIndexed by 'ticker' and 'date').
+            # Prepare dataframes by resetting index so 'ticker' and 'date' are columns.
             for df in [bs, inc, cf]:
-                if isinstance(df.index, pd.MultiIndex):
+                if 'ticker' not in df.columns or 'date' not in df.columns:
                     df.reset_index(inplace=True)
 
             # Select only required columns from the financial statements.
@@ -168,7 +184,7 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
             # Retrieve insider ownership from company_info.
             # Note: company_info typically has one (most recent) row per ticker.
             try:
-                comp_info = self.get_company_info(tickers)
+                comp_info = self.fundamentals_repo.get_company_info(tickers)
             except DataRetrievalError as e:
                 self.logger.warning("Company info retrieval error: %s", e)
                 comp_info = pd.DataFrame()
@@ -176,6 +192,8 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
             # If company_info was retrieved as a series for a single ticker, convert it to DataFrame.
             if isinstance(comp_info, pd.Series):
                 comp_info = comp_info.to_frame().T
+            elif not comp_info.empty and 'ticker' not in comp_info.columns:
+                comp_info = comp_info.reset_index()
             if not comp_info.empty and 'heldpercentinsiders' in comp_info.columns:
                 # Keep only the required column.
                 insider = comp_info[['ticker', 'heldpercentinsiders']].copy()
@@ -193,12 +211,11 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
                 self.logger.warning("Historical price data retrieval failed.")
                 return pd.DataFrame()
 
-            # Merge the price data with the fundamentals.
-            # The merge is performed as of (backward fill) the financial statement date.
-            merged.sort_values(['ticker', 'date'], inplace=True)
-            price_data.sort_values(['ticker', 'date'], inplace=True)
+            # Merge the price data with the fundamentals (sort by date first for merge_asof).
+            merged.sort_values(['date', 'ticker'], inplace=True)
+            price_data.sort_values(['date', 'ticker'], inplace=True)
             aligned = pd.merge_asof(
-                merged.sort_values('date'),
+                merged,
                 price_data[['ticker', 'date', 'close']],
                 on='date',
                 by='ticker',
@@ -317,7 +334,7 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
         max_date = fundamentals_df['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data for the specified tickers and date range.
-        price_df = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+        price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
         if price_df.empty:
             return pd.DataFrame()
 

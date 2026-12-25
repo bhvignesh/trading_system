@@ -18,7 +18,9 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, List, Union
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class MagicFormulaStrategy(BaseStrategy):
@@ -44,8 +46,22 @@ class MagicFormulaStrategy(BaseStrategy):
             - min_enterprise_value: $0 (default)
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
-        super().__init__(db_config, params)
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.params = {
             'min_market_cap': 50e6,
             'min_ebit': 0,
@@ -140,13 +156,13 @@ class MagicFormulaStrategy(BaseStrategy):
                           containing the standardized columns.
         """
         # Retrieve income statement and standardize the 'ebit' column
-        income_stmt = self.get_financials(tickers, 'income_statement')
+        income_stmt = self.fundamentals_repo.get_financials(tickers, 'income_statement')
         if income_stmt.empty:
             return pd.DataFrame()
         income_stmt = self._standardize_columns(income_stmt, 'income', ['ebit'])
 
         # Retrieve balance sheet and standardize key columns
-        balance_sheet = self.get_financials(tickers, 'balance_sheet')
+        balance_sheet = self.fundamentals_repo.get_financials(tickers, 'balance_sheet')
         if balance_sheet.empty:
             return pd.DataFrame()
         balance_sheet = self._standardize_columns(balance_sheet, 'balance', [
@@ -155,7 +171,10 @@ class MagicFormulaStrategy(BaseStrategy):
         ])
 
         # Retrieve cash flow statements; we will use 'end_cash_position' to fill missing cash data.
-        cash_flow = self.get_financials(tickers, 'cash_flow')
+        cash_flow = self.fundamentals_repo.get_financials(tickers, 'cash_flow')
+
+        if income_stmt.empty or balance_sheet.empty:
+            return pd.DataFrame()
 
         # Merge income statement and balance sheet on reporting date
         merged_fp = income_stmt.merge(balance_sheet, left_index=True, right_index=True, how='inner')
@@ -163,7 +182,10 @@ class MagicFormulaStrategy(BaseStrategy):
         # If cash flow data is available, join and fill missing 'cash' values.
         if not cash_flow.empty and 'end_cash_position' in cash_flow.columns:
             merged_fp = merged_fp.join(cash_flow[['end_cash_position']], how='left')
-            merged_fp['cash'] = merged_fp['cash'].fillna(merged_fp['end_cash_position'])
+            if 'cash' in merged_fp.columns:
+                merged_fp['cash'] = merged_fp['cash'].fillna(merged_fp['end_cash_position'])
+            else:
+                merged_fp['cash'] = merged_fp['end_cash_position']
             merged_fp.drop(columns=['end_cash_position'], inplace=True)
 
         # For any missing required columns, attempt to use fallback data from company_info.
@@ -171,7 +193,7 @@ class MagicFormulaStrategy(BaseStrategy):
                     'short_term_debt', 'long_term_debt', 'cash', 'shares_outstanding']:
             if col not in merged_fp.columns or merged_fp[col].isna().all():
                 try:
-                    comp_info = self.get_company_info(tickers)
+                    comp_info = self.fundamentals_repo.get_company_info(tickers)
                     # For multi-ticker, comp_info is a DataFrame indexed by ticker;
                     # for a single ticker, comp_info is a Series.
                     def fill_value(row):
@@ -211,7 +233,7 @@ class MagicFormulaStrategy(BaseStrategy):
                 'short_term_debt': ['short_term_debt', 'current_debt'],
                 'long_term_debt': ['long_term_debt', 'noncurrent_debt'],
                 'cash': ['cash', 'cash_and_cash_equivalents'],
-                'shares_outstanding': ['shares_outstanding', 'common_stock_shares_outstanding']
+                'shares_outstanding': ['shares_outstanding', 'ordinary_shares_number', 'common_stock_shares_outstanding']
             },
             'cash_flow': {
                 'cash': ['end_cash_position']
@@ -252,14 +274,14 @@ class MagicFormulaStrategy(BaseStrategy):
         min_date = df['date'].min().strftime('%Y-%m-%d')
         max_date = df['date'].max().strftime('%Y-%m-%d')
         if isinstance(tickers, list):
-            prices = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+            prices = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
             prices = prices.reset_index()
-            prices = prices.sort_values(by=['ticker', 'date'])
-            df = df.sort_values(by=['ticker', 'date'])
+            prices = prices.sort_values(by=['date', 'ticker'])
+            df = df.sort_values(by=['date', 'ticker'])
             # Use merge_asof to align each financial date with the nearest price (backward)
             merged = pd.merge_asof(df, prices, on='date', by='ticker', direction='backward')
         else:
-            prices = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+            prices = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
             prices = prices.reset_index()
             prices = prices.sort_values(by='date')
             df = df.sort_values(by='date')

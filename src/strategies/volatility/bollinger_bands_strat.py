@@ -62,7 +62,8 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy
+from src.data import PriceRepository
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 import logging
 
@@ -77,7 +78,13 @@ class BollingerBandsStrategy(BaseStrategy):
     to adjust for slippage, transaction costs, stop-loss, and take-profit rules.
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the BollingerBandsStrategy class with risk management and indicator parameters.
         
@@ -85,7 +92,9 @@ class BollingerBandsStrategy(BaseStrategy):
             db_config (DatabaseConfig): Database configuration settings.
             params (dict, optional): Dictionary of strategy-specific parameters.
         """
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.window = int(self.params.get('window', 20))
         self.std_dev = self.params.get('std_dev', 2.0)
         self.long_only = self.params.get('long_only', True)
@@ -123,63 +132,49 @@ class BollingerBandsStrategy(BaseStrategy):
             pd.DataFrame: DataFrame including price data, computed indicators, raw signals, and 
                         risk-managed performance metrics (e.g., 'position', 'return', 'cumulative_return', 'exit_type').
         """
-        # Retrieve historical price data; use a lookback that is at least 2×window if no dates provided.
-        prices = self.get_historical_prices(
-            ticker,
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
+        prices = self.price_repo.get_historical_prices(
+            tickers_list,
             from_date=start_date,
             to_date=end_date,
-            lookback=self.window * 2 if not (start_date or end_date) else None
+            lookback=self.window * 2 if not (start_date or end_date) else None,
         )
-        
+
         if not self._validate_data(prices, min_records=self.window + 1):
             self.logger.error("Not enough data for computing indicators")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
-        # Check if processing single ticker (index is DatetimeIndex) or multiple tickers (MultiIndex)
-        multi_ticker = isinstance(ticker, list) or ('ticker' in prices.index.names)
-
-        if multi_ticker:
-            # Compute rolling indicators for each ticker.
-            prices['sma'] = prices.groupby(level='ticker')['close'].transform(
-                lambda x: x.rolling(self.window, min_periods=self.window).mean()
-            )
-            prices['std'] = prices.groupby(level='ticker')['close'].transform(
-                lambda x: x.rolling(self.window, min_periods=self.window).std()
-            )
-            prices['upper_bb'] = prices['sma'] + prices['std'] * self.std_dev
-            prices['lower_bb'] = prices['sma'] - prices['std'] * self.std_dev
-            prices['percent_b'] = (prices['close'] - prices['lower_bb']) / (prices['upper_bb'] - prices['lower_bb'])
-            # Compute shifted values for each ticker group.
-            prices['close_shift'] = prices.groupby(level='ticker')['close'].shift(1)
-            prices['lower_bb_shift'] = prices.groupby(level='ticker')['lower_bb'].shift(1)
-            prices['upper_bb_shift'] = prices.groupby(level='ticker')['upper_bb'].shift(1)
-            # Generate raw signals across tickers.
-            crossed_below = (prices['close_shift'] > prices['lower_bb_shift']) & (prices['close'] < prices['lower_bb'])
-            crossed_above = (prices['close_shift'] < prices['upper_bb_shift']) & (prices['close'] > prices['upper_bb'])
-            raw_signals = pd.Series(0, index=prices.index)
-            raw_signals[crossed_below] = 1
-            raw_signals[crossed_above] = -1
-            # Filter out duplicate consecutive signals for each ticker.
-            prev_signals = raw_signals.replace(0, np.nan).groupby(level='ticker').ffill().groupby(level='ticker').shift(1).fillna(0)
-            signals = raw_signals.where(raw_signals != prev_signals, 0)
-        else:
-            # Single ticker processing.
-            prices['sma'] = prices['close'].rolling(self.window, min_periods=self.window).mean()
-            prices['std'] = prices['close'].rolling(self.window, min_periods=self.window).std()
-            prices['upper_bb'] = prices['sma'] + prices['std'] * self.std_dev
-            prices['lower_bb'] = prices['sma'] - prices['std'] * self.std_dev
-            prices['percent_b'] = (prices['close'] - prices['lower_bb']) / (prices['upper_bb'] - prices['lower_bb'])
-            prices['close_shift'] = prices['close'].shift(1)
-            prices['lower_bb_shift'] = prices['lower_bb'].shift(1)
-            prices['upper_bb_shift'] = prices['upper_bb'].shift(1)
-            crossed_below = (prices['close_shift'] > prices['lower_bb_shift']) & (prices['close'] < prices['lower_bb'])
-            crossed_above = (prices['close_shift'] < prices['upper_bb_shift']) & (prices['close'] > prices['upper_bb'])
-            raw_signals = pd.Series(0, index=prices.index)
-            raw_signals[crossed_below] = 1
-            raw_signals[crossed_above] = -1
-            # Remove duplicate consecutive signals.
-            prev_signals = raw_signals.replace(0, np.nan).ffill().shift(1).fillna(0)
-            signals = raw_signals.where(raw_signals != prev_signals, 0)
+        # Single uniform MultiIndex path for 1 ticker or N tickers
+        prices['sma'] = prices.groupby(level='ticker')['close'].transform(
+            lambda x: x.rolling(self.window, min_periods=self.window).mean()
+        )
+        prices['std'] = prices.groupby(level='ticker')['close'].transform(
+            lambda x: x.rolling(self.window, min_periods=self.window).std()
+        )
+        prices['upper_bb'] = prices['sma'] + prices['std'] * self.std_dev
+        prices['lower_bb'] = prices['sma'] - prices['std'] * self.std_dev
+        prices['percent_b'] = (prices['close'] - prices['lower_bb']) / (prices['upper_bb'] - prices['lower_bb'])
+        prices['close_shift'] = prices.groupby(level='ticker')['close'].shift(1)
+        prices['lower_bb_shift'] = prices.groupby(level='ticker')['lower_bb'].shift(1)
+        prices['upper_bb_shift'] = prices.groupby(level='ticker')['upper_bb'].shift(1)
+        crossed_below = (prices['close_shift'] > prices['lower_bb_shift']) & (prices['close'] < prices['lower_bb'])
+        crossed_above = (prices['close_shift'] < prices['upper_bb_shift']) & (prices['close'] > prices['upper_bb'])
+        raw_signals = pd.Series(0, index=prices.index)
+        raw_signals[crossed_below] = 1
+        raw_signals[crossed_above] = -1
+        prev_signals = (
+            raw_signals.replace(0, np.nan)
+            .groupby(level='ticker')
+            .ffill()
+            .groupby(level='ticker')
+            .shift(1)
+            .fillna(0)
+        )
+        signals = raw_signals.where(raw_signals != prev_signals, 0)
 
         # Build the signals DataFrame that holds indicators and prices.
         signals_df = prices[['close', 'high', 'low', 'sma', 'upper_bb', 'lower_bb', 'percent_b']].copy()

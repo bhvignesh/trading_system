@@ -29,15 +29,41 @@ class DataCollectionOrchestrator:
     - Performance monitoring and logging
     """
     
-    def __init__(self, db_config: DatabaseConfig = None, max_workers: int = 5):
+    def __init__(
+        self,
+        db_config: DatabaseConfig = None,
+        max_workers: int = 5,
+        batch_size: int = 25,
+        batch_delay: float = 1.0,
+        request_delay: float = 0.2,
+    ):
         self.db_config = db_config or DatabaseConfig.default()
         self.db_engine = create_db_engine(self.db_config)
         self.max_workers = max_workers
+        self.batch_size = batch_size
+        self.batch_delay = batch_delay
+        self.request_delay = request_delay
         
         # Initialize collectors
         self.price_collector = PriceCollector(self.db_engine)
         self.info_collector = InfoCollector(self.db_engine)
         self.statements_collector = StatementsCollector(self.db_engine)
+
+    def _throttle(self) -> None:
+        """Pause briefly between individual HTTP requests to reduce 429 risk."""
+        if self.request_delay > 0:
+            time.sleep(self.request_delay)
+
+    def close(self) -> None:
+        """Dispose of the database engine and release pooled connections."""
+        if self.db_engine is not None:
+            self.db_engine.dispose()
+
+    def __enter__(self) -> "DataCollectionOrchestrator":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
         
     def run_collection_cycle(self, all_tickers: List[str]) -> Dict[str, Any]:
         """
@@ -74,17 +100,29 @@ class DataCollectionOrchestrator:
         
         try:
             # Phase 1: Full refresh for selected tickers
+            refreshed_prices = set()
+            refreshed_info = set()
             if refresh_tickers:
                 logger.info("Phase 1: Full refresh operations")
-                self._process_full_refresh(refresh_tickers, results)
+                refreshed_prices, refreshed_info = self._process_full_refresh(
+                    refresh_tickers, results
+                )
             
-            # Phase 2: Incremental price updates for all tickers
-            logger.info("Phase 2: Incremental price updates")
-            self._process_incremental_prices(all_tickers, results)
+            # Phase 2: Incremental price updates (skip tickers refreshed in Phase 1)
+            incremental_price_tickers = [
+                ticker for ticker in all_tickers if ticker not in refreshed_prices
+            ]
+            if incremental_price_tickers:
+                logger.info("Phase 2: Incremental price updates")
+                self._process_incremental_prices(incremental_price_tickers, results)
             
-            # Phase 3: Company info updates (less frequent)
-            logger.info("Phase 3: Company info updates")
-            self._process_company_info(all_tickers, results)
+            # Phase 3: Company info updates (skip tickers refreshed in Phase 1)
+            info_tickers = [
+                ticker for ticker in all_tickers if ticker not in refreshed_info
+            ]
+            if info_tickers:
+                logger.info("Phase 3: Company info updates")
+                self._process_company_info(info_tickers, results)
             
             # Phase 4: Financial statements (quarterly updates)
             logger.info("Phase 4: Financial statements updates")
@@ -103,7 +141,9 @@ class DataCollectionOrchestrator:
         return results
     
     def _process_full_refresh(self, tickers: List[str], results: Dict):
-        """Process full refresh for selected tickers."""
+        """Process full refresh for selected tickers and return succeeded ticker sets."""
+        refreshed_prices = set()
+        refreshed_info = set()
         
         def refresh_ticker_data(ticker):
             errors = []
@@ -131,7 +171,8 @@ class DataCollectionOrchestrator:
                 error_msg = f"Info refresh failed for {ticker}: {str(e)}"
                 logger.error(error_msg)
                 errors.append(error_msg)
-            
+
+            self._throttle()
             return ticker, successes, errors
         
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
@@ -145,6 +186,10 @@ class DataCollectionOrchestrator:
                     
                     for success_type in successes:
                         results['success_counts'][success_type] += 1
+                        if success_type == 'price':
+                            refreshed_prices.add(ticker)
+                        elif success_type == 'info':
+                            refreshed_info.add(ticker)
                     
                     for error in errors:
                         results['errors'].append(error)
@@ -158,37 +203,26 @@ class DataCollectionOrchestrator:
                     error_msg = f"Unexpected error processing {ticker}: {str(e)}"
                     logger.error(error_msg)
                     results['errors'].append(error_msg)
+
+        return refreshed_prices, refreshed_info
     
     def _process_incremental_prices(self, tickers: List[str], results: Dict):
-        """Process incremental price updates for all tickers."""
-        
-        def fetch_incremental_prices(ticker):
-            try:
-                self.price_collector.fetch_and_save(ticker)
-                return ticker, True, None
-            except Exception as e:
-                error_msg = f"Incremental price fetch failed for {ticker}: {str(e)}"
-                logger.error(error_msg)
-                return ticker, False, error_msg
-        
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            futures = {executor.submit(fetch_incremental_prices, ticker): ticker 
-                      for ticker in tickers}
-            
-            for future in as_completed(futures):
-                try:
-                    ticker, success, error = future.result()
-                    if success:
-                        results['success_counts']['price'] += 1
-                    else:
-                        results['error_counts']['price'] += 1
-                        if error:
-                            results['errors'].append(error)
-                except Exception as e:
-                    ticker = futures[future]
-                    error_msg = f"Unexpected error in incremental price fetch for {ticker}: {str(e)}"
-                    logger.error(error_msg)
-                    results['errors'].append(error_msg)
+        """Process incremental price updates in throttled batches."""
+        try:
+            succeeded, errors = self.price_collector.fetch_and_save_batch(
+                tickers,
+                batch_size=self.batch_size,
+                pause_seconds=self.batch_delay,
+            )
+            results['success_counts']['price'] += len(succeeded)
+            results['error_counts']['price'] += len(errors)
+            for ticker, err in errors.items():
+                results['errors'].append(f"Incremental price fetch failed for {ticker}: {err}")
+        except Exception as e:
+            error_msg = f"Unexpected error in batched incremental price fetch: {str(e)}"
+            logger.error(error_msg)
+            results['error_counts']['price'] += len(tickers)
+            results['errors'].append(error_msg)
     
     def _process_company_info(self, tickers: List[str], results: Dict):
         """Process company info updates (less frequent than price data)."""
@@ -201,6 +235,8 @@ class DataCollectionOrchestrator:
                 error_msg = f"Company info fetch failed for {ticker}: {str(e)}"
                 logger.error(error_msg)
                 return ticker, False, error_msg
+            finally:
+                self._throttle()
         
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             futures = {executor.submit(fetch_company_info, ticker): ticker 
@@ -238,6 +274,8 @@ class DataCollectionOrchestrator:
                     error_msg = f"Financial statement {statement_type} failed for {ticker}: {str(e)}"
                     logger.error(error_msg)
                     errors.append(error_msg)
+                finally:
+                    self._throttle()
             
             return ticker, successes, errors
         
@@ -289,8 +327,8 @@ def main(all_tickers: List[str]):
     Args:
         all_tickers: List of all ticker symbols to process
     """
-    orchestrator = DataCollectionOrchestrator()
-    results = orchestrator.run_collection_cycle(all_tickers)
+    with DataCollectionOrchestrator() as orchestrator:
+        results = orchestrator.run_collection_cycle(all_tickers)
     
     # Return results for monitoring/alerting systems
     return results

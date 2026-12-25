@@ -38,7 +38,9 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class MontiersCScoreStrategy(BaseStrategy):
@@ -56,7 +58,14 @@ class MontiersCScoreStrategy(BaseStrategy):
             - 'working_capital_decline_threshold': Threshold for working capital decline (default 0.1).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Montier's C-Score strategy.
         
@@ -64,7 +73,14 @@ class MontiersCScoreStrategy(BaseStrategy):
             db_config: Database configuration settings.
             params (dict, optional): Dictionary to override default parameters.
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         # Set default parameters optimized for the Indian market (NSE/BSE)
         default_params = {
             'accrual_ratio_threshold': 0.10,         # accrual = (net_income - operating_cash_flow) / total_assets
@@ -107,21 +123,21 @@ class MontiersCScoreStrategy(BaseStrategy):
         """
         try:
             # Retrieve all available financial data for the ticker(s)
-            income_df = self.get_financials(tickers, 'income_statement', lookback=None)
-            cf_df = self.get_financials(tickers, 'cash_flow', lookback=None)
-            bs_df = self.get_financials(tickers, 'balance_sheet', lookback=None)
+            income_df = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)
+            cf_df = self.fundamentals_repo.get_financials(tickers, 'cash_flow', lookback=None)
+            bs_df = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
 
             # Ensure we have sufficient data across all three statements
             if income_df.empty or cf_df.empty or bs_df.empty:
                 self.logger.warning(f"Incomplete financial data for {tickers}")
                 return pd.DataFrame()
 
-            # Reset indices to ensure 'ticker' and 'date' are columns
-            if isinstance(income_df.index, pd.MultiIndex):
+            # Ensure 'ticker' and 'date' are explicit columns for both single- and multi-ticker indexes.
+            if 'ticker' not in income_df.columns or 'date' not in income_df.columns:
                 income_df = income_df.reset_index()
-            if isinstance(cf_df.index, pd.MultiIndex):
+            if 'ticker' not in cf_df.columns or 'date' not in cf_df.columns:
                 cf_df = cf_df.reset_index()
-            if isinstance(bs_df.index, pd.MultiIndex):
+            if 'ticker' not in bs_df.columns or 'date' not in bs_df.columns:
                 bs_df = bs_df.reset_index()
 
             # Merge income statement and cash flow data on ticker and date
@@ -208,11 +224,10 @@ class MontiersCScoreStrategy(BaseStrategy):
             if price_data.empty:
                 self.logger.warning("Price data retrieval failed for the given date range.")
             else:
-                # Merge the price data using merge_asof to align each financial date with the
-                # most recent closing price.
+                # Sort by date first as required by merge_asof(on='date', by='ticker').
                 merged = pd.merge_asof(
-                    merged.sort_values(['ticker', 'date']),
-                    price_data.sort_values(['ticker', 'date']),
+                    merged.sort_values(['date', 'ticker']),
+                    price_data.sort_values(['date', 'ticker']),
                     on='date',
                     by='ticker',
                     direction='backward'
@@ -267,7 +282,7 @@ class MontiersCScoreStrategy(BaseStrategy):
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data over the determined date range.
-        price_df = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+        price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
         if price_df.empty:
             return pd.DataFrame()
 

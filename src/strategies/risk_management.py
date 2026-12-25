@@ -46,6 +46,7 @@ import pandas as pd
 import numpy as np
 import logging
 from typing import Dict, Optional, Union
+import numba
 
 # Initialize module logger
 logger = logging.getLogger(__name__)
@@ -186,10 +187,10 @@ class RiskManager:
             df['trailing_stop_level'] = np.nan
             if long_mask.any(): # Avoid groupby if no long positions exist
                 # NO Groupby needed here as we are processing a single ticker's data
-                df['cummax_high'] = df.loc[long_mask,'high'].cummax() # Use high directly
+                df['cummax_high'] = self._cummax_numba(df.loc[long_mask, 'high'].values)
                 df.loc[long_mask, 'trailing_stop_level'] = df['cummax_high'] * (1 - self.trailing_stop_pct)
             if short_mask.any(): # Avoid groupby if no short positions exist
-                 df['cummin_low'] = df.loc[short_mask,'low'].cummin() # Use low directly
+                 df['cummin_low'] = self._cummin_numba(df.loc[short_mask, 'low'].values)
                  df.loc[short_mask, 'trailing_stop_level'] = df['cummin_low'] * (1 + self.trailing_stop_pct)
             trailing_stop_exit = (
                 (long_mask & (df['low'] <= df['trailing_stop_level'])) |
@@ -381,18 +382,17 @@ class RiskManager:
             else:
                  raise TypeError("initial_position must be an int or a Dict[str, int]")
 
-            # Define the function to apply to each group (which now has DatetimeIndex)
-            def apply_logic_wrapper(group_df):
-                # Get the ticker name (consistent across the group)
-                ticker_name = group_df[group_col_name].iloc[0]
+            # Process each ticker group explicitly (avoids pandas groupby.apply deprecation).
+            parts = []
+            keys = []
+            for ticker_name, group_df in df_multi.groupby(group_col_name, sort=False):
                 ticker_initial_pos = initial_positions_dict.get(ticker_name, 0)
-                # Call the core logic function
-                # Drop the group_col_name before passing if it wasn't part of original MultiIndex levels
                 group_to_process = group_df.drop(columns=[group_col_name], errors='ignore')
-                return self._apply_logic_single_ticker(group_to_process, ticker_initial_pos)
+                parts.append(self._apply_logic_single_ticker(group_to_process, ticker_initial_pos))
+                keys.append(ticker_name)
 
-            # Apply the wrapper using groupby on the ticker column
-            all_results = df_multi.groupby(group_col_name, group_keys=True).apply(apply_logic_wrapper) # group_keys=True is default & helpful
+            date_level_name = input_index.names[1] if is_multi_index and input_index.names[1] else 'date'
+            all_results = pd.concat(parts, keys=keys, names=[group_col_name, date_level_name])
 
             # --- Reconstruct original index if needed ---
             # The result 'all_results' will have a MultiIndex [ticker, date]
@@ -440,3 +440,29 @@ class RiskManager:
             result_df = self._apply_logic_single_ticker(signals_df.copy(), single_ticker_initial_pos)
 
         return result_df
+
+    @numba.jit(nopython=True)
+    def _cummax_numba(self, arr: np.ndarray) -> np.ndarray:
+        """
+        Numba-optimized cumulative maximum.
+        """
+        result = np.empty_like(arr)
+        max_val = arr[0]
+        for i in range(len(arr)):
+            if arr[i] > max_val:
+                max_val = arr[i]
+            result[i] = max_val
+        return result
+
+    @numba.jit(nopython=True)
+    def _cummin_numba(self, arr: np.ndarray) -> np.ndarray:
+        """
+        Numba-optimized cumulative minimum.
+        """
+        result = np.empty_like(arr)
+        min_val = arr[0]
+        for i in range(len(arr)):
+            if arr[i] < min_val:
+                min_val = arr[i]
+            result[i] = min_val
+        return result

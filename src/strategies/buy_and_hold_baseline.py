@@ -5,9 +5,10 @@ import numpy as np
 import logging
 from typing import Dict, Optional, Union, List
 
-from src.strategies.base_strat import BaseStrategy # Assuming BaseStrategy is in this path
-# from src.database.config import DatabaseConfig # Only if you were to run this standalone for testing
-from src.strategies.risk_management import RiskManager # Assuming RiskManager is in this path
+from src.data import PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.risk_management import RiskManager
 
 class BuyAndHoldStrategy(BaseStrategy):
     """
@@ -37,17 +38,32 @@ class BuyAndHoldStrategy(BaseStrategy):
           - 'exit_type': Reason for exit (if any, via RiskManager).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the BuyAndHoldStrategy.
 
+        Preferred usage (Step 5+):
+            BuyAndHoldStrategy(price_repo=repo, params=params)
+
+        Legacy usage (kept until Step 7 updates StrategyOptimizer):
+            BuyAndHoldStrategy(db_config, params)
+
         Args:
-            db_config: A database configuration object.
+            db_config (DatabaseConfig, optional): Legacy database configuration.
             params (dict, optional): Strategy-specific parameters.
                                      Mainly used for RiskManager configuration
-                                     and 'data_lookback' from BaseStrategy.
+                                     and 'data_lookback'.
+            price_repo (PriceRepository, optional): Injected price data repository.
         """
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger.info("BuyAndHoldStrategy initialized with parameters: %s", self.params)
 
         # Initialize RiskManager with parameters from strategy params or defaults
@@ -135,10 +151,14 @@ class BuyAndHoldStrategy(BaseStrategy):
              'position', 'return', 'cumulative_return', 'exit_type'] # from RiskManager
         )))
 
-        # Retrieve historical price data using BaseStrategy method
-        # The 'lookback' argument to get_historical_prices is used if from_date/to_date are None.
-        df_prices = self.get_historical_prices(
-            tickers=ticker,
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(columns=empty_df_cols, index=empty_index)
+
+        # Always pass a list so PriceRepository returns MultiIndex(['ticker', 'date']).
+        df_prices = self.price_repo.get_historical_prices(
+            tickers=tickers_list,
             lookback=effective_lookback_for_retrieval if not (start_date or end_date) else None,
             from_date=start_date,
             to_date=end_date
@@ -146,81 +166,22 @@ class BuyAndHoldStrategy(BaseStrategy):
 
         if df_prices.empty:
             self.logger.warning(
-                f"No price data retrieved for ticker(s): {ticker} with the given parameters. "
+                f"No price data retrieved for ticker(s): {tickers_list} with the given parameters. "
                 f"Returning empty DataFrame."
             )
-            return pd.DataFrame(columns=empty_df_cols)
+            return pd.DataFrame(columns=empty_df_cols, index=empty_index)
 
-        if isinstance(ticker, list):
-            # --- Multi-ticker processing ---
-            # get_historical_prices for multiple tickers returns a DataFrame with MultiIndex ['ticker', 'date']
-            if not (isinstance(df_prices.index, pd.MultiIndex) and \
-                    'ticker' in df_prices.index.names and \
-                    'date' in df_prices.index.names):
-                self.logger.error(
-                    "Multi-ticker price data from get_historical_prices does not have the "
-                    "expected MultiIndex ['ticker', 'date']. Attempting to reconstruct."
-                )
-                # Attempt to reconstruct if 'ticker' and 'date' are columns
-                if 'ticker' in df_prices.columns and 'date' in df_prices.columns:
-                    try:
-                        df_prices = df_prices.set_index(['ticker', 'date']).sort_index()
-                    except Exception as e:
-                        self.logger.error(f"Failed to reconstruct MultiIndex for multi-ticker data: {e}")
-                        return pd.DataFrame(columns=empty_df_cols)
-                else: # Cannot reconstruct
-                    self.logger.error("Cannot reconstruct MultiIndex, 'ticker' or 'date' columns missing.")
-                    return pd.DataFrame(columns=empty_df_cols)
-            
-            # Apply signal generation to each ticker group.
-            # Each group passed to _generate_signals_for_group will have 'date' as its index.
-            df_signals = df_prices.groupby(level='ticker', group_keys=False).apply(
-                self._generate_signals_for_group
-            )
-            
-            if df_signals.empty: # Should only happen if all groups were empty, caught by df_prices.empty earlier
-                self.logger.warning("Signal generation resulted in an empty DataFrame for multi-ticker processing.")
-                return pd.DataFrame(columns=empty_df_cols)
+        # Single uniform path for 1 ticker or N tickers — no single/multi branching!
+        df_signals = df_prices.groupby(level='ticker', group_keys=False).apply(
+            self._generate_signals_for_group
+        )
+        if df_signals.empty:
+            self.logger.warning("Signal generation resulted in an empty DataFrame.")
+            return pd.DataFrame(columns=empty_df_cols, index=empty_index)
 
-            # Apply RiskManager. It should handle MultiIndex input correctly.
-            df_risk_managed = self.risk_manager.apply(df_signals, initial_position)
-            
-            # Ensure sorting, RiskManager should preserve index structure
-            df_risk_managed = df_risk_managed.sort_index()
+        df_risk_managed = self.risk_manager.apply(df_signals, initial_position).sort_index()
 
-            if latest_only:
-                if not df_risk_managed.empty:
-                    # Group by the 'ticker' level of the MultiIndex
-                    df_risk_managed = df_risk_managed.groupby(level='ticker', group_keys=False).tail(1)
-            
-            return df_risk_managed
+        if latest_only and not df_risk_managed.empty:
+            df_risk_managed = df_risk_managed.groupby(level='ticker', group_keys=False).tail(1)
 
-        else:
-            # --- Single ticker processing ---
-            # df_prices should be a DataFrame with DatetimeIndex
-            if not isinstance(df_prices.index, pd.DatetimeIndex):
-                 self.logger.error(
-                     f"Price data for single ticker {ticker} is not DatetimeIndexed as expected."
-                 )
-                 # If 'date' column exists, try to set it as index
-                 if 'date' in df_prices.columns:
-                     try:
-                         df_prices = df_prices.set_index('date').sort_index()
-                     except Exception as e:
-                         self.logger.error(f"Failed to set 'date' as index for single ticker {ticker}: {e}")
-                         return pd.DataFrame(columns=empty_df_cols)
-                 else: # Cannot fix
-                    return pd.DataFrame(columns=empty_df_cols)
-
-            df_signals = self._generate_signals_for_group(df_prices)
-
-            if df_signals.empty: # Should only happen if df_prices was empty
-                self.logger.warning(f"Signal generation resulted in an empty DataFrame for single ticker {ticker}.")
-                return pd.DataFrame(columns=empty_df_cols)
-
-            df_risk_managed = self.risk_manager.apply(df_signals, initial_position)
-
-            if latest_only:
-                return df_risk_managed.tail(1) if not df_risk_managed.empty else df_risk_managed
-            
-            return df_risk_managed
+        return df_risk_managed

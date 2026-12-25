@@ -5,7 +5,9 @@ import numpy as np
 import logging
 from typing import Dict, Optional, Union, List
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 
 class WilliamsRStrategy(BaseStrategy):
@@ -70,7 +72,13 @@ class WilliamsRStrategy(BaseStrategy):
                           a DataFrame for backtesting or EOD signal forecast.
     """
     
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the Williams %R Strategy.
 
@@ -78,7 +86,9 @@ class WilliamsRStrategy(BaseStrategy):
             db_config: A database configuration object.
             params (dict, optional): Strategy-specific parameters.
         """
-        super().__init__(db_config, params)
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.logger.info("WilliamsRStrategy initialized with parameters: %s", self.params)
         self.long_only = bool(self.params.get('long_only', True))
         # Epsilon for numerical stability in WR calculation (denominator + epsilon)
@@ -206,106 +216,49 @@ class WilliamsRStrategy(BaseStrategy):
         empty_df_cols = sorted(list(set(empty_df_cols)))
 
 
-        if isinstance(ticker, list):
-            # Lookback: wr_period for one WR value, +1 for one prev_wr, so wr_period+1 rows minimum.
-            required_lookback_for_calc = wr_period + 1 
-            # Use data_lookback for full history if no dates, or required_lookback_for_calc if latest_only
-            effective_lookback = required_lookback_for_calc if latest_only else data_lookback
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(columns=empty_df_cols, index=empty_index)
 
-            df_all = self.get_historical_prices(
-                tickers=ticker, # Renamed for clarity
-                lookback=effective_lookback if not (start_date or end_date) else None,
-                from_date=start_date, 
-                to_date=end_date
-            )
+        # Single uniform path for 1 ticker or N tickers — always MultiIndex(['ticker', 'date'])
+        required_lookback_for_calc = wr_period + 1
+        effective_lookback = required_lookback_for_calc if latest_only else data_lookback
 
-            if df_all.empty:
-                self.logger.warning(f"No data retrieved for tickers: {ticker} with specified date range/lookback.")
-                return pd.DataFrame(columns=empty_df_cols)
+        df_all = self.price_repo.get_historical_prices(
+            tickers=tickers_list,
+            lookback=effective_lookback if not (start_date or end_date) else None,
+            from_date=start_date,
+            to_date=end_date,
+        )
 
-            if isinstance(df_all.index, pd.MultiIndex):
-                df_all = df_all.reset_index(level=0) # Moves 'ticker' to a column
-            
-            def process_ticker_group(group: pd.DataFrame) -> pd.DataFrame:
-                group_sorted = group.sort_index()
-                group_ticker_name = getattr(group, 'name', 'UnknownGroup') # group.name is the ticker
-                
-                # Check if group has enough data for even one WR value.
-                if len(group_sorted) < wr_period:
-                    self.logger.warning(
-                        f"Ticker {group_ticker_name} has insufficient data ({len(group_sorted)} rows, "
-                        f"need {wr_period}) for WR calculation. Skipping signal generation."
-                    )
-                    # Return DataFrame with original data and NaN/0 for strategy columns
-                    # to ensure consistent structure for RiskManager.
-                    # These columns will be passed to _calculate_wr_signals which handles empty results,
-                    # but this is a pre-emptive return of the original group structure.
-                    group_sorted['wr'] = np.nan
-                    group_sorted['signal'] = 0
-                    group_sorted['signal_strength'] = 0.0
-                    return group_sorted
-                
-                # Pass a copy to avoid modifying the original group slice directly in _calculate_wr_signals
-                return self._calculate_wr_signals(group_sorted.copy(), wr_period, oversold, overbought)
+        if df_all.empty:
+            self.logger.warning(f"No data retrieved for tickers: {tickers_list} with specified date range/lookback.")
+            return pd.DataFrame(columns=empty_df_cols, index=empty_index)
 
-            df_processed = df_all.groupby('ticker', group_keys=False).apply(process_ticker_group)
-            
-            if df_processed.empty:
-                self.logger.warning("No signals generated for any ticker after processing (df_processed is empty).")
-                return pd.DataFrame(columns=empty_df_cols)
-            
-            # Filter out groups that might have become all NaNs and only consist of original columns
-            # This can happen if `process_ticker_group` returned a group that was too short and had NaNs added.
-            # RiskManager needs 'signal'. If 'signal' is not in df_processed, it means something went wrong.
-            # However, `_calculate_wr_signals` and `process_ticker_group` ensure these columns are added.
-            # df_processed should have 'signal' from non-empty groups.
-            
-            df_risk = risk_manager.apply(df_processed, initial_position)
-            
-            if 'ticker' in df_risk.columns and isinstance(df_risk.index, pd.DatetimeIndex):
-                df_risk = df_risk.set_index('ticker', append=True)
-                df_risk = df_risk.reorder_levels(['ticker', 'date'])
-                df_risk = df_risk.sort_index()
-            
-            if latest_only:
-                if not df_risk.empty:
-                    # Groupby level='ticker' if MultiIndex, or column 'ticker'
-                    groupby_key = level='ticker' if isinstance(df_risk.index, pd.MultiIndex) and 'ticker' in df_risk.index.names else 'ticker'
-                    if groupby_key == 'ticker' and 'ticker' not in df_risk.columns and not (isinstance(df_risk.index, pd.MultiIndex) and 'ticker' in df_risk.index.names) :
-                         self.logger.warning("Cannot apply latest_only: 'ticker' identifier not found in df_risk index or columns.")
-                    else:
-                         df_risk = df_risk.groupby(groupby_key, group_keys=False).tail(1)
-                # else df_risk is empty, nothing to do.
+        df_processed_parts = []
+        processed_keys = []
+        for tkr, group in df_all.groupby(level='ticker', sort=False):
+            group_sorted = group.droplevel('ticker').sort_index()
+            if len(group_sorted) < wr_period:
+                self.logger.warning(
+                    f"Ticker {tkr} has insufficient data ({len(group_sorted)} rows, "
+                    f"need {wr_period}) for WR calculation. Skipping."
+                )
+                continue
+            sig_df = self._calculate_wr_signals(group_sorted.copy(), wr_period, oversold, overbought)
+            if not sig_df.empty:
+                df_processed_parts.append(sig_df)
+                processed_keys.append(tkr)
 
-            return df_risk
-        
-        else: # Single ticker processing
-            required_lookback_for_calc = wr_period + 1
-            effective_lookback = required_lookback_for_calc if latest_only else data_lookback
-            
-            df = self.get_historical_prices(
-                ticker=ticker, # Renamed for clarity
-                lookback=effective_lookback if not (start_date or end_date) else None,
-                from_date=start_date, 
-                to_date=end_date
-            )
+        if not df_processed_parts:
+            self.logger.warning("No signals generated for any ticker after processing.")
+            return pd.DataFrame(columns=empty_df_cols, index=empty_index)
 
-            if not self._validate_data(df, min_records=wr_period):
-                error_msg = (f"Insufficient data for {ticker} (min {wr_period} records needed for WR calc). "
-                             f"Retrieved {len(df)} records.")
-                self.logger.error(error_msg)
-                raise DataRetrievalError(error_msg) # As per original behavior
-            
-            df = df.sort_index()
-            df_processed = self._calculate_wr_signals(df.copy(), wr_period, oversold, overbought) # Pass a copy
-            
-            if df_processed.empty:
-                self.logger.warning(f"No valid Williams %R signals generated for {ticker} (df_processed is empty).")
-                return pd.DataFrame(columns=empty_df_cols)
+        df_processed = pd.concat(df_processed_parts, keys=processed_keys, names=['ticker', 'date']).sort_index()
+        df_risk = risk_manager.apply(df_processed, initial_position).sort_index()
 
-            result_df = risk_manager.apply(df_processed, initial_position)
+        if latest_only and not df_risk.empty:
+            df_risk = df_risk.groupby(level='ticker', group_keys=False).tail(1)
 
-            if latest_only:
-                return result_df.iloc[-1:] if not result_df.empty else result_df
-            
-            return result_df
+        return df_risk

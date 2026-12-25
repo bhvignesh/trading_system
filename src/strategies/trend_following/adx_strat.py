@@ -6,7 +6,9 @@ from numba import njit, prange # Added prange for potential parallel loops if be
 from typing import Optional, Dict, Union, List
 import logging
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 
 # Initialize module logger
@@ -187,7 +189,13 @@ class ADXStrategy(BaseStrategy):
         params (Dict, optional): Strategy hyperparameters (see __init__ for details).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the ADX strategy with database configuration and parameters.
         """
@@ -225,7 +233,9 @@ class ADXStrategy(BaseStrategy):
              resolved_params['trailing_stop_pct'] = float(tsl_val)
 
 
-        super().__init__(db_config, resolved_params) # Pass resolved params to BaseStrategy
+        super().__init__(db_config=db_config, params=resolved_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         # Strategy specific parameters
         self.adx_lookback = self.params['adx_lookback'] # Get from self.params now
@@ -346,118 +356,56 @@ class ADXStrategy(BaseStrategy):
                           and risk-managed returns (`return`, `cumulative_return`).
                           Index is DatetimeIndex (single) or MultiIndex ['ticker', 'date'] (multi).
         """
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
         try:
-            # Fetch data using BaseStrategy method - includes lookback calculation
-            data = self.get_historical_prices(
-                tickers=ticker,
+            tickers_list = normalize_tickers(ticker)
+            if not tickers_list:
+                return pd.DataFrame(index=empty_index)
+
+            data = self.price_repo.get_historical_prices(
+                tickers=tickers_list,
                 from_date=start_date,
                 to_date=end_date,
-                lookback=self.min_records # Use calculated min_records for buffer
+                lookback=self.min_records,
             )
-
             if data.empty:
-                raise DataRetrievalError(f"No data returned for ticker(s): {ticker}")
+                raise DataRetrievalError(f"No data returned for ticker(s): {tickers_list}")
 
-            # --- Process based on returned data format ---
+            all_results = []
+            processed_keys = []
+            for ticker_name, group_multi in data.groupby(level='ticker', sort=False):
+                group_df = group_multi.droplevel('ticker')
+                if not self._validate_data(group_df, min_records=self.min_records):
+                    logger.warning(f"Insufficient data for {ticker_name}. Skipping.")
+                    continue
 
-            # Case 1: Single Ticker (DataFrame with DatetimeIndex)
-            if isinstance(data.index, pd.DatetimeIndex):
-                ticker_symbol = ticker if isinstance(ticker, str) else ticker[0]
-                logger.debug(f"Processing single ticker: {ticker_symbol}")
-
-                if not self._validate_data(data, min_records=self.min_records):
-                    logger.warning(f"Insufficient data for {ticker_symbol}. Skipping.")
-                    return pd.DataFrame()
-
-                # Calculate indicators and raw signals
-                df_processed = self._calculate_adx_and_signals(data) # No copy needed here
-
-                # Apply Risk Management - Keep original output column names
-                df_processed = self.risk_manager.apply(df_processed, initial_position)
-
-                # Calculate standard performance columns
+                df_processed = self._calculate_adx_and_signals(group_df)
+                ticker_initial_pos = (
+                    initial_position.get(ticker_name, 0)
+                    if isinstance(initial_position, dict)
+                    else initial_position
+                )
+                df_processed = self.risk_manager.apply(df_processed, ticker_initial_pos)
                 df_processed['daily_return'] = df_processed['close'].pct_change(fill_method=None).fillna(0)
                 if 'position' in df_processed.columns:
-                     df_processed['strategy_return'] = df_processed['daily_return'] * df_processed['position'].shift(1).fillna(0)
+                    df_processed['strategy_return'] = (
+                        df_processed['daily_return'] * df_processed['position'].shift(1).fillna(0)
+                    )
                 else:
-                     logger.warning("Risk Manager did not return 'position' column. Setting 'strategy_return' to 0.")
-                     df_processed['strategy_return'] = 0.0
+                    df_processed['strategy_return'] = 0.0
 
-                # Output columns now include: ..., signal, signal_strength, position, return, cumulative_return, exit_type, daily_return, strategy_return
+                all_results.append(df_processed.iloc[[-1]] if latest_only else df_processed)
+                processed_keys.append(ticker_name)
 
-                return df_processed.iloc[-1:] if latest_only else df_processed
+            if not all_results:
+                logger.warning("No tickers had sufficient data or processing failed.")
+                return pd.DataFrame(index=empty_index)
 
-            # Case 2: Multiple Tickers (DataFrame with MultiIndex)
-            elif isinstance(data.index, pd.MultiIndex):
-                ticker_list = list(data.index.get_level_values(0).unique())
-                logger.debug(f"Processing multiple tickers: {ticker_list}")
-                all_results = []
-
-                for ticker_name, group_df in data.groupby(level=0):
-                    logger.debug(f"Processing group for ticker: {ticker_name}")
-                    # Remove ticker index level for processing
-                    group_df = group_df.reset_index(level=0, drop=True)
-
-                    if not self._validate_data(group_df, min_records=self.min_records):
-                        logger.warning(f"Insufficient data for {ticker_name}. Skipping.")
-                        continue
-
-                    # Calculate indicators and raw signals
-                    df_processed = self._calculate_adx_and_signals(group_df)
-
-                    # Apply Risk Management
-                    ticker_initial_pos = initial_position if isinstance(initial_position, int) else initial_position.get(ticker_name, 0)
-                    df_processed = self.risk_manager.apply(df_processed, ticker_initial_pos)
-
-                    # Calculate standard performance columns
-                    df_processed['daily_return'] = df_processed['close'].pct_change(fill_method=None).fillna(0)
-                    if 'position' in df_processed.columns:
-                        df_processed['strategy_return'] = df_processed['daily_return'] * df_processed['position'].shift(1).fillna(0)
-                    else:
-                         logger.warning(f"Risk Manager did not return 'position' column for {ticker_name}. Setting 'strategy_return' to 0.")
-                         df_processed['strategy_return'] = 0.0
-
-
-                    # Add ticker identifier back for concatenation
-                    df_processed['ticker'] = ticker_name
-
-                    if latest_only:
-                        all_results.append(df_processed.iloc[[-1]])
-                    else:
-                        all_results.append(df_processed)
-
-                if not all_results:
-                    logger.warning("No tickers had sufficient data or processing failed.")
-                    return pd.DataFrame()
-
-                # Concatenate results
-                final_df = pd.concat(all_results)
-
-                # Set the final MultiIndex ['ticker', 'date']
-                # Ensure 'date' exists (it should be the index from group processing)
-                if isinstance(final_df.index, pd.DatetimeIndex):
-                     final_df.index.name = 'date' # Name index if needed
-                     final_df = final_df.reset_index() # Move date to column
-                     final_df = final_df.set_index(['ticker', 'date']) # Set MultiIndex
-                else:
-                     # This case might occur if concat somehow loses the index
-                     logger.error("Index type lost after concat. Attempting recovery for MultiIndex.")
-                     if 'date' in final_df.columns and 'ticker' in final_df.columns:
-                          final_df['date'] = pd.to_datetime(final_df['date'])
-                          final_df = final_df.set_index(['ticker', 'date'])
-                     else:
-                          logger.error("Cannot set final MultiIndex.")
-                          # Return potentially incorrectly indexed data
-                          return final_df
-
-                return final_df.sort_index() # Sort by ticker, then date
-
-            else:
-                raise TypeError(f"Unexpected index type from get_historical_prices: {type(data.index)}")
+            return pd.concat(all_results, keys=processed_keys, names=['ticker', 'date']).sort_index()
 
         except DataRetrievalError as dre:
             logger.error(f"Data retrieval error in ADXStrategy: {dre}")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
         except ValueError as ve:
              logger.error(f"Value error during ADX processing: {ve}", exc_info=True)
              return pd.DataFrame()

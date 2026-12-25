@@ -5,7 +5,9 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class DividendYieldStrategy(BaseStrategy):
@@ -32,8 +34,22 @@ class DividendYieldStrategy(BaseStrategy):
         min_criteria_met (int): Minimum number of individual criteria that must be met to generate a buy signal.
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
-        super().__init__(db_config, params)
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.params = params or {
             'min_market_cap': 500e6,
             'min_dividend_yield': 0.03,
@@ -101,9 +117,9 @@ class DividendYieldStrategy(BaseStrategy):
             pd.DataFrame: DataFrame with merged financial statement metrics along with historical close prices.
         """
         # Retrieve financial statements for all tickers
-        bs = self.get_financials(tickers, 'balance_sheet', lookback=None)
-        is_ = self.get_financials(tickers, 'income_statement', lookback=None)
-        cf = self.get_financials(tickers, 'cash_flow', lookback=None)
+        bs = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
+        is_ = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)
+        cf = self.fundamentals_repo.get_financials(tickers, 'cash_flow', lookback=None)
 
         # Reset indexes so that both 'ticker' and 'date' are available
         bs = bs.reset_index() if 'ticker' not in bs.columns else bs.reset_index()
@@ -126,7 +142,7 @@ class DividendYieldStrategy(BaseStrategy):
         merged['date'] = pd.to_datetime(merged['date'])
 
         # Retrieve historical prices for the tickers
-        prices = self.get_historical_prices(tickers, lookback=0)
+        prices = self.price_repo.get_historical_prices(tickers, lookback=0)
         prices = prices.reset_index()  # Expect columns: ticker, date, close, etc.
         prices['date'] = pd.to_datetime(prices['date'])
 
@@ -194,16 +210,16 @@ class DividendYieldStrategy(BaseStrategy):
         df['year'] = df['date'].dt.year
         df = df.sort_values(['ticker', 'date'])
 
-        def cum_unique_div_years(grp):
+        cum_div_years = pd.Series(0, index=df.index, dtype='int64')
+        for _, grp in df.groupby('ticker', sort=False):
             unique_years = set()
-            cum_years = []
-            for _, row in grp.iterrows():
-                if row['dividend_per_share'] > 0:
-                    unique_years.add(row['year'])
-                cum_years.append(len(unique_years))
-            return pd.Series(cum_years, index=grp.index)
-
-        df['cumulative_div_years'] = df.groupby('ticker', group_keys=False).apply(cum_unique_div_years)
+            counts = []
+            for year, dps in zip(grp['year'], grp['dividend_per_share']):
+                if dps > 0:
+                    unique_years.add(year)
+                counts.append(len(unique_years))
+            cum_div_years.loc[grp.index] = counts
+        df['cumulative_div_years'] = cum_div_years
 
         # Dividend growth: percentage change in dividend per share over the previous 4 periods (per ticker)
         df['div_growth'] = df.groupby('ticker')['dividend_per_share'].pct_change(periods=4).fillna(0)

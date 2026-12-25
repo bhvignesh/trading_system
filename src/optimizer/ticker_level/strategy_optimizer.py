@@ -21,6 +21,10 @@ from multiprocessing import Pool, cpu_count
 from functools import partial
 
 from optimizer.ticker_level.performance_evaluator import PerformanceEvaluator
+from src.optimizer.strategy_factory import (
+    create_data_repositories,
+    instantiate_strategy,
+)
 
 # Configure module-level logger
 logger = logging.getLogger(__name__)
@@ -73,6 +77,12 @@ class StrategyOptimizer:
         self.strategy_class = strategy_class
         self.db_config = db_config
         self.search_space = search_space
+        # Repositories are created lazily per process so multiprocessing.Pool
+        # never tries to pickle a live SQLAlchemy Engine.
+        self._engine = None
+        self._price_repo = None
+        self._fundamentals_repo = None
+        self._signal_repo = None
         self.tickers = tickers
         self.start_date = pd.to_datetime(start_date)
         self.end_date = pd.to_datetime(end_date)
@@ -243,6 +253,29 @@ class StrategyOptimizer:
             logger.error(f"Error generating signals: {e}", exc_info=True)
             return {}
 
+    def _get_repos(self):
+        """Return shared repositories for the current process, creating them once."""
+        if self._price_repo is None and self.db_config is not None:
+            (
+                self._engine,
+                self._price_repo,
+                self._fundamentals_repo,
+                self._signal_repo,
+            ) = create_data_repositories(self.db_config)
+        return self._price_repo, self._fundamentals_repo, self._signal_repo
+
+    def _create_strategy(self, params: Dict[str, Any]):
+        """Build a strategy instance reusing shared repositories when supported."""
+        price_repo, fundamentals_repo, signal_repo = self._get_repos()
+        return instantiate_strategy(
+            self.strategy_class,
+            params,
+            db_config=self.db_config,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+            signal_repo=signal_repo,
+        )
+
     def _evaluate_fold(self, params: Dict[str, Any], fold_idx: int) -> Dict[str, Any]:
         """
         Evaluate strategy performance for a single fold.
@@ -258,8 +291,8 @@ class StrategyOptimizer:
         logger.debug(f"Evaluating fold {fold_idx + 1}/{self.cv_folds}: {fold_start.date()} to {fold_end.date()}")
         
         try:
-            # Create strategy instance with given parameters
-            strategy_instance = self.strategy_class(self.db_config, params)
+            # Create strategy instance reusing shared repositories when supported
+            strategy_instance = self._create_strategy(params)
             
             # Generate signals for this fold
             signals_dict = self._generate_signals_batch(strategy_instance, fold_start, fold_end)
@@ -513,12 +546,13 @@ class StrategyOptimizer:
             for key, value in weighted_metrics.items():
                 mlflow.log_metric(f"final_{key}", value)
             
-            # Get company info for each ticker if available
+            # Get company info directly from FundamentalsRepository instead of
+            # constructing a throwaway strategy object just to query metadata.
             company_info = pd.DataFrame()
             try:
-                strategy_instance = self.strategy_class(self.db_config, best_params)
-                if hasattr(strategy_instance, 'get_company_info'):
-                    company_info = strategy_instance.get_company_info(self.tickers)
+                _, fundamentals_repo, _ = self._get_repos()
+                if fundamentals_repo is not None:
+                    company_info = fundamentals_repo.get_company_info(self.tickers)
                     if isinstance(company_info, pd.Series):
                         company_info = company_info.to_frame().T
             except Exception as e:

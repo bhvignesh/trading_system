@@ -7,7 +7,9 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class SchlossLowPBScreenerStrategy(BaseStrategy):
@@ -34,7 +36,14 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
             - 'fallback_to_company_info': Whether to use company info if balance sheet data is insufficient (default: True).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Schloss Low P/B Screener strategy.
 
@@ -48,7 +57,14 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
         }
         if params:
             default_params.update(params)
-        super().__init__(db_config, default_params)
+        super().__init__(
+            db_config=db_config,
+            params=default_params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.params = default_params
 
     def generate_signals(
@@ -86,7 +102,7 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
         """
         try:
             # Retrieve all available historical balance sheet data.
-            bs_raw = self.get_financials(tickers, 'balance_sheet', lookback=None)
+            bs_raw = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
 
             # Ensure that the required columns are available.
             required_columns = ['stockholders_equity', 'ordinary_shares_number']
@@ -146,7 +162,7 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: Processed balance sheet DataFrame sorted by ticker and date.
         """
-        if not isinstance(bs.index, pd.MultiIndex):
+        if 'ticker' not in bs.columns or 'date' not in bs.columns:
             bs = bs.reset_index()
         if 'ticker' not in bs.columns:
             bs['ticker'] = 'N/A'
@@ -181,7 +197,7 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
         max_date = fs_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data.
-        price_df = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+        price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
         if price_df.empty:
             return pd.DataFrame()
 
@@ -196,8 +212,8 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
             price_df.rename(columns={'Date': 'date'}, inplace=True)
         price_df['date'] = pd.to_datetime(price_df['date'])
 
-        price_df.sort_values(['ticker', 'date'], inplace=True)
-        fs_data.sort_values(['ticker', 'date'], inplace=True)
+        price_df.sort_values(['date', 'ticker'], inplace=True)
+        fs_data.sort_values(['date', 'ticker'], inplace=True)
 
         # Align the balance sheet dates with the most recent closing price.
         aligned = pd.merge_asof(
@@ -292,7 +308,7 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
                 ['ticker', 'date', 'currentprice', 'bookvalue', 'price_to_book', 'signal']
         """
         try:
-            info = self.get_company_info(tickers)
+            info = self.fundamentals_repo.get_company_info(tickers)
             if isinstance(info, pd.Series):
                 info = info.to_frame().T
             if 'ticker' not in info.columns:

@@ -3,7 +3,9 @@
 import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 class PiotroskiFScoreStrategy(BaseStrategy):
     """
@@ -46,7 +48,14 @@ class PiotroskiFScoreStrategy(BaseStrategy):
             - moderate_score (int): F-Score threshold for a moderate signal.
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the Piotroski F-Score strategy.
 
@@ -57,7 +66,14 @@ class PiotroskiFScoreStrategy(BaseStrategy):
                 - strong_score (int): F-Score threshold for a strong signal.
                 - moderate_score (int): F-Score threshold for a moderate signal.
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         self.params = params or {
             'min_market_cap': 100e6,
             'strong_score': 7,
@@ -131,9 +147,9 @@ class PiotroskiFScoreStrategy(BaseStrategy):
             pd.DataFrame: Combined DataFrame with columns named like '<column>_<statement_type>'.
         """
         statements = {
-            'income': self.get_financials(tickers, 'income_statement', lookback=None),
-            'balance': self.get_financials(tickers, 'balance_sheet', lookback=None),
-            'cashflow': self.get_financials(tickers, 'cash_flow', lookback=None)
+            'income': self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None),
+            'balance': self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None),
+            'cashflow': self.fundamentals_repo.get_financials(tickers, 'cash_flow', lookback=None)
         }
 
         # Validate that all financial statements are retrieved.
@@ -153,9 +169,10 @@ class PiotroskiFScoreStrategy(BaseStrategy):
         else:
             combined = combined.ffill()
 
-        # Select only the required combined financial columns.
+        # Select only the required combined financial columns and coerce SQLite
+        # TEXT/object values to numeric so arithmetic never fails with str * float.
         required_cols = self._get_required_columns()
-        combined = combined[required_cols]
+        combined = combined[required_cols].apply(pd.to_numeric, errors='coerce')
         return combined
 
     def _get_required_columns(self) -> list:
@@ -194,7 +211,7 @@ class PiotroskiFScoreStrategy(BaseStrategy):
         from_date = start_date if start_date else date_index.min().strftime("%Y-%m-%d")
         to_date = end_date if end_date else date_index.max().strftime("%Y-%m-%d")
 
-        prices = self.get_historical_prices(
+        prices = self.price_repo.get_historical_prices(
             tickers, 
             from_date=from_date, 
             to_date=to_date

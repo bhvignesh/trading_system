@@ -1,6 +1,7 @@
 # trading_system/src/collectors/base_collector.py
 
 import logging
+import zlib
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -10,6 +11,8 @@ from sqlalchemy import inspect, text, DDL, MetaData, Table, Column, String, Date
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from tenacity import retry, stop_after_attempt, wait_fixed, retry_if_exception_type
+
+from src.data import QueryExecutor, SignalRepository
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +31,11 @@ class BaseCollector(ABC):
             db_engine (Engine): The SQLAlchemy database engine instance.
         """
         self.engine = db_engine
+        self._signal_repo = (
+            SignalRepository(QueryExecutor(db_engine), logger=logger)
+            if db_engine is not None
+            else None
+        )
         self._ensure_system_tables()
 
     def _ensure_system_tables(self):
@@ -175,10 +183,10 @@ class BaseCollector(ABC):
         if not all_tickers:
             return []
             
-        # Group tickers into 30 buckets based on hash
+        # Group tickers into 30 buckets using a deterministic checksum across runs
         ticker_buckets = {}
         for ticker in all_tickers:
-            bucket = hash(ticker) % 30
+            bucket = zlib.crc32(ticker.encode("utf-8")) % 30
             if bucket not in ticker_buckets:
                 ticker_buckets[bucket] = []
             ticker_buckets[bucket].append(ticker)
@@ -188,42 +196,16 @@ class BaseCollector(ABC):
         return ticker_buckets.get(cycle_bucket, [])
 
     def save_signals(self, signals_df: pd.DataFrame, strategy_name: str):
-        """
-        Store trading signals in the database.
-
-        The method enriches the DataFrame with the strategy name and timestamp before performing
-        a bulk insert. If required columns are missing, an error is logged.
-
-        Args:
-            signals_df (pd.DataFrame): DataFrame containing signal data.
-            strategy_name (str): The name of the strategy generating these signals.
-        """
-        if signals_df.empty:
+        """Delegate signal storage to SignalRepository while preserving log-on-error behavior."""
+        if signals_df.empty or self._signal_repo is None:
             return
-            
-        # Prepare signals data
-        signals_data = signals_df.copy()
-        signals_data['strategy_name'] = strategy_name
-        signals_data['created_at'] = datetime.now()
-        
-        # Ensure required columns exist
-        required_cols = ['ticker', 'date', 'signal', 'signal_strength']
-        missing_cols = [col for col in required_cols if col not in signals_data.columns]
-        if missing_cols:
-            logger.error(f"Missing required columns for signals: {missing_cols}")
-            return
-            
         try:
-            with self._db_connection() as conn:
-                signals_data.to_sql(
-                    'signals',
-                    conn,
-                    if_exists='append',
-                    index=False,
-                    method='multi',
-                    chunksize=1000
-                )
-            logger.info(f"Saved {len(signals_data)} signals for strategy {strategy_name}")
+            self._signal_repo.save_signals(
+                signals_df=signals_df,
+                strategy_name=strategy_name,
+                confidence=None,
+                metadata=None,
+            )
         except Exception as e:
             logger.error(f"Error saving signals: {e}")
 

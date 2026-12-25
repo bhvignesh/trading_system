@@ -4,9 +4,59 @@ import pandas as pd
 import numpy as np
 import logging
 from typing import Dict, Optional, Union, List
+from numba import njit
+
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
+
+
+@njit(cache=True)
+def _compute_aroon_numba(high_values: np.ndarray, low_values: np.ndarray, lookback: int):
+    """
+    Numba-accelerated core for Aroon Up/Down calculations.
+    """
+    n = high_values.shape[0]
+    aroon_up = np.full(n, np.nan, dtype=np.float64)
+    aroon_down = np.full(n, np.nan, dtype=np.float64)
+
+    for i in range(lookback - 1, n):
+        start = i - lookback + 1
+
+        max_val = high_values[start]
+        min_val = low_values[start]
+        if np.isnan(max_val) or np.isnan(min_val):
+            continue
+
+        max_idx = 0
+        min_idx = 0
+        has_nan = False
+
+        for j in range(1, lookback):
+            h = high_values[start + j]
+            l = low_values[start + j]
+
+            if np.isnan(h) or np.isnan(l):
+                has_nan = True
+                break
+
+            if h > max_val:
+                max_val = h
+                max_idx = j
+
+            if l < min_val:
+                min_val = l
+                min_idx = j
+
+        if has_nan:
+            continue
+
+        aroon_up[i] = (max_idx + 1) / lookback * 100.0
+        aroon_down[i] = (min_idx + 1) / lookback * 100.0
+
+    return aroon_up, aroon_down
+
 
 class AroonStrategy(BaseStrategy):
     """
@@ -51,8 +101,16 @@ class AroonStrategy(BaseStrategy):
     Supports processing of a single ticker (str) or multiple tickers (List[str]). When multiple tickers
     are provided, vectorized (group-by-ticker) operations are used for speed.
     """
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
-        super().__init__(db_config, params)
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
+        super().__init__(db_config=db_config, params=params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
         self.lookback = int(self.params.get('lookback', 25))
         self.aroon_up_threshold = int(self.params.get('aroon_up_threshold', 70))
         self.aroon_down_threshold = int(self.params.get('aroon_down_threshold', 30))
@@ -69,36 +127,46 @@ class AroonStrategy(BaseStrategy):
     def _calculate_aroon(self, high: pd.Series, low: pd.Series) -> pd.DataFrame:
         """
         Compute Aroon Up, Aroon Down, Aroon Oscillator, and normalized signal strength.
-        
+
         Mathematically:
           - Aroon Up   = ((np.argmax(high over lookback window) + 1) / lookback) * 100
           - Aroon Down = ((np.argmin(low over lookback window) + 1) / lookback) * 100
           - Aroon Oscillator = Aroon Up - Aroon Down
           - signal_strength = |Aroon Oscillator| / (rolling_std(Aroon Oscillator) + 1e-6)
-          
+
         Args:
             high (pd.Series): High prices.
             low (pd.Series): Low prices.
-            
+
         Returns:
             pd.DataFrame: DataFrame with columns 'aroon_up', 'aroon_down', 'aroon_osc', and 'signal_strength'.
         """
-        # Compute Aroon Up and Aroon Down using a rolling window calculation.
-        # The lambda functions work on the rolling window array.
-        high_window = high.rolling(window=self.lookback, min_periods=self.lookback)
-        low_window = low.rolling(window=self.lookback, min_periods=self.lookback)
-        aroon_up = high_window.apply(lambda x: (np.argmax(x) + 1) / self.lookback * 100, raw=True)
-        aroon_down = low_window.apply(lambda x: (np.argmin(x) + 1) / self.lookback * 100, raw=True)
+        lookback = self.lookback
 
-        # Calculate the oscillator and its normalized strength.
+        try:
+            high_values = high.to_numpy(dtype=np.float64, copy=False)
+            low_values = low.to_numpy(dtype=np.float64, copy=False)
+            aroon_up_arr, aroon_down_arr = _compute_aroon_numba(high_values, low_values, lookback)
+
+            aroon_up = pd.Series(aroon_up_arr, index=high.index, dtype=np.float64)
+            aroon_down = pd.Series(aroon_down_arr, index=high.index, dtype=np.float64)
+        except Exception as exc:
+            self.logger.debug(
+                "Numba Aroon kernel failed (%s). Falling back to pandas rolling apply.",
+                exc
+            )
+            high_window = high.rolling(window=lookback, min_periods=lookback)
+            low_window = low.rolling(window=lookback, min_periods=lookback)
+
+            aroon_up = high_window.apply(lambda x: (np.argmax(x) + 1) / lookback * 100, raw=True)
+            aroon_down = low_window.apply(lambda x: (np.argmin(x) + 1) / lookback * 100, raw=True)
+
         aroon_osc = aroon_up - aroon_down
-        # Compute rolling standard deviation over the same window.
-        osc_std = aroon_osc.rolling(window=self.lookback, min_periods=self.lookback).std()
+        osc_std = aroon_osc.rolling(window=lookback, min_periods=lookback).std()
         signal_strength = (aroon_osc.abs() / (osc_std + 1e-6)).fillna(0)
 
-        # Apply smoothing if specified
         signal_smoothing = int(self.params.get('signal_smoothing', 1))
-        
+
         if signal_smoothing > 1:
             aroon_up = aroon_up.rolling(window=signal_smoothing).mean()
             aroon_down = aroon_down.rolling(window=signal_smoothing).mean()
@@ -123,7 +191,7 @@ class AroonStrategy(BaseStrategy):
 
         Args:
             df (pd.DataFrame): DataFrame including at least 'aroon_up' and 'aroon_down'.
-            
+
         Returns:
             pd.Series: Integer signals (1 for long, -1 for short, 0 for flat).
         """
@@ -135,7 +203,6 @@ class AroonStrategy(BaseStrategy):
             raw_signals = np.where(short_cond, -1, raw_signals)
         else:
             raw_signals = np.where(short_cond, 0, raw_signals)
-        # Forward fill previous nonzero signals.
         signals = pd.Series(raw_signals, index=df.index).replace(0, np.nan).ffill().fillna(0)
         return signals.astype(int)
 
@@ -148,37 +215,30 @@ class AroonStrategy(BaseStrategy):
             df (pd.DataFrame): Price data with at least 'open', 'high', 'low', 'close'.
             initial_position (int): Starting position.
             latest_only (bool): Whether to return only the most recent signal.
-            
+
         Returns:
             pd.DataFrame: Processed DataFrame with computed indicators, signals, risk-managed returns,
                           and additional columns for backtesting.
         """
-        # Validate that sufficient records exist.
         min_records = self.lookback if latest_only else 2 * self.lookback
         if not self._validate_data(df, min_records=min_records):
             return pd.DataFrame()
 
-        # Compute the Aroon indicators.
         aroon_df = self._calculate_aroon(df['high'], df['low'])
         df = df.join(aroon_df)
 
-        # Generate raw trading signals and assign to the DataFrame.
         df['signal'] = self._generate_raw_signals(df)
 
         if not latest_only:
-            # Apply the Risk Manager to get risk-managed positions, returns, and exit types.
             df = self.risk_manager.apply(df, initial_position=initial_position)
-            # Calculate daily returns and derive strategy returns.
             df['daily_return'] = df['close'].pct_change(fill_method=None).fillna(0)
             df['strategy_return'] = df['position'].shift(1) * df['daily_return']
-            # Rename risk management specific columns for downstream consistency.
             df.rename(columns={
                 'return': 'rm_strategy_return',
                 'cumulative_return': 'rm_cumulative_return',
                 'exit_type': 'rm_action'
             }, inplace=True)
         else:
-            # When forecasting for the latest signal, restrict columns.
             df = df[['open', 'high', 'low', 'close', 'aroon_up', 'aroon_down', 'aroon_osc', 'signal_strength', 'signal']].iloc[[-1]]
         return df
 
@@ -193,70 +253,41 @@ class AroonStrategy(BaseStrategy):
         """
         Retrieve historical data and generate trading signals with integrated risk management.
 
-        For each ticker, the method:
-          1. Retrieves historical price data (from a specified date range for backtesting or a minimal
-             lookback slice for real-time forecasting).
-          2. Computes the Aroon indicators (Aroon Up, Aroon Down, Aroon Oscillator, and signal strength).
-          3. Generates raw trading signals:
-             - Long (1) when Aroon Up ≥ 70 and Aroon Down ≤ 30.
-             - Short (-1) when Aroon Up ≤ 30 and Aroon Down ≥ 70 (if not long_only).
-             The signals are forward filled until a reversal.
-          4. When in backtest mode (latest_only is False), applies risk management to adjust the entry/exit
-             prices by incorporating slippage, transaction costs, stop loss and take profit thresholds.
-             Risk-managed columns such as 'rm_strategy_return', 'rm_cumulative_return', and 'rm_action'
-             are produced. Daily returns and strategy returns (using prior-day positions) are also computed.
-          5. For real-time signals (latest_only is True), returns only the last row with essential columns.
-
         Args:
             ticker (str or List[str]): Stock ticker symbol or list of tickers.
             start_date (str, optional): Backtest start date in 'YYYY-MM-DD' format.
             end_date (str, optional): Backtest end date in 'YYYY-MM-DD' format.
             initial_position (int): Starting trading position (default: 0).
             latest_only (bool): If True, returns only the final row of each ticker for forecasting.
-            
+
         Returns:
-            pd.DataFrame: Consolidated DataFrame containing for each ticker:
-                - 'open', 'high', 'low', 'close'  : Price references.
-                - 'aroon_up', 'aroon_down', 'aroon_osc', 'signal_strength'
-                - 'signal'                        : Raw trading signal.
-                - (For backtests) 'daily_return', 'strategy_return',
-                  'position', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action'
-                When latest_only is True, only a minimal set of columns is returned.
+            pd.DataFrame: Consolidated DataFrame containing computed indicators and risk-managed outputs.
         """
-        # Process multiple tickers (vectorized group-by) or a single ticker.
-        if isinstance(ticker, list):
-            # For multiple tickers, retrieve data using the base class method.
-            if latest_only:
-                df = self.get_historical_prices(ticker, lookback=self.lookback)
-            else:
-                df = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
-            if df.empty:
-                return df
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
 
-            # Process each ticker's data group separately.
-            def process_group(group: pd.DataFrame) -> pd.DataFrame:
-                return self._process_single_ticker(group, initial_position, latest_only)
-
-            df_processed = df.groupby(level='ticker', group_keys=False).apply(process_group)
-
-            return df_processed
-
+        if latest_only:
+            df = self.price_repo.get_historical_prices(tickers_list, lookback=self.lookback)
         else:
-            # Single ticker processing.
-            if latest_only:
-                df = self.get_historical_prices(ticker, lookback=self.lookback)
-            else:
-                df = self.get_historical_prices(ticker, from_date=start_date, to_date=end_date)
-            return self._process_single_ticker(df, initial_position, latest_only)
+            df = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
+        if df.empty:
+            return pd.DataFrame(index=empty_index)
+
+        def process_group(group: pd.DataFrame) -> pd.DataFrame:
+            return self._process_single_ticker(group, initial_position, latest_only)
+
+        return df.groupby(level='ticker', group_keys=False).apply(process_group).sort_index()
 
     def _validate_data(self, df: pd.DataFrame, min_records: int = 1) -> bool:
         """
         Validate that the provided historical price data has at least the required number of records.
-        
+
         Args:
             df (pd.DataFrame): DataFrame with historical prices.
             min_records (int): Minimum number of records required.
-            
+
         Returns:
             bool: True if the data is sufficient for processing; otherwise, False.
         """

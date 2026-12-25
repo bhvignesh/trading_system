@@ -1,4 +1,6 @@
 scripts/
+# Ignore virtual environments
+.venv/
 # Ignore Python cache files
 __pycache__/
 *.py[cod]
@@ -9,7 +11,7 @@ notebooks/old/
 test_trading_system.db
 src/data/trading_system.db
 src/data/trading_system.db-journal
-data/
+/data/
 mlruns/
 cache_dir/
 hyperopt_cache/

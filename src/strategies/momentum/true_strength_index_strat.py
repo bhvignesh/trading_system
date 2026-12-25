@@ -6,7 +6,8 @@ import logging
 from typing import Dict, Optional, Union, List, Tuple
 
 # Assuming these imports are correct relative to the project structure
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, PriceRepository
+from src.strategies.base_strat import BaseStrategy, normalize_tickers
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig # Added for type hinting __init__
 
@@ -57,7 +58,13 @@ class TSIStrategy(BaseStrategy):
         - transaction_cost_pct (float): Transaction cost per transaction (default: 0.001).
     """
 
-    def __init__(self, db_config: DatabaseConfig, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+    ):
         """
         Initialize the TSIStrategy.
 
@@ -81,7 +88,9 @@ class TSIStrategy(BaseStrategy):
         # Merge provided params with defaults, prioritizing provided ones
         merged_params = {**default_params, **params}
 
-        super().__init__(db_config, merged_params) # Pass merged params to BaseStrategy
+        super().__init__(db_config=db_config, params=merged_params, price_repo=price_repo)
+        if self.price_repo is None:
+            raise ValueError("Either price_repo or db_config must be provided.")
 
         # --- Strategy Parameters ---
         self.long_period = int(self.params['long_period'])
@@ -148,127 +157,79 @@ class TSIStrategy(BaseStrategy):
             DataRetrievalError: If data fetching fails or data is insufficient.
             ValueError: If parameters are invalid.
         """
-        self.logger.info(f"Generating TSI signals for {ticker} from {start_date} to {end_date}")
+        tickers_list = normalize_tickers(ticker)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not tickers_list:
+            return pd.DataFrame(index=empty_index)
+
+        self.logger.info(f"Generating TSI signals for {tickers_list} from {start_date} to {end_date}")
 
         try:
-            # 1. Fetch Data with Lookback Buffer
-            # Use get_historical_prices from BaseStrategy
-            prices_df = self.get_historical_prices(
-                tickers=ticker,
+            prices_df = self.price_repo.get_historical_prices(
+                tickers=tickers_list,
                 from_date=start_date,
                 to_date=end_date,
-                lookback=self.lookback_buffer # Use calculated lookback
+                lookback=self.lookback_buffer,
             )
 
             if prices_df.empty:
-                self.logger.warning(f"No price data found for {ticker} in the given range/lookback.")
-                return pd.DataFrame()
+                self.logger.warning(f"No price data found for {tickers_list} in the given range/lookback.")
+                return pd.DataFrame(index=empty_index)
 
-            # 2. Process Single or Multiple Tickers
+            initial_positions_dict = (
+                initial_position
+                if isinstance(initial_position, dict)
+                else {t: initial_position for t in tickers_list}
+            )
+
             results_list = []
-            is_multi_ticker = isinstance(ticker, list) and len(ticker) > 1
+            processed_keys = []
+            for ticker_name, group_df in prices_df.groupby(level='ticker', sort=False):
+                single_ticker_df = group_df.droplevel('ticker')
+                if not self._validate_data(single_ticker_df, min_records=self.min_calculation_records):
+                    self.logger.warning(
+                        f"Insufficient data for {ticker_name} after lookback "
+                        f"({len(single_ticker_df)} < {self.min_calculation_records}). Skipping."
+                    )
+                    continue
 
-            if is_multi_ticker:
-                # Ensure input was MultiIndex or handle DataFrame with 'ticker' column if needed
-                if not isinstance(prices_df.index, pd.MultiIndex):
-                     # This case might occur if get_historical_prices logic changes, add safety check
-                     if 'ticker' not in prices_df.columns:
-                         raise ValueError("Multi-ticker price data lacks MultiIndex and 'ticker' column.")
-                     # If 'ticker' column exists, set MultiIndex (ticker, date)
-                     prices_df['date'] = pd.to_datetime(prices_df['date']) # Ensure date is datetime
-                     prices_df = prices_df.set_index(['ticker', 'date']).sort_index()
-                     if not isinstance(prices_df.index, pd.MultiIndex): # Check conversion
-                          raise ValueError("Failed to set MultiIndex for multi-ticker data.")
+                signals_calculated = self._calculate_signals_single(single_ticker_df)
+                ticker_initial_pos = initial_positions_dict.get(ticker_name, 0)
+                rm_applied = self.risk_manager.apply(signals_calculated, ticker_initial_pos)
+                results_list.append(rm_applied)
+                processed_keys.append(ticker_name)
 
+            if not results_list:
+                self.logger.warning("No tickers had sufficient data or produced results.")
+                return pd.DataFrame(index=empty_index)
 
-                initial_positions_dict = initial_position if isinstance(initial_position, dict) else {ticker: initial_position for ticker in ticker}
+            final_df = pd.concat(
+                results_list, keys=processed_keys, names=['ticker', 'date']
+            ).sort_index()
 
-                for ticker_name, group_df in prices_df.groupby(level=0):
-                    self.logger.debug(f"Processing ticker: {ticker_name}")
-                    # Drop the ticker level for processing, index becomes DatetimeIndex
-                    single_ticker_df = group_df.droplevel(0)
-
-                    # Validate data length for this specific ticker
-                    if not self._validate_data(single_ticker_df, min_records=self.min_calculation_records):
-                        self.logger.warning(f"Insufficient data for {ticker_name} after lookback ({len(single_ticker_df)} < {self.min_calculation_records}). Skipping.")
-                        continue
-
-                    # Calculate signals for this ticker
-                    signals_calculated = self._calculate_signals_single(single_ticker_df)
-
-                    # Apply Risk Management
-                    ticker_initial_pos = initial_positions_dict.get(ticker_name, 0) # Get specific initial pos
-                    rm_applied = self.risk_manager.apply(signals_calculated, ticker_initial_pos)
-
-                    # Add ticker identifier back for concatenation
-                    rm_applied['ticker'] = ticker_name
-                    results_list.append(rm_applied)
-
-                if not results_list:
-                    self.logger.warning("No tickers had sufficient data or produced results.")
-                    return pd.DataFrame()
-
-                # Combine results and set MultiIndex
-                final_df = pd.concat(results_list)
-                final_df['date'] = final_df.index # Index is date, move to column
-                final_df['date'] = pd.to_datetime(final_df['date'])
-                final_df = final_df.set_index(['ticker', 'date']).sort_index()
-
-            else: # Single Ticker
-                ticker_name = ticker if isinstance(ticker, str) else ticker[0]
-                self.logger.debug(f"Processing single ticker: {ticker_name}")
-
-                # Validate data length
-                if not self._validate_data(prices_df, min_records=self.min_calculation_records):
-                    self.logger.warning(f"Insufficient data for {ticker_name} after lookback ({len(prices_df)} < {self.min_calculation_records}).")
-                    return pd.DataFrame() # Return empty if not enough data
-
-                # Calculate signals
-                signals_calculated = self._calculate_signals_single(prices_df)
-
-                # Apply Risk Management
-                single_initial_pos = initial_position if isinstance(initial_position, int) else initial_position.get(ticker_name, 0)
-                final_df = self.risk_manager.apply(signals_calculated, single_initial_pos)
-
-
-            # 3. Final Output Handling
             if latest_only:
-                if is_multi_ticker:
-                     # Check if index is MultiIndex before grouping
-                    if isinstance(final_df.index, pd.MultiIndex):
-                        return final_df.groupby(level=0).tail(1)
-                    else:
-                         # Should not happen if multi-ticker logic is correct, but fallback
-                         return final_df.iloc[[-1]]
-                else:
-                    return final_df.iloc[[-1]]
-            else:
-                # Ensure correct column order (adjust as needed for compatibility)
-                # Keep RM outputs as they are named: 'position', 'return', 'cumulative_return', 'exit_type'
-                # Required by framework: 'close', 'signal', 'position'
-                # Useful info: 'open', 'high', 'low', TSI indicators, RM return/cum_return/exit_type
-                output_cols = [
-                    'open', 'high', 'low', 'close', # Prices
-                    'tsi', 'signal_line', 'strength', # Indicators
-                    'signal', # Raw signal
-                    'position', 'return', 'cumulative_return', 'exit_type' # RM Output
-                ]
-                # Ensure all expected columns exist, add NaN if missing (shouldn't happen ideally)
-                for col in output_cols:
-                     if col not in final_df.columns:
-                          final_df[col] = np.nan
-                return final_df[output_cols]
+                return final_df.groupby(level='ticker', group_keys=False).tail(1)
+
+            output_cols = [
+                'open', 'high', 'low', 'close',
+                'tsi', 'signal_line', 'strength',
+                'signal',
+                'position', 'return', 'cumulative_return', 'exit_type',
+            ]
+            for col in output_cols:
+                if col not in final_df.columns:
+                    final_df[col] = np.nan
+            return final_df[output_cols]
 
         except DataRetrievalError as e:
             self.logger.error(f"Data retrieval error for {ticker}: {e}")
-            raise # Re-raise specific error
+            raise
         except ValueError as e:
             self.logger.error(f"Parameter validation error: {e}")
-            raise # Re-raise specific error
+            raise
         except Exception as e:
             self.logger.error(f"Unexpected error generating signals for {ticker}: {e}", exc_info=True)
-            # Return empty DataFrame on unexpected errors
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
 
     def _calculate_signals_single(self, prices: pd.DataFrame) -> pd.DataFrame:

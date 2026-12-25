@@ -20,7 +20,9 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 from datetime import datetime
 
-from src.strategies.base_strat import BaseStrategy, DataRetrievalError
+from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.database.config import DatabaseConfig
+from src.strategies.base_strat import BaseStrategy
 
 
 class InsiderActivistInvestorStrategy(BaseStrategy):
@@ -47,7 +49,14 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
                                  (default: ["Carl Icahn", "Bill Ackman"]).
     """
 
-    def __init__(self, db_config, params: Optional[Dict] = None):
+    def __init__(
+        self,
+        db_config: Optional[DatabaseConfig] = None,
+        params: Optional[Dict] = None,
+        *,
+        price_repo: Optional[PriceRepository] = None,
+        fundamentals_repo: Optional[FundamentalsRepository] = None,
+    ):
         """
         Initialize the InsiderActivistInvestorStrategy.
 
@@ -62,7 +71,14 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
                         'activist_names': ["Carl Icahn", "Bill Ackman"]
                     }
         """
-        super().__init__(db_config, params)
+        super().__init__(
+            db_config=db_config,
+            params=params,
+            price_repo=price_repo,
+            fundamentals_repo=fundamentals_repo,
+        )
+        if self.price_repo is None or self.fundamentals_repo is None:
+            raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
         # Set default parameters optimized for the Indian market (NSE/BSE), which you can override.
         self.params = params or {
             'insider_weight': 1.0,
@@ -113,13 +129,13 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
         """
         try:
             # Step 1: Retrieve balance sheet financial statement dates.
-            bs = self.get_financials(tickers, 'balance_sheet', lookback=None)
+            bs = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
             if bs.empty:
                 self.logger.warning("No balance sheet data retrieved for tickers: %s", tickers)
                 return pd.DataFrame()
 
-            # If the DataFrame is multi-indexed (ticker, date), reset index to have explicit columns.
-            if isinstance(bs.index, pd.MultiIndex):
+            # Ensure 'ticker' and 'date' are explicit columns for both single- and multi-ticker indexes.
+            if 'ticker' not in bs.columns or 'date' not in bs.columns:
                 bs = bs.reset_index()
             # Ensure we have the necessary 'ticker' and 'date' columns.
             if 'ticker' not in bs.columns or 'date' not in bs.columns:
@@ -131,7 +147,7 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
             bs = bs[['ticker', 'date']].sort_values(['ticker', 'date'])
 
             # Step 2: Retrieve company info for ticker(s) to get insider and activist information.
-            cinfo = self.get_company_info(tickers)
+            cinfo = self.fundamentals_repo.get_company_info(tickers)
             # Ensure cinfo is a DataFrame with a 'ticker' column.
             if isinstance(cinfo, pd.Series):
                 # Single ticker; convert to DataFrame.
@@ -172,17 +188,19 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
             # Determine the date range to retrieve price data.
             min_date = merged['date'].min().strftime('%Y-%m-%d')
             max_date = merged['date'].max().strftime('%Y-%m-%d')
-            price_data = self.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+            price_data = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
             if price_data.empty:
                 self.logger.warning("No price data retrieved for tickers: %s", tickers)
                 merged['close'] = np.nan
             else:
-                # Reset index if necessary so that 'ticker' and 'date' become explicit columns.
-                if isinstance(price_data.index, pd.MultiIndex):
+                # Reset index so 'ticker' and 'date' become explicit columns.
+                if 'ticker' not in price_data.columns or 'date' not in price_data.columns:
                     price_data = price_data.reset_index()
+                if 'ticker' not in price_data.columns:
+                    price_data['ticker'] = tickers if isinstance(tickers, str) else tickers[0]
                 price_data['date'] = pd.to_datetime(price_data['date'])
-                price_data = price_data.sort_values(['ticker', 'date'])
-                merged = merged.sort_values(['ticker', 'date'])
+                price_data = price_data.sort_values(['date', 'ticker'])
+                merged = merged.sort_values(['date', 'ticker'])
                 # Use merge_asof to align each financial statement date with the most recent available closing price.
                 merged = pd.merge_asof(
                     merged,

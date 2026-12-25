@@ -414,7 +414,10 @@ class StrategyOptimizer:
                           if isinstance(v, pd.DataFrame) and 'position' in v.columns
                       }
                       if valid_signals_dict_for_indiv:
-                           ticker_metrics_individual, _ = PerformanceEvaluator.compute_multi_ticker_metrics(valid_signals_dict_for_indiv)
+                           ticker_metrics_individual = {
+                               tk: PerformanceEvaluator.compute_single_asset_metrics(df_tk)
+                               for tk, df_tk in valid_signals_dict_for_indiv.items()
+                           }
                  else:
                       logger.info(f"Fold {fold_idx + 1}: Skipping individual ticker metrics (no 'position' column found in any valid signal DataFrame).")
             except Exception as e_ticker:

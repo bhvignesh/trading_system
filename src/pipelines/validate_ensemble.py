@@ -55,6 +55,7 @@ def simulate_factor_portfolio(
     close_wide: pd.DataFrame,
     *,
     top_pct: float = 0.10,
+    hold_pct: Optional[float] = None,
     rebalance_freq: int = 5,
     cost_bps_one_way: float = 15.0,
     exposure_series: Optional[pd.Series] = None,
@@ -63,9 +64,10 @@ def simulate_factor_portfolio(
 
     Strictly zero lookahead:
       - Factor rank computed at close ``t`` sets target weights for close ``t+1`` onward.
+      - Optional ``hold_pct`` (e.g., enter top 10%, hold until drops below top 30%)
+        implements an institutional hysteresis / no-trade buffer to cut turnover.
       - Rebalances every ``rebalance_freq`` trading days to control turnover.
-      - Deducts ``cost_bps_one_way`` on ``0.5 * sum(|w_t - w_{t-1}|)`` round-trip turnover
-        (i.e. ``cost_bps_one_way * sum(|w_t - w_{t-1}|)`` across buys & sells).
+      - Deducts ``cost_bps_one_way`` on total absolute weight traded (buys + sells).
     """
     common_idx = factor_panel.index.intersection(close_wide.index)
     common_cols = factor_panel.columns.intersection(close_wide.columns)
@@ -76,19 +78,36 @@ def simulate_factor_portfolio(
     closes = close_wide.loc[common_idx, common_cols]
     rets = closes.pct_change(fill_method=None)
 
-    # Compute target weights on rebalance days only, then forward-fill between rebalances
-    threshold = 1.0 - 2.0 * top_pct  # since scores are rank-normalized in [-1, +1]
-    selected = (scores >= threshold) & scores.notna()
-    counts = selected.sum(axis=1).replace(0, np.nan)
-    daily_target = selected.astype(float).div(counts, axis=0).fillna(0.0)
-
-    if rebalance_freq > 1:
-        rebal_mask = (np.arange(len(daily_target)) % rebalance_freq) == 0
-        target_w = daily_target.copy()
-        target_w.loc[~rebal_mask] = np.nan
-        target_w = target_w.ffill().fillna(0.0)
+    enter_thr = 1.0 - 2.0 * top_pct  # scores are rank-normalized in [-1, +1]
+    if hold_pct is not None and hold_pct > top_pct:
+        exit_thr = 1.0 - 2.0 * hold_pct
+        score_vals = scores.to_numpy(dtype=float)
+        n_rows, n_cols = score_vals.shape
+        held = np.zeros((n_rows, n_cols), dtype=bool)
+        for t in range(n_rows):
+            if t == 0 or (rebalance_freq <= 1) or (t % rebalance_freq == 0):
+                prev = held[t - 1] if t > 0 else np.zeros(n_cols, dtype=bool)
+                valid = np.isfinite(score_vals[t])
+                enter = valid & (score_vals[t] >= enter_thr)
+                keep = prev & valid & (score_vals[t] >= exit_thr)
+                held[t] = enter | keep
+            else:
+                held[t] = held[t - 1]
+        selected = pd.DataFrame(held, index=scores.index, columns=scores.columns)
+        counts = selected.sum(axis=1).replace(0, np.nan)
+        target_w = selected.astype(float).div(counts, axis=0).fillna(0.0)
     else:
-        target_w = daily_target
+        selected = (scores >= enter_thr) & scores.notna()
+        counts = selected.sum(axis=1).replace(0, np.nan)
+        daily_target = selected.astype(float).div(counts, axis=0).fillna(0.0)
+
+        if rebalance_freq > 1:
+            rebal_mask = (np.arange(len(daily_target)) % rebalance_freq) == 0
+            target_w = daily_target.copy()
+            target_w.loc[~rebal_mask] = np.nan
+            target_w = target_w.ffill().fillna(0.0)
+        else:
+            target_w = daily_target
 
     if exposure_series is not None:
         exp_aligned = exposure_series.reindex(common_idx).ffill().fillna(1.0)

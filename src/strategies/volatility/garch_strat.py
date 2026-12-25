@@ -380,10 +380,10 @@ class GARCHModel(BaseStrategy): # GARCHModel still inherits from BaseStrategy
         
         processed_results = []
         try:
-            # Set a timeout for tasks if they might hang indefinitely
-            # For example, timeout=300 seconds per task.
-            # backend="loky" is default if prefer="processes"
-            processed_results = Parallel(n_jobs=self.n_jobs, prefer="processes", timeout=600)(tasks)
+            parallel_kwargs = {"n_jobs": self.n_jobs, "prefer": "processes"}
+            if self.n_jobs != 1:
+                parallel_kwargs["timeout"] = 600
+            processed_results = Parallel(**parallel_kwargs)(tasks)
         except Exception as e: 
             self.logger.error(f"Parallel GARCH signal generation failed: {e}", exc_info=True)
             # Depending on joblib version and specific error (e.g. TimeoutError),

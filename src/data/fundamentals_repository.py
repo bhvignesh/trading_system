@@ -42,10 +42,12 @@ class FundamentalsRepository:
         executor: QueryExecutor,
         cache: Optional[TTLCache] = None,
         logger: Optional[logging.Logger] = None,
+        filing_lag_days: int = 0,
     ) -> None:
         self.executor = executor
         self.cache = cache
         self.logger = logger or logging.getLogger(__name__)
+        self.filing_lag_days = max(0, int(filing_lag_days))
 
     def get_company_info(
         self,
@@ -112,6 +114,7 @@ class FundamentalsRepository:
         lookback: Optional[int] = None,
         data_source: str = "yfinance",
         columns: Optional[List[str]] = None,
+        filing_lag_days: Optional[int] = None,
     ) -> pd.DataFrame:
         """Retrieve financial statement rows for one or more tickers.
 
@@ -122,12 +125,16 @@ class FundamentalsRepository:
             lookback: Optional max number of most-recent periods per ticker.
             data_source: Source identifier stored in the table.
             columns: Optional subset of columns to retrieve.
+            filing_lag_days: Optional calendar-day reporting lag added to
+                statement dates (e.g., 60 days for SEBI annual filings) to
+                prevent lookahead bias in historical backtests.
 
         Raises:
             ValueError: If ``statement_type`` is not recognized.
         """
+        lag_days = self.filing_lag_days if filing_lag_days is None else max(0, int(filing_lag_days))
         cache_key = (
-            f"financials_{tickers}_{statement_type}_{lookback}_{data_source}_{columns}"
+            f"financials_{tickers}_{statement_type}_{lookback}_{data_source}_{columns}_{lag_days}"
         )
         if self.cache is not None:
             cached = self.cache.get(cache_key)
@@ -176,6 +183,8 @@ class FundamentalsRepository:
         if not df.empty:
             df = _coerce_numeric_columns(df)
             df["date"] = pd.to_datetime(df["date"])
+            if lag_days > 0:
+                df["date"] = df["date"] + pd.Timedelta(days=lag_days)
             if isinstance(tickers, list):
                 df = df.set_index(["ticker", "date"]).sort_index()
                 if lookback:

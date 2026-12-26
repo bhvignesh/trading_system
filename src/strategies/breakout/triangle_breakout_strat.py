@@ -145,7 +145,9 @@ class TriangleBreakout(BaseStrategy):
             vol_confirm = self.params['volume_confirm']
             min_patt_size = self.params['min_pattern_size']
             long_only_flag = self.params['long_only']
-            x_predict = max_lb - 1
+            # Window spans [i - max_lb, ..., i - 1] (relative x in 0..max_lb-1);
+            # current breakout bar i is at relative x = max_lb (#66).
+            x_predict = max_lb
 
             upper_line_values = np.full(n_rows, np.nan, dtype=np.float64)
             lower_line_values = np.full(n_rows, np.nan, dtype=np.float64)

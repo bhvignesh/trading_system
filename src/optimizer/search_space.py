@@ -159,6 +159,7 @@ triangle_breakout_strat_search_space = {
     # Breakout parameters
     'breakout_threshold': hp.loguniform('breakout_threshold', np.log(0.003), np.log(0.015)),  # Price movement required to confirm breakout
     'volume_confirm': hp.choice('volume_confirm', [True, False]),  # Whether to require volume confirmation
+    'long_only': hp.choice('long_only', [True, False]),  # Restrict to long-only positions (#67)
     
     # Risk management parameters
     'stop_loss_pct': hp.uniform('stop_loss_pct', 0.04, 0.08),  # Stop loss percentage
@@ -186,6 +187,7 @@ volume_breakout_strat_search_space = {
     'use_atr_filter': hp.choice('use_atr_filter', [True, False]),
     'atr_period': hp.quniform('atr_period', 10, 30, 1),
     'atr_threshold': hp.uniform('atr_threshold', 0.5, 2.0),
+    'long_only': hp.choice('long_only', [True, False]),  # Restrict to long-only positions (#67)
     
     # Risk management parameters
     'stop_loss_pct': hp.uniform('stop_loss_pct', 0.04, 0.08),

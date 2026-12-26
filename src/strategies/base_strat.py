@@ -113,6 +113,18 @@ class BaseStrategy(ABC):
         ):
             if opt_key not in rm_kwargs and opt_key in self.params and self.params[opt_key] is not None:
                 rm_kwargs[opt_key] = self.params[opt_key]
+
+        # When ATR barriers are active without an explicit take_profit_atr, do not let
+        # legacy percentage defaults (0.05 SL / 0.10 TP) cap ATR Chandelier upside (#67).
+        using_atr = any(
+            rm_kwargs.get(k) is not None and float(rm_kwargs[k]) > 0
+            for k in ("stop_loss_atr", "take_profit_atr", "trailing_stop_atr")
+        )
+        if using_atr:
+            if not rm_kwargs.get("take_profit_atr"):
+                rm_kwargs.pop("take_profit_pct", None)
+            if rm_kwargs.get("stop_loss_atr"):
+                rm_kwargs.pop("stop_loss_pct", None)
         return RiskManager(**rm_kwargs)
 
     def _fetch_prices_with_warmup(

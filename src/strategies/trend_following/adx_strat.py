@@ -98,10 +98,10 @@ def _calculate_adx_core_njit(high: np.ndarray, low: np.ndarray,
     if n <= lookback:
         return plus_di, minus_di, adx # Not enough data
 
-    # 1. Calculate TR, +DM, -DM
-    tr = np.zeros(n, dtype=np.float64)
-    plus_dm = np.zeros(n, dtype=np.float64)
-    minus_dm = np.zeros(n, dtype=np.float64)
+    # 1. Calculate TR, +DM, -DM (index 0 is undefined -> NaN so Wilder smoothing seeds on bars 1..lookback, #68)
+    tr = np.full(n, np.nan, dtype=np.float64)
+    plus_dm = np.full(n, np.nan, dtype=np.float64)
+    minus_dm = np.full(n, np.nan, dtype=np.float64)
 
     for i in range(1, n):
         high_diff = high[i] - high[i-1]
@@ -226,8 +226,13 @@ class ADXStrategy(BaseStrategy):
              resolved_params['long_only'] = bool(resolved_params['long_only'])
              resolved_params['stop_loss_pct'] = float(resolved_params['stop_loss_pct'])
              resolved_params['take_profit_pct'] = float(resolved_params['take_profit_pct'])
-             resolved_params['slippage'] = float(resolved_params['slippage'])
-             resolved_params['transaction_cost'] = float(resolved_params['transaction_cost'])
+             # Accept canonical *_pct cost keys while remaining backwards-compatible with legacy keys (#67)
+             slip_val = resolved_params.get('slippage_pct', resolved_params['slippage'])
+             cost_val = resolved_params.get('transaction_cost_pct', resolved_params['transaction_cost'])
+             resolved_params['slippage'] = float(slip_val)
+             resolved_params['slippage_pct'] = float(slip_val)
+             resolved_params['transaction_cost'] = float(cost_val)
+             resolved_params['transaction_cost_pct'] = float(cost_val)
 
              # Handle trailing stop possibility (could be 0 or a float/uniform)
              tsl_val = resolved_params.get('trailing_stop_pct', 0.0)

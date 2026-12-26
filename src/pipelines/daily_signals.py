@@ -331,7 +331,8 @@ def generate_daily_signals(
                     f"Run with --update-prices before acting on live orders."
                 )
 
-        # Pull validated quality weights per strategy from strategy_params (fallback 1.0)
+        # Pull validated quality weights per strategy from strategy_params (fallback 0.0; #57)
+        # Prefer benchmark-excess composite when available, falling back to val_score for legacy rows.
         active_params_df = params_repo.list_active_params()
         strategy_weights: Dict[str, float] = {}
         for s_name in strategy_names:
@@ -340,10 +341,22 @@ def generate_daily_signals(
                 if not active_params_df.empty
                 else pd.DataFrame()
             )
-            if not sub.empty and sub["val_score"].notna().any():
-                strategy_weights[s_name] = float(sub["val_score"].dropna().mean())
+            if not sub.empty:
+                if (
+                    "val_excess_composite" in sub.columns
+                    and sub["val_excess_composite"].notna().any()
+                ):
+                    strategy_weights[s_name] = max(
+                        0.0, float(sub["val_excess_composite"].dropna().mean())
+                    )
+                elif sub["val_score"].notna().any():
+                    strategy_weights[s_name] = max(
+                        0.0, float(sub["val_score"].dropna().mean())
+                    )
+                else:
+                    strategy_weights[s_name] = 0.0
             else:
-                strategy_weights[s_name] = 1.0
+                strategy_weights[s_name] = 0.0
 
         all_frames: List[pd.DataFrame] = []
         closes_map: Dict[str, float] = {}
@@ -366,7 +379,12 @@ def generate_daily_signals(
                     sector=sectors_map.get(tk),
                 )
                 resolved = rec["params"] if rec else {}
-                raw_val = rec["val_score"] if (rec and rec.get("val_score") is not None) else strategy_weights.get(s_name, 1.0)
+                if rec and rec.get("val_excess_composite") is not None:
+                    raw_val = rec["val_excess_composite"]
+                elif rec and rec.get("val_score") is not None:
+                    raw_val = rec["val_score"]
+                else:
+                    raw_val = strategy_weights.get(s_name, 0.0)
                 ticker_val_weights[tk] = max(0.0, float(raw_val))
                 key = json.dumps(resolved, sort_keys=True, default=str)
                 if key not in param_groups:

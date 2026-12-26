@@ -97,13 +97,30 @@ class SMAStrategy(BaseStrategy):
             # --- Mode 1: Latest Signal Only ---
             if latest_only:
                 logger.debug(f"Generating latest signal only for {tickers_list} with lookback {lookback_required}")
-                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_required)
+                if start_date or end_date:
+                    data = self._fetch_prices_with_warmup(
+                        tickers_list,
+                        warmup_bars=lookback_required,
+                        start_date=start_date,
+                        end_date=end_date,
+                        default_lookback=max(252, lookback_required + 60),
+                        latest_only=False,
+                    )
+                else:
+                    data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_required)
                 if data.empty:
                     return pd.DataFrame(index=empty_index)
 
                 all_signals = self._calculate_smas_and_signals_vectorized(data)
                 if all_signals.empty:
                     return pd.DataFrame(index=empty_index)
+
+                if start_date or end_date:
+                    all_signals = self._slice_to_requested_dates(
+                        all_signals, start_date=start_date, end_date=end_date, latest_only=False
+                    )
+                    if all_signals.empty:
+                        return pd.DataFrame(index=empty_index)
 
                 latest_signal_cols = ['signal', 'signal_strength', 'strength', 'close', 'short_sma', 'long_sma']
                 for col in latest_signal_cols:

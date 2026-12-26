@@ -159,35 +159,20 @@ class RSIStrategy(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=["ticker", "date"]))
 
-        if latest_only:
+        if latest_only and not (start_date_str or end_date_str):
             lookback_needed = rsi_period + 2
             df = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_needed)
             return df.sort_index()
 
-        if start_date_str:
-            original_start_dt = pd.to_datetime(start_date_str)
-            buffer_days = rsi_period * 3
-            adjusted_start_dt = original_start_dt - pd.DateOffset(days=buffer_days)
-            adjusted_start_str_for_query = adjusted_start_dt.strftime('%Y-%m-%d')
-
-            self.logger.debug(
-                f"Original start date: {start_date_str}. Fetching data from adjusted start: {adjusted_start_str_for_query} for RSI warmup."
-            )
-            df_full_range = self.price_repo.get_historical_prices(
-                tickers_list,
-                from_date=adjusted_start_str_for_query,
-                to_date=end_date_str,
-            )
-            if df_full_range.empty:
-                self.logger.warning(f"No data retrieved between {adjusted_start_str_for_query} and {end_date_str} for {tickers_list}.")
-                return df_full_range
-
-            # Keep the warmup bars intact for _calculate_rsi; _apply_risk_management
-            # slices back to [start_date, end_date] AFTER RSI and RM are computed (#32).
-            return df_full_range.sort_index()
-        else:
-            df = self.price_repo.get_historical_prices(tickers_list, lookback=rsi_period + (252 * 2))
-            return df.sort_index()
+        df = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=rsi_period * 2 + 5,
+            start_date=start_date_str,
+            end_date=end_date_str,
+            default_lookback=rsi_period + (252 * 2),
+            latest_only=False,
+        )
+        return df.sort_index() if not df.empty else df
 
 
     def _calculate_rsi(self, close_prices: pd.Series, period: int) -> pd.Series:
@@ -329,24 +314,26 @@ class RSIStrategy(BaseStrategy):
         # It expects specific columns: 'open', 'high', 'low', 'close', 'signal'.
         processed_df = risk_manager.apply(df_sorted_for_rm, initial_position)
 
-        # Filter results based on the original conceptual date range, unless in latest_only mode.
-        # This ensures the output aligns with the user's requested backtest period.
-        if not latest_only and filter_start_date_str:
-            final_start_dt = pd.to_datetime(filter_start_date_str)
+        # Filter results on start_date / end_date even when only one bound or latest_only is set (#65)
+        if filter_start_date_str or filter_end_date_str:
+            final_start_dt = pd.to_datetime(filter_start_date_str) if filter_start_date_str else None
             final_end_dt = pd.to_datetime(filter_end_date_str) if filter_end_date_str else None
 
             if isinstance(processed_df.index, pd.MultiIndex):
-                # Assuming date is the second level (level 1) of the MultiIndex
                 date_level_values = processed_df.index.get_level_values(1)
-                mask = date_level_values >= final_start_dt
-                if final_end_dt:
-                    mask &= (date_level_values <= final_end_dt)
-                processed_df = processed_df[mask]
-            else: # Single DatetimeIndex
-                mask = processed_df.index >= final_start_dt
-                if final_end_dt:
-                    mask &= (processed_df.index <= final_end_dt)
-                processed_df = processed_df[mask]
+                mask = pd.Series(True, index=np.arange(len(processed_df)))
+                if final_start_dt is not None:
+                    mask &= date_level_values >= final_start_dt
+                if final_end_dt is not None:
+                    mask &= date_level_values <= final_end_dt
+                processed_df = processed_df[mask.to_numpy()]
+            else:
+                mask = pd.Series(True, index=np.arange(len(processed_df)))
+                if final_start_dt is not None:
+                    mask &= processed_df.index >= final_start_dt
+                if final_end_dt is not None:
+                    mask &= processed_df.index <= final_end_dt
+                processed_df = processed_df[mask.to_numpy()]
         
         # If latest_only is True, return only the last available record per ticker.
         if latest_only:
@@ -406,8 +393,7 @@ class RSIStrategy(BaseStrategy):
         if price_df.empty:
             self.logger.warning(f"No historical price data retrieved for ticker(s): {ticker}. "
                                 "Cannot generate signals. Returning empty DataFrame.")
-            # Return an empty DataFrame; downstream consumers should check for .empty
-            return pd.DataFrame()
+            return pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=["ticker", "date"]))
 
         # Helper function to calculate indicators and signals for a DataFrame group (single ticker's data)
         def _process_ticker_group(group_df: pd.DataFrame) -> pd.DataFrame:

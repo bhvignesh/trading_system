@@ -319,12 +319,10 @@ class RVIStrategy(BaseStrategy):
         # Calculate the absolute difference |RVI - SignalLine|
         abs_diff = (df['rvi'] - df['signal_line']).abs()
 
-        # Calculate rolling mean and std dev of the absolute difference
-        rolling_mean = abs_diff.rolling(window=window, min_periods=max(1, window // 2)).mean()
-        rolling_std = abs_diff.rolling(window=window, min_periods=max(1, window // 2)).std()
-
-        # Normalize non-negative RVI divergence onto [0, 1] (#30)
-        df['signal_strength'] = normalize_signal_strength(abs_diff.fillna(0.0))
+        # Normalize non-negative RVI divergence onto [0, 1] using configured window (#30, #67)
+        df['signal_strength'] = normalize_signal_strength(
+            abs_diff.fillna(0.0), window=max(5, int(window))
+        )
 
         # Ensure the required columns for RiskManager are present
         required_cols = ['open', 'close', 'high', 'low', 'signal']

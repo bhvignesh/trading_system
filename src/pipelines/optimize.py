@@ -21,9 +21,11 @@ Usage examples:
 import argparse
 import importlib
 import logging
+import subprocess
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Type
 
+import numpy as np
 import pandas as pd
 from sqlalchemy import inspect, text
 
@@ -379,6 +381,20 @@ def _compute_excess_metrics(
     }
 
 
+def _get_current_code_sha() -> Optional[str]:
+    """Return short git HEAD SHA for parameter provenance tracking (#58)."""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
 def optimize_strategy_for_scope(
     *,
     strategy_name: str,
@@ -399,7 +415,9 @@ def optimize_strategy_for_scope(
     max_evals: int = 30,
     min_trades: int = 10,
     n_jobs: int = 1,
+    seed: int = 42,
     save_to_db: bool = True,
+    require_positive_excess: bool = True,
 ) -> Dict[str, Any]:
     """Run Train CV -> Validation -> optional locked OOS and persist optimal params."""
     if not tickers:
@@ -419,11 +437,21 @@ def optimize_strategy_for_scope(
         run_name=f"Opt_{strategy_name}_{scope_type}_{scope_value}",
         scope_tag=f"{scope_type}_{scope_value}",
         n_jobs=n_jobs,
+        seed=seed,
     ) as optimizer:
-        best_params, train_report, _ = optimizer.run_optimization()
+        best_params, train_report, param_history = optimizer.run_optimization()
         if not best_params:
             logger.warning(f"Optimization yielded no parameters for {strategy_name}")
             return {"strategy_name": strategy_name, "status": "failed"}
+
+        n_trials_actual = int(len(param_history)) if not param_history.empty else int(max_evals)
+        trial_sr_std: Optional[float] = None
+        if not param_history.empty and "portfolio_sharpe_ratio" in param_history.columns:
+            sr_vals = pd.to_numeric(param_history["portfolio_sharpe_ratio"], errors="coerce").dropna()
+            if len(sr_vals) >= 2:
+                std_val = float(sr_vals.std(ddof=1))
+                if np.isfinite(std_val) and std_val > 1e-9:
+                    trial_sr_std = std_val
 
         train_score = (
             float(train_report[optimization_metric].iloc[0])
@@ -462,6 +490,19 @@ def optimize_strategy_for_scope(
                 )
                 oos_excess = _compute_excess_metrics(oos_metrics, oos_benchmark)
 
+    val_excess_comp = val_excess.get("excess_composite_risk_adjusted")
+    # Activation gate (#57): never activate failed/NULL validations, and require
+    # beating the equal-weight benchmark when require_positive_excess=True.
+    has_valid_val = bool(val_metrics) and val_score is not None and np.isfinite(val_score)
+    if not has_valid_val:
+        is_active_row = False
+    elif require_positive_excess and val_excess_comp is not None:
+        is_active_row = bool(val_score > 0.0 and val_excess_comp > 0.0)
+    else:
+        is_active_row = bool(val_score > 0.0) if val_score is not None else False
+
+    code_sha = _get_current_code_sha()
+
     summary = {
         "strategy_name": strategy_name,
         "scope_type": scope_type,
@@ -471,9 +512,13 @@ def optimize_strategy_for_scope(
         "train_score": train_score,
         "val_score": val_score,
         "val_excess_ann_return": val_excess.get("excess_annualized_return"),
-        "val_excess_composite": val_excess.get("excess_composite_risk_adjusted"),
+        "val_excess_composite": val_excess_comp,
         "oos_score": oos_score,
         "oos_excess_ann_return": oos_excess.get("excess_annualized_return"),
+        "is_active": is_active_row,
+        "code_sha": code_sha,
+        "n_trials": n_trials_actual,
+        "trial_sr_std": trial_sr_std,
         "metrics": {
             "train": train_report.iloc[0].to_dict() if not train_report.empty else {},
             "validation": val_metrics or {},
@@ -501,9 +546,16 @@ def optimize_strategy_for_scope(
                 val_end=val_end,
                 train_score=train_score,
                 val_score=val_score,
+                val_excess_composite=val_excess_comp,
                 oos_score=oos_score,
                 metrics=summary["metrics"],
-                is_active=True,
+                code_sha=code_sha,
+                data_as_of=oos_end or val_end,
+                seed=seed,
+                max_evals=max_evals,
+                n_trials=n_trials_actual,
+                trial_sr_std=trial_sr_std,
+                is_active=is_active_row,
             )
         finally:
             engine.dispose()

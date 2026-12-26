@@ -526,9 +526,12 @@ class StrategyOptimizer:
                     stitched_metrics["drawdown_duration"]
                 )
 
-        # Total trades across folds (sum rather than mean is more intuitive for min_trades,
-        # keep mean in num_trades for backwards compatibility with single-fold callers,
-        # wait: single fold mean == sum!).
+        # Sum trades across folds rather than averaging (#72) so min_trades=10
+        # means >= 10 trades over the training period rather than ~40 across 4 folds.
+        if "num_trades" in avg_portfolio_metrics_df.columns:
+            avg_portfolio_metrics["num_trades"] = float(
+                avg_portfolio_metrics_df["num_trades"].fillna(0.0).sum()
+            )
         all_ticker_metrics_by_fold = [r.get("ticker_metrics", {}) for r in valid_results]
         aggregated_ticker_metrics: Dict[str, List[MetricsDict]] = {}
         for fold_ticker_metrics in all_ticker_metrics_by_fold:

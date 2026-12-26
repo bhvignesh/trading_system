@@ -408,21 +408,14 @@ class ATRTrailingStops(BaseStrategy):
             pure_exit_mask = (long_exit_mask | short_exit_mask) & ~long_entry_mask & ~short_entry_mask
             df_signals.loc[pure_exit_mask, 'signal'] = 0
 
-            # Compute signal strength
-            atr_multiplied = (df_signals['atr'] * self.params['atr_multiplier'])
-            # Replace 0 with NaN in divisor to prevent ZeroDivisionError, result will be NaN
-            divisor_long = atr_multiplied.replace(0, np.nan)
-            divisor_short = atr_multiplied.replace(0, np.nan)
-            
-            df_signals['signal_strength'] = 0.0 # Initialize with float
-
-            mask_long_signal = df_signals['signal'] == 1
-            df_signals.loc[mask_long_signal, 'signal_strength'] = \
-                (df_signals.loc[mask_long_signal, 'close'] - df_signals.loc[mask_long_signal, 'trailing_stop_long']) / divisor_long[mask_long_signal]
-            
-            mask_short_signal = df_signals['signal'] == -1
-            df_signals.loc[mask_short_signal, 'signal_strength'] = \
-                (df_signals.loc[mask_short_signal, 'trailing_stop_short'] - df_signals.loc[mask_short_signal, 'close']) / divisor_short[mask_short_signal]
+            # Compute meaningful non-constant breakout conviction in ATR units (#68):
+            # On an entry bar, trailing_stop_long == close - atr*mult, so (close - stop)/(atr*mult)
+            # was tautologically 1.0. Measure actual breakout impulse |close - prev_close| / atr instead.
+            atr_safe = df_signals['atr'].replace(0, np.nan)
+            bar_impulse = (df_signals['close'] - df_signals['close'].shift(1)).abs() / atr_safe
+            df_signals['signal_strength'] = 0.0
+            active_mask = df_signals['signal'] != 0
+            df_signals.loc[active_mask, 'signal_strength'] = bar_impulse.loc[active_mask].fillna(0.0)
 
             # Normalize signal strength onto [0, 1]
             df_signals['signal_strength'] = normalize_signal_strength(

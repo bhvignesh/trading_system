@@ -34,13 +34,30 @@ CREATE TABLE IF NOT EXISTS strategy_params (
     val_end DATE,
     train_score FLOAT,
     val_score FLOAT,
+    val_excess_composite FLOAT,
     oos_score FLOAT,
     metrics_json TEXT,
+    code_sha VARCHAR(40),
+    data_as_of DATE,
+    seed INTEGER,
+    max_evals INTEGER,
+    n_trials INTEGER,
+    trial_sr_std FLOAT,
     is_active INTEGER DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(strategy_name, scope_type, scope_value, train_end)
 )
 """
+
+_EXTRA_COLUMNS = (
+    ("val_excess_composite", "FLOAT"),
+    ("code_sha", "VARCHAR(40)"),
+    ("data_as_of", "DATE"),
+    ("seed", "INTEGER"),
+    ("max_evals", "INTEGER"),
+    ("n_trials", "INTEGER"),
+    ("trial_sr_std", "FLOAT"),
+)
 
 STRATEGY_PARAMS_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_strategy_params_lookup
@@ -64,6 +81,15 @@ class StrategyParamsRepository:
         with self.engine.begin() as conn:
             conn.execute(text(STRATEGY_PARAMS_TABLE_SQL))
             conn.execute(text(STRATEGY_PARAMS_INDEX_SQL))
+            existing_cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(strategy_params)")).fetchall()
+            }
+            for col_name, col_type in _EXTRA_COLUMNS:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE strategy_params ADD COLUMN {col_name} {col_type}")
+                    )
 
     def save_params(
         self,
@@ -78,25 +104,45 @@ class StrategyParamsRepository:
         val_end: Optional[str] = None,
         train_score: Optional[float] = None,
         val_score: Optional[float] = None,
+        val_excess_composite: Optional[float] = None,
         oos_score: Optional[float] = None,
         metrics: Optional[Dict[str, Any]] = None,
+        code_sha: Optional[str] = None,
+        data_as_of: Optional[str] = None,
+        seed: Optional[int] = None,
+        max_evals: Optional[int] = None,
+        n_trials: Optional[int] = None,
+        trial_sr_std: Optional[float] = None,
         is_active: bool = True,
     ) -> None:
-        """Upsert a validated parameter set into ``strategy_params``."""
+        """Atomically upsert a parameter set and deactivate prior active rows for the same scope (#58)."""
         if scope_type not in VALID_SCOPE_TYPES:
             raise ValueError(
                 f"Invalid scope_type '{scope_type}'. Expected one of {sorted(VALID_SCOPE_TYPES)}"
             )
 
+        deactivate_sql = text("""
+            UPDATE strategy_params
+            SET is_active = 0
+            WHERE strategy_name = :strategy_name
+              AND scope_type = :scope_type
+              AND scope_value = :scope_value
+              AND is_active = 1
+        """)
+
         sql = text("""
             INSERT OR REPLACE INTO strategy_params
             (strategy_name, scope_type, scope_value, params_json,
              train_start, train_end, val_start, val_end,
-             train_score, val_score, oos_score, metrics_json, is_active, created_at)
+             train_score, val_score, val_excess_composite, oos_score,
+             metrics_json, code_sha, data_as_of, seed, max_evals,
+             n_trials, trial_sr_std, is_active, created_at)
             VALUES
             (:strategy_name, :scope_type, :scope_value, :params_json,
              :train_start, :train_end, :val_start, :val_end,
-             :train_score, :val_score, :oos_score, :metrics_json, :is_active, :created_at)
+             :train_score, :val_score, :val_excess_composite, :oos_score,
+             :metrics_json, :code_sha, :data_as_of, :seed, :max_evals,
+             :n_trials, :trial_sr_std, :is_active, :created_at)
         """)
 
         payload = {
@@ -110,15 +156,32 @@ class StrategyParamsRepository:
             "val_end": val_end,
             "train_score": float(train_score) if train_score is not None else None,
             "val_score": float(val_score) if val_score is not None else None,
+            "val_excess_composite": (
+                float(val_excess_composite) if val_excess_composite is not None else None
+            ),
             "oos_score": float(oos_score) if oos_score is not None else None,
             "metrics_json": json.dumps(_to_jsonable(metrics), sort_keys=True)
             if metrics is not None
             else None,
+            "code_sha": str(code_sha)[:40] if code_sha else None,
+            "data_as_of": str(data_as_of) if data_as_of else None,
+            "seed": int(seed) if seed is not None else None,
+            "max_evals": int(max_evals) if max_evals is not None else None,
+            "n_trials": int(n_trials) if n_trials is not None else None,
+            "trial_sr_std": float(trial_sr_std) if trial_sr_std is not None else None,
             "is_active": 1 if is_active else 0,
             "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         }
 
         with self.engine.begin() as conn:
+            conn.execute(
+                deactivate_sql,
+                {
+                    "strategy_name": strategy_name,
+                    "scope_type": scope_type,
+                    "scope_value": scope_value,
+                },
+            )
             conn.execute(sql, payload)
 
     def resolve_record(
@@ -150,7 +213,8 @@ class StrategyParamsRepository:
         candidates.append(("global", "*"))
 
         query = text("""
-            SELECT scope_type, scope_value, params_json, train_score, val_score, oos_score
+            SELECT scope_type, scope_value, params_json, train_score, val_score,
+                   val_excess_composite, oos_score, code_sha, n_trials, trial_sr_std
             FROM strategy_params
             WHERE strategy_name = :strategy_name
               AND scope_type = :scope_type
@@ -177,7 +241,11 @@ class StrategyParamsRepository:
                         "params": json.loads(row[2]),
                         "train_score": row[3],
                         "val_score": row[4],
-                        "oos_score": row[5],
+                        "val_excess_composite": row[5],
+                        "oos_score": row[6],
+                        "code_sha": row[7],
+                        "n_trials": row[8],
+                        "trial_sr_std": row[9],
                     }
         return None
 
@@ -206,7 +274,9 @@ class StrategyParamsRepository:
             query = text("""
                 SELECT strategy_name, scope_type, scope_value, params_json,
                        train_start, train_end, val_start, val_end,
-                       train_score, val_score, oos_score, created_at
+                       train_score, val_score, val_excess_composite, oos_score,
+                       code_sha, data_as_of, seed, max_evals, n_trials, trial_sr_std,
+                       created_at
                 FROM strategy_params
                 WHERE is_active = 1 AND strategy_name = :strategy_name
                 ORDER BY strategy_name, scope_type, scope_value, train_end DESC
@@ -216,7 +286,9 @@ class StrategyParamsRepository:
             query = text("""
                 SELECT strategy_name, scope_type, scope_value, params_json,
                        train_start, train_end, val_start, val_end,
-                       train_score, val_score, oos_score, created_at
+                       train_score, val_score, val_excess_composite, oos_score,
+                       code_sha, data_as_of, seed, max_evals, n_trials, trial_sr_std,
+                       created_at
                 FROM strategy_params
                 WHERE is_active = 1
                 ORDER BY strategy_name, scope_type, scope_value, train_end DESC

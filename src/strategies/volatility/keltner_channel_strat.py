@@ -224,14 +224,14 @@ class KeltnerChannelStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: DataFrame containing historical price data.
         """
-        if latest_only:
-            return self.price_repo.get_historical_prices(ticker, lookback=lookback)
-
-        if start_date and end_date:
-            adjusted_start = (pd.to_datetime(start_date) - timedelta(days=lookback)).strftime('%Y-%m-%d')
-            return self.price_repo.get_historical_prices(ticker, from_date=adjusted_start, to_date=end_date)
-        
-        return self.price_repo.get_historical_prices(ticker, lookback=lookback)
+        return self._fetch_prices_with_warmup(
+            ticker,
+            warmup_bars=lookback,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=max(252, lookback + 40),
+            latest_only=latest_only and not (start_date or end_date),
+        )
 
     def _calculate_components(self, prices: pd.DataFrame) -> pd.DataFrame:
         """
@@ -287,8 +287,10 @@ class KeltnerChannelStrategy(BaseStrategy):
             df['signal'] = np.select([buy_cond, sell_cond], [1, -1], 0)
             long_strength = (df['kc_lower'] - df['close']) / df['atr']
             short_strength = (df['close'] - df['kc_upper']) / df['atr']
-            df['signal_strength'] = np.where(df['close'] < df['kc_lower'], long_strength,
-                                             np.where(df['close'] > df['kc_upper'], short_strength, 0))
+            # Gate strength strictly on actual signal events (#68)
+            df['signal_strength'] = np.where(
+                buy_cond, long_strength, np.where(sell_cond, short_strength, 0.0)
+            )
                                              
             # Remove temporary columns.
             df.drop(columns=['prev_close', 'tr'], inplace=True)
@@ -317,8 +319,10 @@ class KeltnerChannelStrategy(BaseStrategy):
             df['signal'] = np.select([buy_cond, sell_cond], [1, -1], 0)
             long_strength = (df['kc_lower'] - df['close']) / df['atr']
             short_strength = (df['close'] - df['kc_upper']) / df['atr']
-            df['signal_strength'] = np.where(df['close'] < df['kc_lower'], long_strength,
-                                             np.where(df['close'] > df['kc_upper'], short_strength, 0))
+            # Gate strength strictly on actual signal events (#68)
+            df['signal_strength'] = np.where(
+                buy_cond, long_strength, np.where(sell_cond, short_strength, 0.0)
+            )
                                               
             df.drop(columns=['prev_close', 'tr'], inplace=True)
             # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
@@ -359,21 +363,26 @@ class KeltnerChannelStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: Filtered DataFrame sorted chronologically.
         """
-        if start_date and end_date:
-            start = pd.to_datetime(start_date)
-            end = pd.to_datetime(end_date)
-            if isinstance(df.index, pd.MultiIndex) and 'date' in df.index.names:
-                mask = (df.index.get_level_values('date') >= start) & (df.index.get_level_values('date') <= end)
-            else:
-                mask = (df.index >= start) & (df.index <= end)
-            df = df.loc[mask]
-            
+        # Filter both single-bound and double-bound date ranges cleanly (#65)
+        if start_date or end_date:
+            dates = (
+                df.index.get_level_values('date')
+                if isinstance(df.index, pd.MultiIndex) and 'date' in df.index.names
+                else df.index
+            )
+            mask = pd.Series(True, index=np.arange(len(df)))
+            if start_date:
+                mask &= pd.to_datetime(dates) >= pd.to_datetime(start_date)
+            if end_date:
+                mask &= pd.to_datetime(dates) <= pd.to_datetime(end_date)
+            df = df.loc[mask.to_numpy()]
+
         if latest_only:
             if isinstance(df.index, pd.MultiIndex) and 'ticker' in df.index.names:
                 return df.groupby(level='ticker', group_keys=False).tail(1)
             else:
                 return df.tail(1)
-            
+
         return df.sort_index()
 
     def __repr__(self) -> str:

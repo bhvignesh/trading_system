@@ -143,7 +143,12 @@ class DisparityIndexStrategy(BaseStrategy):
         required_lookback = self.di_lookback + self.consecutive_period + 1
         
         # Retrieve historical price data for the ticker(s)
+        empty_index = pd.MultiIndex.from_tuples([], names=["ticker", "date"])
+        if not normalize_tickers(ticker):
+            return pd.DataFrame(index=empty_index)
         prices_df = self._get_price_data(ticker, start_date, end_date, required_lookback, latest_only)
+        if prices_df.empty or "close" not in prices_df.columns:
+            return pd.DataFrame(index=empty_index)
         
         # Calculate the disparity index, trading signals, and signal strength based on close prices
         di, signals, signal_strength = self._calculate_indicators(prices_df['close'])

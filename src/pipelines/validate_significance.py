@@ -172,7 +172,19 @@ def run_significance_audit(
                 continue
 
             hac = newey_west_alpha_test(port_rets, bnh_rets)
-            dsr_res = deflated_sharpe_ratio(port_rets, n_trials=n_trials)
+            # Use stored Hyperopt trial count & empirical Sharpe dispersion when present (#69)
+            rec_trials = rec.get("n_trials") or rec.get("max_evals")
+            eff_n_trials = int(rec_trials) if pd.notna(rec_trials) and int(rec_trials) > 0 else int(n_trials)
+            family_trials = max(eff_n_trials, int(len(active)) * eff_n_trials)
+            rec_sr_std = rec.get("trial_sr_std")
+            eff_sr_std = (
+                float(rec_sr_std)
+                if pd.notna(rec_sr_std) and float(rec_sr_std) > 1e-9
+                else None
+            )
+            dsr_res = deflated_sharpe_ratio(
+                port_rets, n_trials=family_trials, trial_sr_std=eff_sr_std
+            )
             timing = circular_shift_timing_test(weights_df, returns_df, metric="sharpe")
             boot = block_bootstrap_excess_test(
                 port_rets,

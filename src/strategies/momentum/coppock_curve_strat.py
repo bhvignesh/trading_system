@@ -165,21 +165,16 @@ class CoppockCurveStrategy(BaseStrategy):
     @staticmethod
     def generate_repeated_array(input_number: int) -> np.ndarray:
         """
-        Generate a 1D numpy array for WMA weights. The sequence goes from
-        input_number down to 1, with each number repeated 21 times.
+        Generate a 1D numpy array for WMA weights in chronological (oldest-to-newest) order.
+        The sequence increases from 1 up to input_number, with each number repeated 21 times
+        so the most recent month receives the highest weight (#64).
 
-        Example: input_number=2 -> [2, 2, ..., 2, 1, 1, ..., 1] (each 21 times)
-
-        Args:
-            input_number (int): The starting integer for the sequence (typically wma_lookback_months).
-
-        Returns:
-            np.ndarray: Array of repeated integer sequences.
+        Example: input_number=2 -> [1, 1, ..., 1, 2, 2, ..., 2] (each 21 times)
         """
         if not isinstance(input_number, int) or input_number <= 0:
             raise ValueError("Input must be a positive integer for weight generation.")
         repetitions = 21
-        number_sequence = np.arange(input_number, 0, -1)
+        number_sequence = np.arange(1, input_number + 1)
         repeated_array = np.repeat(number_sequence, repetitions)
         return repeated_array
 
@@ -284,10 +279,16 @@ class CoppockCurveStrategy(BaseStrategy):
         df.loc[buy_mask, 'signal'] = 1
         df.loc[sell_mask, 'signal'] = -1
 
-        # 3. Calculate non-negative [0, 1] signal strength (#30)
-        ref_ma = df['cc'].rolling(21, min_periods=1).mean().shift()
+        # 3. Calculate non-negative [0, 1] signal strength honoring strength_window (#30, #67)
+        str_win = max(5, int(self.params.get('strength_window', 21)))
+        ref_ma = df['cc'].rolling(str_win, min_periods=1).mean().shift()
         strength_raw = (df['cc'] - ref_ma) / ref_ma.abs().replace(0, 1e-6)
-        df['signal_strength'] = normalize_signal_strength(strength_raw)
+        if self.params.get('normalize_strength', True):
+            df['signal_strength'] = normalize_signal_strength(strength_raw, window=str_win)
+        else:
+            df['signal_strength'] = normalize_signal_strength(
+                strength_raw, already_unit_scaled=True
+            )
 
         # Preserve -1 exit events; RiskManager(long_only=...) closes longs without opening shorts (#62)
 

@@ -102,7 +102,7 @@ def test_optimizer_enforces_min_trades_and_evaluates_untouched_period(tmp_path, 
 
 
 def test_fast_strategy_registry_entries_all_load_cleanly():
-    assert len(FAST_STRATEGY_REGISTRY) == 27
+    assert len(FAST_STRATEGY_REGISTRY) == 28
     for name, spec in FAST_STRATEGY_REGISTRY.items():
         cls, space = spec.load()
         assert issubclass(cls, BaseStrategy), f"{name} is not a BaseStrategy"

@@ -734,3 +734,19 @@ volatality_breakout_strat_search_space = {
         hp.uniform('trailing_stop_pct_val', 0.04, 0.08) # Enable TSL within a range if chosen
     ]),
 }
+
+tsmom_strat_search_space = {
+    # Moskowitz-Ooi-Pedersen multi-horizon volatility-scaled Time-Series Momentum
+    'short_horizon': hp.quniform('short_horizon', 42, 84, 7),
+    'medium_horizon': hp.quniform('medium_horizon', 105, 168, 7),
+    'long_horizon': hp.quniform('long_horizon', 210, 273, 7),
+    'vol_window': hp.quniform('vol_window', 40, 90, 5),
+    'min_positive_horizons': hp.choice('min_positive_horizons', [2, 3]),
+    'entry_threshold': hp.uniform('entry_threshold', 0.05, 0.40),
+    'exit_threshold': hp.uniform('exit_threshold', -0.10, 0.10),
+    'long_only': hp.choice('long_only', [True]),
+    # Uncapped winners with ATR trailing stop
+    'take_profit_pct': hp.choice('take_profit_pct', [None]),
+    'stop_loss_atr': hp.uniform('stop_loss_atr', 2.0, 3.5),
+    'trailing_stop_atr': hp.uniform('trailing_stop_atr', 2.5, 4.5),
+}

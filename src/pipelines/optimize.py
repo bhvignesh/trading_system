@@ -172,6 +172,12 @@ FAST_STRATEGY_REGISTRY: Dict[str, StrategySpec] = {
         "IchimokuCloudStrategy",
         "ichimoku_cloud_strat_search_space",
     ),
+    "tsmom": StrategySpec(
+        "tsmom",
+        "src.strategies.trend_following.tsmom_strat",
+        "TSMomentumStrategy",
+        "tsmom_strat_search_space",
+    ),
     "parabolic_sar": StrategySpec(
         "parabolic_sar",
         "src.strategies.trend_following.parabolic_sar_strat",

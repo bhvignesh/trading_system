@@ -8,7 +8,7 @@ from datetime import timedelta
 from typing import Dict, Optional, Union, List
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
-from src.data.fundamental_utils import enrich_statement_columns
+from src.data.fundamental_utils import enrich_statement_columns, filter_currency_mismatches
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -148,7 +148,8 @@ class TrendingValueStrategy(BaseStrategy):
             # Merge the fundamental data with the aligned price data.
             # (The financial statement date is used for the valuation ratios.)
             data = pd.merge(merged, price_data, on=['ticker', 'date'], how='left')
-            if data['close'].isnull().all():
+            data = filter_currency_mismatches(data, self.fundamentals_repo, tickers)
+            if data.empty or data['close'].isnull().all():
                 self.logger.warning("All closing prices are missing after alignment.")
                 return pd.DataFrame()
 

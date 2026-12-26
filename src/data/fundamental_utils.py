@@ -237,6 +237,45 @@ def detect_currency_mismatches(company_info_df: pd.DataFrame) -> Set[str]:
     return mismatched
 
 
+def filter_currency_mismatches(
+    df: pd.DataFrame,
+    fundamentals_repo,
+    tickers,
+) -> pd.DataFrame:
+    """Drop rows whose trading currency differs from financial reporting currency.
+
+    Safely no-ops when ``company_info`` is unavailable or lacks currency metadata.
+    """
+    if df is None or df.empty or fundamentals_repo is None:
+        return df
+    try:
+        comp_info = fundamentals_repo.get_company_info(tickers)
+    except Exception:
+        return df
+
+    if comp_info is None or (isinstance(comp_info, (pd.DataFrame, pd.Series)) and comp_info.empty):
+        return df
+
+    if isinstance(comp_info, pd.Series):
+        comp_df = comp_info.to_frame().T
+        if "ticker" not in comp_df.columns:
+            comp_df["ticker"] = tickers if isinstance(tickers, str) else tickers[0]
+    else:
+        comp_df = comp_info
+
+    mismatched = detect_currency_mismatches(comp_df)
+    if not mismatched:
+        return df
+
+    if "ticker" in df.columns:
+        return df[~df["ticker"].isin(mismatched)].copy()
+    if isinstance(df.index, pd.MultiIndex) and "ticker" in df.index.names:
+        return df[~df.index.get_level_values("ticker").isin(mismatched)].copy()
+    if isinstance(tickers, str) and tickers in mismatched:
+        return df.iloc[0:0].copy()
+    return df
+
+
 def expand_wanted_columns(canonical_names: Iterable[str]) -> Set[str]:
     """Expand a set of canonical column names to include all yfinance fallback aliases."""
     expanded: Set[str] = set()

@@ -22,7 +22,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
-from src.data.fundamental_utils import enrich_statement_columns
+from src.data.fundamental_utils import enrich_statement_columns, filter_currency_mismatches
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -132,6 +132,7 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
 
             # Calculate market cap, enterprise value, and EV/EBITDA ratio.
             results = self._calculate_metrics(merged, price_data)
+            results = filter_currency_mismatches(results, self.fundamentals_repo, tickers)
             if results.empty:
                 self.logger.warning("Metrics calculation resulted in empty dataset.")
                 return pd.DataFrame()

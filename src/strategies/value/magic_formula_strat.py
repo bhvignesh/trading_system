@@ -19,7 +19,7 @@ import numpy as np
 from typing import Dict, Optional, List, Union
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
-from src.data.fundamental_utils import enrich_statement_columns
+from src.data.fundamental_utils import enrich_statement_columns, filter_currency_mismatches
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -104,6 +104,7 @@ class MagicFormulaStrategy(BaseStrategy):
 
             # Merge with historical price data (using merge_asof to align dates)
             merged_data = self._merge_price_data(financial_data, tickers)
+            merged_data = filter_currency_mismatches(merged_data, self.fundamentals_repo, tickers)
             if merged_data.empty:
                 return pd.DataFrame()
 

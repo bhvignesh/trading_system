@@ -8,7 +8,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
-from src.data.fundamental_utils import enrich_statement_columns
+from src.data.fundamental_utils import enrich_statement_columns, filter_currency_mismatches
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -128,6 +128,7 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
 
             # Calculate key metrics including book value per share and the P/B ratio.
             metrics = self._calculate_metrics(bs_data, price_data)
+            metrics = filter_currency_mismatches(metrics, self.fundamentals_repo, tickers)
             if metrics.empty:
                 return pd.DataFrame()
 

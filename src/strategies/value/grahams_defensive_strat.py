@@ -7,7 +7,7 @@ import logging
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
-from src.data.fundamental_utils import enrich_statement_columns
+from src.data.fundamental_utils import enrich_statement_columns, filter_currency_mismatches
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -117,6 +117,7 @@ class GrahamDefensiveStrategy(BaseStrategy):
                 self.logger.error(f"Error processing {ticker}: {str(e)}")
 
         final_df = pd.concat(results, axis=0) if results else pd.DataFrame()
+        final_df = filter_currency_mismatches(final_df, self.fundamentals_repo, tickers)
 
         if not final_df.empty:
             final_df['date'] = pd.to_datetime(final_df['date'])

@@ -187,13 +187,13 @@ class MontiersCScoreStrategy(BaseStrategy):
 
             # Flag 4: Abnormal Receivables Growth (> threshold)
             # Calculate percentage change in accounts_receivable.
-            merged['receivables_growth'] = merged.groupby('ticker')['accounts_receivable'].pct_change()
+            merged['receivables_growth'] = merged.groupby('ticker')['accounts_receivable'].pct_change(fill_method=None)
             flag_receivables_growth = merged['receivables_growth'].fillna(0).apply(
                 lambda x: 1 if x > self.params.get('receivables_growth_threshold', 0.30) else 0
             ).astype(int)
 
             # Flag 5: Abnormal Inventory Growth (> threshold)
-            merged['inventory_growth'] = merged.groupby('ticker')['inventory'].pct_change()
+            merged['inventory_growth'] = merged.groupby('ticker')['inventory'].pct_change(fill_method=None)
             flag_inventory_growth = merged['inventory_growth'].fillna(0).apply(
                 lambda x: 1 if x > self.params.get('inventory_growth_threshold', 0.30) else 0
             ).astype(int)
@@ -201,7 +201,7 @@ class MontiersCScoreStrategy(BaseStrategy):
             # Flag 6: Decline in Working Capital
             # Compute percentage change in working capital. If it declines by
             # more than the threshold, flag the observation.
-            merged['working_capital_change'] = merged.groupby('ticker')['working_capital'].pct_change()
+            merged['working_capital_change'] = merged.groupby('ticker')['working_capital'].pct_change(fill_method=None)
             flag_working_capital_decline = merged['working_capital_change'].fillna(0).apply(
                 lambda x: 1 if x <= -self.params.get('working_capital_decline_threshold', 0.10) else 0
             ).astype(int)

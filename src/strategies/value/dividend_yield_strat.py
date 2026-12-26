@@ -6,7 +6,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
-from src.data.fundamental_utils import enrich_statement_columns
+from src.data.fundamental_utils import enrich_statement_columns, filter_currency_mismatches
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -85,6 +85,7 @@ class DividendYieldStrategy(BaseStrategy):
 
             # Retrieve merged financial data for all tickers
             financial_data = self._get_merged_financials(tickers)
+            financial_data = filter_currency_mismatches(financial_data, self.fundamentals_repo, tickers)
             if financial_data.empty:
                 return pd.DataFrame()
 

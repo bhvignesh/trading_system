@@ -137,13 +137,13 @@ class SignalRepository:
             for i in range(0, len(unique_tickers), batch_size):
                 batch = unique_tickers[i : i + batch_size]
                 params = dict(base_params, tickers=batch)
-                query = text(f"""
+                batch_query = text(f"""
                     SELECT ticker, date, signal, signal_strength, confidence, metadata
                     FROM signals
                     {base_where} AND ticker IN :tickers
                     ORDER BY ticker, date
                 """).bindparams(bindparam("tickers", expanding=True))
-                df_part = self.executor.execute(query, params)
+                df_part = self.executor.execute(batch_query, params)
                 if not df_part.empty:
                     all_dfs.append(df_part)
 

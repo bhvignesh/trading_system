@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 import logging
-from typing import List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import pandas as pd
 from sqlalchemy import bindparam, text
@@ -123,7 +123,7 @@ class PriceRepository:
         columns: List[str],
     ) -> pd.DataFrame:
         column_str, _ = validate_and_quote_columns(columns)
-        params = {"ticker": ticker, "data_source": data_source}
+        params: Dict[str, Any] = {"ticker": ticker, "data_source": data_source}
 
         base_query = f"""
             SELECT {column_str}
@@ -138,8 +138,8 @@ class PriceRepository:
             base_query += f" AND date {to_op} :to_date"
             params["to_date"] = to_val
 
-        use_lookback_desc = norm_from is None and norm_to is None and bool(lookback)
-        if use_lookback_desc:
+        use_lookback_desc = norm_from is None and norm_to is None and lookback is not None and lookback > 0
+        if use_lookback_desc and lookback is not None:
             base_query += " ORDER BY date DESC LIMIT :lookback"
             params["lookback"] = int(lookback)
         else:
@@ -169,13 +169,13 @@ class PriceRepository:
 
         batch_size = 100
         all_dfs: List[pd.DataFrame] = []
-        use_sql_lookback = norm_from is None and norm_to is None and bool(lookback)
+        use_sql_lookback = norm_from is None and norm_to is None and lookback is not None and lookback > 0
 
         for i in range(0, len(tickers), batch_size):
             batch_tickers = tickers[i : i + batch_size]
-            params = {"tickers": batch_tickers, "data_source": data_source}
+            params: Dict[str, Any] = {"tickers": batch_tickers, "data_source": data_source}
 
-            if use_sql_lookback:
+            if use_sql_lookback and lookback is not None:
                 params["lookback"] = int(lookback)
                 base_query = f"""
                     SELECT {column_str}

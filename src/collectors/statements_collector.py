@@ -49,12 +49,17 @@ class StatementsCollector(BaseCollector):
             table_name = statement_type.lower()
 
             if not force and self.cooldown_days > 0:
+                last_checked = self.get_last_checked(table_name, ticker)
                 last_updated = self._get_latest_updated_at(table_name, ticker)
-                if last_updated is not None and (
-                    _utcnow_naive() - last_updated < timedelta(days=self.cooldown_days)
+                most_recent = max(
+                    (dt for dt in (last_checked, last_updated) if dt is not None),
+                    default=None,
+                )
+                if most_recent is not None and (
+                    _utcnow_naive() - most_recent < timedelta(days=self.cooldown_days)
                 ):
                     logger.info(
-                        f"Skipping {ticker} {statement_type} - fetched within last {self.cooldown_days} days."
+                        f"Skipping {ticker} {statement_type} - checked within last {self.cooldown_days} days."
                     )
                     return
 
@@ -63,12 +68,14 @@ class StatementsCollector(BaseCollector):
 
             if data is None:
                 logger.warning(f"No data returned for {ticker} {statement_type}")
+                self.update_last_checked(table_name, ticker)
                 return
             if not isinstance(data, pd.DataFrame):
                 logger.warning(f"Unexpected data type {type(data)} for {statement_type}")
                 return
             if data.empty:
                 logger.warning(f"No {statement_type} data available for {ticker}.")
+                self.update_last_checked(table_name, ticker)
                 return
 
             data = data.T
@@ -101,18 +108,46 @@ class StatementsCollector(BaseCollector):
                 self._ensure_table_schema(table_name, data)
                 required_columns = ["date", "ticker", "updated_at"]
                 if force:
-                    date_strs = pd.to_datetime(data["date"]).dt.strftime("%Y-%m-%d").unique().tolist()
-                    with self._db_connection() as conn:
-                        if inspect(conn).has_table(table_name):
-                            for d_str in date_strs:
-                                conn.execute(
-                                    text(
-                                        f"DELETE FROM {table_name} WHERE ticker = :ticker "
-                                        f"AND substr(CAST(date AS TEXT), 1, 10) = :d_str"
-                                    ),
-                                    {"ticker": ticker, "d_str": d_str},
-                                )
-                self._save_to_database(data, table_name, required_columns)
+                    # Single atomic transaction for DELETE + INSERT (#80)
+                    if not self._validate_dataframe(data, required_columns):
+                        raise ValueError(f"Invalid data for {table_name}")
+                    df_clean = data.copy().replace([pd.NA, pd.NaT], None).dropna(how="all")
+                    if not df_clean.empty:
+                        date_strs = (
+                            pd.to_datetime(df_clean["date"])
+                            .dt.strftime("%Y-%m-%d")
+                            .unique()
+                            .tolist()
+                        )
+                        chunksize = self._safe_chunksize(len(df_clean.columns))
+                        with self._db_connection() as conn:
+                            if inspect(conn).has_table(table_name):
+                                for d_str in date_strs:
+                                    conn.execute(
+                                        text(
+                                            f"DELETE FROM {table_name} WHERE ticker = :ticker "
+                                            f"AND data_source = :data_source "
+                                            f"AND substr(CAST(date AS TEXT), 1, 10) = :d_str"
+                                        ),
+                                        {
+                                            "ticker": ticker,
+                                            "data_source": "yfinance",
+                                            "d_str": d_str,
+                                        },
+                                    )
+                            df_clean.to_sql(
+                                name=table_name,
+                                con=conn,
+                                if_exists="append",
+                                index=False,
+                                method="multi",
+                                chunksize=chunksize,
+                            )
+                else:
+                    self._save_to_database(data, table_name, required_columns)
+
+            # Always advance last_checked after a clean fetch attempt (#81)
+            self.update_last_checked(table_name, ticker)
 
         except Exception as e:
             logger.error(f"Error processing {statement_type} for {ticker}: {e}")

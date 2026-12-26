@@ -26,10 +26,19 @@ def add_ticker_suffix(row: pd.Series) -> str:
 
 
 def load_tickers(excel_path: Path = DEFAULT_TICKERS_PATH) -> List[str]:
-    """Load deduplicated exchange-suffixed ticker symbols from an Excel workbook."""
-    tickers = pd.read_excel(excel_path)
-    tickers = tickers[~tickers["Security Name"].duplicated()].reset_index(drop=True)
-    return tickers.apply(add_ticker_suffix, axis=1).tolist()
+    """Load deduplicated exchange-suffixed tickers, preferring NSE (.NS) over BSE (.BO) (#86)."""
+    tickers = pd.read_excel(excel_path).copy()
+    if tickers.empty:
+        return []
+    tickers["_ticker"] = tickers.apply(add_ticker_suffix, axis=1)
+    # Sort NSE (.NS) ahead of BSE (.BO) before deduplicating by Security Name
+    tickers["_is_bse"] = (tickers["Exchange"].astype(str).str.upper() == "BSE").astype(int)
+    tickers = (
+        tickers.sort_values(["_is_bse"], kind="mergesort")
+        .drop_duplicates(subset=["Security Name"], keep="first")
+        .reset_index(drop=True)
+    )
+    return tickers["_ticker"].tolist()
 
 
 def load_universe_tickers(sync_first: bool = False) -> List[str]:

@@ -154,8 +154,51 @@ class BaseCollector(ABC):
                 },
             )
 
+    def _ensure_fetch_state_table(self, conn) -> None:
+        conn.execute(
+            text("""
+                CREATE TABLE IF NOT EXISTS collector_fetch_state (
+                    ticker VARCHAR(20) NOT NULL,
+                    data_type VARCHAR(50) NOT NULL,
+                    last_checked DATETIME NOT NULL,
+                    PRIMARY KEY (ticker, data_type)
+                )
+            """)
+        )
+
+    def get_last_checked(self, data_type: str, ticker: str) -> Optional[datetime]:
+        """Return the last UTC attempt timestamp for ``(ticker, data_type)`` (#81)."""
+        with self._db_connection() as conn:
+            self._ensure_fetch_state_table(conn)
+            row = conn.execute(
+                text(
+                    "SELECT last_checked FROM collector_fetch_state "
+                    "WHERE ticker = :ticker AND data_type = :data_type"
+                ),
+                {"ticker": ticker, "data_type": data_type},
+            ).fetchone()
+            if row and row[0] is not None:
+                return self._to_naive_utc(row[0])
+        return None
+
+    def update_last_checked(
+        self, data_type: str, ticker: str, checked_at: Optional[datetime] = None
+    ) -> None:
+        """Record a successful fetch check timestamp even when 0 new rows were saved (#81)."""
+        ts = checked_at or _utcnow_naive()
+        with self._db_connection() as conn:
+            self._ensure_fetch_state_table(conn)
+            conn.execute(
+                text("""
+                    INSERT OR REPLACE INTO collector_fetch_state
+                    (ticker, data_type, last_checked)
+                    VALUES (:ticker, :data_type, :last_checked)
+                """),
+                {"ticker": ticker, "data_type": data_type, "last_checked": ts},
+            )
+
     def get_tickers_for_refresh_cycle(self, all_tickers: List[str], cycle_day: int) -> List[str]:
-        """Determine which tickers should be refreshed on a specified cycle day."""
+        """Determine which tickers should be refreshed on a continuous 30-day cycle (#87)."""
         if not all_tickers:
             return []
 
@@ -164,7 +207,7 @@ class BaseCollector(ABC):
             bucket = zlib.crc32(ticker.encode("utf-8")) % 30
             ticker_buckets.setdefault(bucket, []).append(ticker)
 
-        cycle_bucket = (cycle_day - 1) % 30
+        cycle_bucket = (int(cycle_day) - 1) % 30
         return ticker_buckets.get(cycle_bucket, [])
 
     def save_signals(self, signals_df: pd.DataFrame, strategy_name: str):

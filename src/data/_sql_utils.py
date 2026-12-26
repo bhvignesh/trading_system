@@ -7,7 +7,8 @@ from typing import Any, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
-_SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Allow digit-leading vendor columns like yfinance's "52weekchange" (always double-quoted in SQL; #91)
+_SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
 def normalize_tickers(

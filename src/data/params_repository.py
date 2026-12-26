@@ -298,3 +298,63 @@ class StrategyParamsRepository:
         with self.engine.connect() as conn:
             result = conn.execute(query, params)
             return pd.DataFrame(result.fetchall(), columns=list(result.keys()))
+
+    @staticmethod
+    def build_lookup_index(
+        active_df: pd.DataFrame,
+    ) -> Dict[tuple, Dict[str, Any]]:
+        """Build an O(1) in-memory lookup table from ``list_active_params()`` (#84).
+
+        Avoids tens of thousands of per-ticker SQLite queries in ``daily_signals``.
+        """
+        index: Dict[tuple, Dict[str, Any]] = {}
+        if active_df is None or active_df.empty:
+            return index
+        # active_df is ordered by train_end DESC so first seen per key is latest
+        for _, row in active_df.iterrows():
+            key = (
+                str(row["strategy_name"]),
+                str(row["scope_type"]),
+                str(row["scope_value"]),
+            )
+            if key in index or not row.get("params_json"):
+                continue
+            index[key] = {
+                "scope_type": key[1],
+                "scope_value": key[2],
+                "params": json.loads(row["params_json"]),
+                "train_score": row.get("train_score"),
+                "val_score": row.get("val_score"),
+                "val_excess_composite": row.get("val_excess_composite"),
+                "oos_score": row.get("oos_score"),
+                "code_sha": row.get("code_sha"),
+                "n_trials": row.get("n_trials"),
+                "trial_sr_std": row.get("trial_sr_std"),
+            }
+        return index
+
+    @staticmethod
+    def resolve_from_index(
+        lookup_index: Dict[tuple, Dict[str, Any]],
+        strategy_name: str,
+        *,
+        ticker: Optional[str] = None,
+        market_cap_tier: Optional[str] = None,
+        sector: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve hierarchical params from an in-memory index built by ``build_lookup_index``."""
+        candidates = []
+        if ticker:
+            candidates.append(("ticker", ticker))
+        if market_cap_tier and sector:
+            candidates.append(("market_cap_sector", f"{market_cap_tier}:{sector}"))
+        if sector:
+            candidates.append(("sector", sector))
+        if market_cap_tier:
+            candidates.append(("market_cap", market_cap_tier))
+        candidates.append(("global", "*"))
+        for sc_type, sc_val in candidates:
+            rec = lookup_index.get((strategy_name, sc_type, sc_val))
+            if rec is not None:
+                return rec
+        return None

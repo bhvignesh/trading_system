@@ -139,7 +139,8 @@ def _load_ticker_metadata(db_engine, tickers: List[str]) -> Tuple[Dict[str, str]
     try:
         uc = UniverseCollector(db_engine)
         uni = uc.get_latest_universe()
-    except Exception:
+    except Exception as exc:
+        logger.warning(f"Failed to load universe_membership metadata (caps/sectors may be empty): {exc}")
         return tiers, sectors
 
     if uni.empty:
@@ -222,36 +223,99 @@ def _extract_latest_rows(
     return out
 
 
+def load_holdings_state(
+    db_engine: Any,
+    holdings_csv: Optional[Path] = None,
+) -> Dict[str, float]:
+    """Load current portfolio ticker weights from CSV or SQLite ``portfolio_holdings`` (#82)."""
+    if holdings_csv is not None and Path(holdings_csv).exists():
+        df_h = pd.read_csv(holdings_csv)
+        w_col = "target_weight" if "target_weight" in df_h.columns else (
+            "weight" if "weight" in df_h.columns else None
+        )
+        if "ticker" in df_h.columns and w_col is not None:
+            return {
+                str(r["ticker"]): float(r[w_col])
+                for _, r in df_h.iterrows()
+                if pd.notna(r["ticker"]) and pd.notna(r[w_col]) and abs(float(r[w_col])) > 1e-9
+            }
+
+    try:
+        with db_engine.connect() as conn:
+            rows = conn.execute(
+                text("SELECT ticker, weight FROM portfolio_holdings WHERE ABS(weight) > 1e-9")
+            ).fetchall()
+            return {str(r[0]): float(r[1]) for r in rows}
+    except Exception:
+        return {}
+
+
+def save_holdings_state(db_engine: Any, orders_df: pd.DataFrame) -> None:
+    """Persist target portfolio weights into SQLite ``portfolio_holdings`` for next-day diffs (#82)."""
+    create_sql = text("""
+        CREATE TABLE IF NOT EXISTS portfolio_holdings (
+            ticker VARCHAR(30) PRIMARY KEY,
+            weight FLOAT NOT NULL,
+            updated_at DATETIME NOT NULL
+        )
+    """)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with db_engine.begin() as conn:
+        conn.execute(create_sql)
+        conn.execute(text("DELETE FROM portfolio_holdings"))
+        if orders_df is not None and not orders_df.empty and "target_weight" in orders_df.columns:
+            rows = [
+                {"ticker": str(r["ticker"]), "weight": float(r["target_weight"]), "updated_at": now_str}
+                for _, r in orders_df.iterrows()
+                if abs(float(r["target_weight"])) > 1e-9
+            ]
+            if rows:
+                conn.execute(
+                    text(
+                        "INSERT INTO portfolio_holdings (ticker, weight, updated_at) "
+                        "VALUES (:ticker, :weight, :updated_at)"
+                    ),
+                    rows,
+                )
+
+
 def compute_latest_market_regime(
     price_repo: PriceRepository,
     tickers: List[str],
     lookback_days: int = 260,
 ) -> Dict[str, Any]:
-    """Compute today's observable market regime and gross exposure multiplier."""
-    default_state = {
+    """Compute today's observable market regime and gross exposure multiplier.
+
+    Fails closed to ``UNKNOWN_CAUTIOUS`` (``0.50`` exposure) when market prices are
+    missing or unavailable rather than failing open to ``BULL_CALM`` (``1.0``) (#85).
+    """
+    cautious_default = {
         "date": None,
-        "regime": "BULL_CALM",
-        "exposure_multiplier": 1.0,
+        "regime": "UNKNOWN_CAUTIOUS",
+        "exposure_multiplier": 0.50,
         "breadth_50dma": np.nan,
         "breadth_200dma": np.nan,
         "vol_ratio": 1.0,
         "dispersion_20d": np.nan,
     }
     if not tickers:
-        return default_state
+        logger.warning("No tickers provided for market regime calculation; failing closed to 50% cap.")
+        return cautious_default
 
     prices = price_repo.get_historical_prices(tickers, lookback=lookback_days)
     if prices.empty or "close" not in prices.columns:
-        return default_state
+        logger.warning("Price history unavailable for market regime calculation; failing closed to 50% cap.")
+        return cautious_default
 
     pivoted = CrossSectionalFactorEngine._pivot_ohlcv(prices)
     close_wide = pivoted.get("close")
     if close_wide is None or close_wide.empty:
-        return default_state
+        logger.warning("Wide close matrix empty for market regime calculation; failing closed to 50% cap.")
+        return cautious_default
 
     reg_df = compute_market_regime(close_wide, RegimeConfig())
     if reg_df.empty:
-        return default_state
+        return cautious_default
     last = reg_df.iloc[-1]
     return {
         "date": str(pd.Timestamp(reg_df.index[-1]).date()),
@@ -334,6 +398,7 @@ def generate_daily_signals(
         # Pull validated quality weights per strategy from strategy_params (fallback 0.0; #57)
         # Prefer benchmark-excess composite when available, falling back to val_score for legacy rows.
         active_params_df = params_repo.list_active_params()
+        params_lookup = StrategyParamsRepository.build_lookup_index(active_params_df)
         strategy_weights: Dict[str, float] = {}
         for s_name in strategy_names:
             sub = (
@@ -369,10 +434,12 @@ def generate_daily_signals(
             cls, _ = FAST_STRATEGY_REGISTRY[s_name].load()
 
             # Group tickers that resolve to identical parameter dicts -> 1 batch call per group
+            # Uses O(1) in-memory lookup index instead of N+1 SQLite queries (#84).
             param_groups: Dict[str, Tuple[Dict[str, Any], List[str]]] = {}
             ticker_val_weights: Dict[str, float] = {}
             for tk in liquid_tickers:
-                rec = params_repo.resolve_record(
+                rec = StrategyParamsRepository.resolve_from_index(
+                    params_lookup,
                     s_name,
                     ticker=tk,
                     market_cap_tier=tiers_map.get(tk),
@@ -552,6 +619,17 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=7,
         help="Drop ticker signals older than this many calendar days before allocation (default: 7).",
     )
+    parser.add_argument(
+        "--holdings-csv",
+        type=Path,
+        default=None,
+        help="Optional CSV of current holdings (ticker, weight/target_weight) for HOLD/ADD/TRIM/SELL diffs (#82).",
+    )
+    parser.add_argument(
+        "--persist-holdings",
+        action="store_true",
+        help="Persist resulting target allocations to SQLite portfolio_holdings table (#82).",
+    )
     parser.add_argument("--output-csv", type=Path, default=None)
     return parser.parse_args(argv)
 
@@ -660,13 +738,17 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
                     min_conviction=args.min_conviction,
                 )
             )
+            current_holdings = load_holdings_state(engine, holdings_csv=args.holdings_csv)
             output_df = allocator.allocate(
                 signals_df,
                 strategy_weights=None if "strategy_weight" in signals_df.columns else strat_weights,
                 volatilities=vols_map,
                 sectors=sectors_map,
                 close_prices=closes_map,
+                current_holdings=current_holdings or None,
             )
+            if args.persist_holdings:
+                save_holdings_state(engine, output_df)
             if not output_df.empty:
                 invested_pct = float(output_df["target_weight"].sum())
                 cash_val = args.capital * max(0.0, 1.0 - invested_pct)

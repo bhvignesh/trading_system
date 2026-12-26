@@ -381,7 +381,14 @@ class PriceCollector(BaseCollector):
                 for ticker in chunk_tickers:
                     try:
                         data = self._extract_ticker_frame(batch_df, ticker)
-                        if latest_map is not None and not data.empty:
+                        if data.empty:
+                            logger.warning(
+                                f"No price rows returned from yfinance for {ticker}; recording error (#85)"
+                            )
+                            errors[ticker] = "No price data returned from yfinance"
+                            continue
+
+                        if latest_map is not None:
                             latest_date, stored_close = latest_map[ticker]
                             idx = data.index
                             if getattr(idx, "tz", None) is not None:
@@ -430,14 +437,15 @@ class PriceCollector(BaseCollector):
                                     continue
 
                         if data.empty:
-                            logger.debug(f"No new price data for {ticker}")
+                            # Incremental ticker already up to date after overlap filter
+                            logger.debug(f"No new price data beyond latest stored date for {ticker}")
                             succeeded.append(ticker)
                             continue
 
                         processed_data = self._process_price_data(data, ticker)
                         if processed_data.empty:
                             logger.warning(f"No valid price data after processing for {ticker}")
-                            succeeded.append(ticker)
+                            errors[ticker] = "No valid price rows after validation"
                             continue
 
                         self._ensure_table_schema(table_name, processed_data)

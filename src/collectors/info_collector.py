@@ -30,14 +30,20 @@ class InfoCollector(BaseCollector):
     def fetch_company_info(self, ticker: str, table_name: str = "company_info") -> None:
         """Fetch company information and save it to the database if outdated or missing."""
         try:
+            last_checked = self.get_last_checked(table_name, ticker)
             last_update = self._get_last_update_date(table_name, ticker)
-            if last_update is not None and (_utcnow_naive() - last_update < timedelta(days=30)):
-                logger.info(f"Skipping {ticker}: Data is less than 30 days old.")
+            most_recent = max(
+                (dt for dt in (last_checked, last_update) if dt is not None),
+                default=None,
+            )
+            if most_recent is not None and (_utcnow_naive() - most_recent < timedelta(days=30)):
+                logger.info(f"Skipping {ticker}: Data checked within last 30 days.")
                 return
 
             raw_info = self._fetch_raw_info(ticker)
             if not raw_info:
                 logger.warning(f"No company info available for {ticker}.")
+                self.update_last_checked(table_name, ticker)
                 return
 
             # Serialize nested dicts/lists to JSON without mutating caller/mock dicts.
@@ -61,6 +67,7 @@ class InfoCollector(BaseCollector):
             self._ensure_table_schema(table_name, info_df)
             required_columns = ["ticker", "updated_at"]
             self._save_to_database(info_df, table_name, required_columns)
+            self.update_last_checked(table_name, ticker)
             logger.info(f"Successfully fetched and saved data for {ticker} in {table_name}.")
 
         except Exception as e:

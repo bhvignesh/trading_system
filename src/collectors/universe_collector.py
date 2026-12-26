@@ -186,7 +186,18 @@ class UniverseCollector:
         for rec in records:
             rec["created_at"] = now_ts
 
+        # Atomically replace each synced (as_of_date, index_name) snapshot so removed
+        # members never linger on same-date resyncs (#86).
+        synced_indices = sorted(combined["index_name"].dropna().unique().tolist())
+        delete_sql = text(
+            "DELETE FROM universe_membership WHERE as_of_date = :as_of_date AND index_name = :index_name"
+        )
         with self.engine.begin() as conn:
+            for idx_name in synced_indices:
+                conn.execute(
+                    delete_sql,
+                    {"as_of_date": snap_date.isoformat(), "index_name": idx_name},
+                )
             conn.execute(upsert_sql, records)
 
         logger.info(
@@ -199,28 +210,26 @@ class UniverseCollector:
         market_cap_tier: Optional[str] = None,
         industry: Optional[str] = None,
     ) -> pd.DataFrame:
-        """Return the latest dated snapshot, optionally filtered by cap tier or industry."""
+        """Return each index's latest dated snapshot (so partial-tier syncs never zero other tiers; #86)."""
         with self.engine.connect() as conn:
-            latest_date = conn.execute(
-                text("SELECT MAX(as_of_date) FROM universe_membership")
-            ).scalar()
-            if not latest_date:
-                return pd.DataFrame()
-
-            clauses = ["as_of_date = :as_of_date"]
-            params: Dict[str, object] = {"as_of_date": latest_date}
+            clauses = [
+                "(u.index_name, u.as_of_date) IN ("
+                "SELECT index_name, MAX(as_of_date) FROM universe_membership GROUP BY index_name"
+                ")"
+            ]
+            params: Dict[str, object] = {}
             if market_cap_tier:
-                clauses.append("market_cap_tier = :tier")
+                clauses.append("u.market_cap_tier = :tier")
                 params["tier"] = market_cap_tier
             if industry:
-                clauses.append("industry = :industry")
+                clauses.append("u.industry = :industry")
                 params["industry"] = industry
 
             query = text(
-                "SELECT as_of_date, index_name, ticker, symbol, company_name, "
-                "industry, market_cap_tier, isin, series "
-                f"FROM universe_membership WHERE {' AND '.join(clauses)} "
-                "ORDER BY market_cap_tier, ticker"
+                "SELECT u.as_of_date, u.index_name, u.ticker, u.symbol, u.company_name, "
+                "u.industry, u.market_cap_tier, u.isin, u.series "
+                f"FROM universe_membership u WHERE {' AND '.join(clauses)} "
+                "ORDER BY u.market_cap_tier, u.ticker"
             )
             result = conn.execute(query, params)
             return pd.DataFrame(result.fetchall(), columns=list(result.keys()))

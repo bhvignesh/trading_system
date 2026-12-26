@@ -72,7 +72,9 @@ class DataCollectionOrchestrator:
         """Execute a complete data collection cycle."""
         start_time = time.monotonic()
         today = datetime.now(timezone.utc)
-        cycle_day = today.day
+        # Use continuous calendar ordinal mod 30 (1..30) so February never skips
+        # buckets 28/29 and 31-day months never double-run bucket 0 (#87).
+        cycle_day = (today.toordinal() % 30) + 1
 
         mode = "FULL REFRESH" if full_refresh else f"DAILY INCREMENTAL (cycle day {cycle_day})"
         logger.info(f"Starting data collection cycle: {mode}")

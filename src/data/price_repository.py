@@ -122,7 +122,9 @@ class PriceRepository:
         norm_to: Optional[tuple],
         columns: List[str],
     ) -> pd.DataFrame:
-        column_str, _ = validate_and_quote_columns(columns)
+        # Always fetch 'date' internally so indexing works even when columns omits it (#83)
+        extra = ("date",) if "date" not in columns else ()
+        column_str, _ = validate_and_quote_columns(columns, extra=extra)
         params: Dict[str, Any] = {"ticker": ticker, "data_source": data_source}
 
         base_query = f"""
@@ -138,7 +140,7 @@ class PriceRepository:
             base_query += f" AND date {to_op} :to_date"
             params["to_date"] = to_val
 
-        use_lookback_desc = norm_from is None and norm_to is None and lookback is not None and lookback > 0
+        use_lookback_desc = lookback is not None and lookback > 0
         if use_lookback_desc and lookback is not None:
             base_query += " ORDER BY date DESC LIMIT :lookback"
             params["lookback"] = int(lookback)
@@ -152,6 +154,9 @@ class PriceRepository:
             df = df.set_index("date")
             if use_lookback_desc:
                 df = df.sort_index()
+            keep_cols = [c for c in columns if c != "date" and c in df.columns]
+            if keep_cols:
+                df = df[keep_cols]
 
         return df
 
@@ -164,16 +169,26 @@ class PriceRepository:
         norm_to: Optional[tuple],
         columns: List[str],
     ) -> pd.DataFrame:
-        extra = ("ticker",) if "ticker" not in columns else ()
-        column_str, _ = validate_and_quote_columns(columns, extra=extra)
+        extra_cols = tuple(c for c in ("ticker", "date") if c not in columns)
+        column_str, _ = validate_and_quote_columns(columns, extra=extra_cols)
 
         batch_size = 100
         all_dfs: List[pd.DataFrame] = []
-        use_sql_lookback = norm_from is None and norm_to is None and lookback is not None and lookback > 0
+        use_sql_lookback = lookback is not None and lookback > 0
 
         for i in range(0, len(tickers), batch_size):
             batch_tickers = tickers[i : i + batch_size]
             params: Dict[str, Any] = {"tickers": batch_tickers, "data_source": data_source}
+
+            where_clauses = ["ticker IN :tickers", "data_source = :data_source"]
+            if norm_from is not None:
+                where_clauses.append("date >= :from_date")
+                params["from_date"] = norm_from
+            if norm_to is not None:
+                to_op, to_val = norm_to
+                where_clauses.append(f"date {to_op} :to_date")
+                params["to_date"] = to_val
+            where_sql = " AND ".join(where_clauses)
 
             if use_sql_lookback and lookback is not None:
                 params["lookback"] = int(lookback)
@@ -185,7 +200,7 @@ class PriceRepository:
                                    PARTITION BY ticker ORDER BY date DESC
                                ) AS _rn
                         FROM daily_prices
-                        WHERE ticker IN :tickers AND data_source = :data_source
+                        WHERE {where_sql}
                     ) sub
                     WHERE _rn <= :lookback
                     ORDER BY ticker, date ASC
@@ -194,16 +209,9 @@ class PriceRepository:
                 base_query = f"""
                     SELECT {column_str}
                     FROM daily_prices
-                    WHERE ticker IN :tickers AND data_source = :data_source
+                    WHERE {where_sql}
+                    ORDER BY ticker, date ASC
                 """
-                if norm_from is not None:
-                    base_query += " AND date >= :from_date"
-                    params["from_date"] = norm_from
-                if norm_to is not None:
-                    to_op, to_val = norm_to
-                    base_query += f" AND date {to_op} :to_date"
-                    params["to_date"] = to_val
-                base_query += " ORDER BY ticker, date ASC"
 
             query = text(base_query).bindparams(bindparam("tickers", expanding=True))
             batch_df = self.executor.execute(query, params)
@@ -219,5 +227,8 @@ class PriceRepository:
             df["date"] = pd.to_datetime(df["date"])
             if "ticker" in df.columns:
                 df = df.set_index(["ticker", "date"]).sort_index()
+            keep_cols = [c for c in columns if c not in ("ticker", "date") and c in df.columns]
+            if keep_cols:
+                df = df[keep_cols]
 
         return df

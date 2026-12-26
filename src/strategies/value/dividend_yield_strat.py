@@ -51,13 +51,14 @@ class DividendYieldStrategy(BaseStrategy):
         )
         if self.price_repo is None or self.fundamentals_repo is None:
             raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
-        self.params = params or {
+        default_params = {
             'min_market_cap': 500e6,
             'min_dividend_yield': 0.03,
             'max_payout_ratio': 0.75,
             'min_years_dividend': 3,
             'min_criteria_met': 3
         }
+        self.params = {**default_params, **(params or {})}
 
     def generate_signals(self, ticker: Union[str, List[str]],
                          start_date: Optional[str] = None,
@@ -251,8 +252,12 @@ class DividendYieldStrategy(BaseStrategy):
             cum_div_years.loc[grp.index] = counts
         df['cumulative_div_years'] = cum_div_years
 
-        # Dividend growth: percentage change in dividend per share over the previous 4 periods (per ticker)
-        df['div_growth'] = df.groupby('ticker')['dividend_per_share'].pct_change(periods=4).fillna(0)
+        # Annual YoY dividend growth per ticker (statements are annual, so periods=1; #75)
+        df['div_growth'] = (
+            df.groupby('ticker')['dividend_per_share']
+            .pct_change(periods=1, fill_method=None)
+            .fillna(0.0)
+        )
 
         return df.dropna(subset=['shares_outstanding', 'close'])
 

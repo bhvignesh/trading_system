@@ -278,13 +278,18 @@ class DeepValueStrategy(BaseStrategy):
             if work.empty:
                 return pd.DataFrame()
 
-        # Restrict company_info snapshot fallback ONLY to each ticker's latest date (no historical lookahead)
+        # Strictly PIT by default (#59): do not fall back to current company_info snapshots
+        # during historical backtests unless allow_snapshot_fallback=True is opted in for live screening.
+        allow_snap = bool(self.params.get("allow_snapshot_fallback", False))
         latest_dates = work.groupby("ticker")["date"].transform("max")
         is_latest = work["date"] == latest_dates
 
         work = work.merge(comp_df, on="ticker", how="left")
         for col in ("trailingeps", "bookvalue", "sharesoutstanding", "dividendrate", "debttoequity"):
-            work[col] = pd.to_numeric(work[col], errors="coerce").where(is_latest)
+            if allow_snap:
+                work[col] = pd.to_numeric(work[col], errors="coerce").where(is_latest)
+            else:
+                work[col] = np.nan
 
         # yfinance reports company_info.debttoequity as a percentage (e.g. 21.9 == 0.219)
         work["debttoequity_ratio"] = work["debttoequity"] / 100.0

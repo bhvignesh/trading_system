@@ -68,11 +68,12 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
         )
         if self.price_repo is None or self.fundamentals_repo is None:
             raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
-        self.params = params or {
+        default_params = {
             'min_market_cap': 1e8,       # INR 100 million minimum market cap (example value)
             'max_ev_ebitda': 6.0,        # EV/EBITDA threshold (under 6 considered undervalued)
             'min_ebitda': 1e7            # INR 10 million minimum EBITDA
         }
+        self.params = {**default_params, **(params or {})}
 
     def generate_signals(
         self,

@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import joblib
 import logging
 import numpy as np
@@ -26,8 +27,19 @@ from src.strategies.risk_management import RiskManager
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 MODEL_CACHE_DIR = str(PROJECT_ROOT / "models" / "prophet_momentum")
 PARAMS_CACHE_DIR = str(PROJECT_ROOT / "params_cache" / "prophet_momentum")
-os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
-os.makedirs(PARAMS_CACHE_DIR, exist_ok=True)
+
+
+def _safe_cache_path(base_dir: str, identifier: str, suffix: str) -> str:
+    """Build a sanitized cache path guaranteed to stay inside ``base_dir`` (#89)."""
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(identifier)).strip("._")
+    if not safe_id:
+        raise ValueError(f"Invalid cache identifier: {identifier!r}")
+    root = Path(base_dir).resolve()
+    candidate = (root / f"{safe_id}{suffix}").resolve()
+    if candidate.parent != root:
+        raise ValueError(f"Path traversal rejected for identifier: {identifier!r}")
+    return str(candidate)
+
 
 # --- Helper Functions ---
 
@@ -41,16 +53,16 @@ def _calculate_rsi(series: pd.Series, period: int) -> pd.Series:
     return rsi
 
 def _get_ticker_model_path(ticker: str) -> str:
-    """Returns the file path for a ticker's Prophet model."""
-    return os.path.join(MODEL_CACHE_DIR, f"{ticker}_prophet_model.pkl")
+    """Returns the sanitized file path for a ticker's Prophet model."""
+    return _safe_cache_path(MODEL_CACHE_DIR, ticker, "_prophet_model.pkl")
 
 def _get_ticker_prophet_params_path(ticker: str) -> str:
-    """Returns the file path for a ticker's tuned Prophet hyperparameters."""
-    return os.path.join(PARAMS_CACHE_DIR, f"{ticker}_prophet_params.json")
+    """Returns the sanitized file path for a ticker's tuned Prophet hyperparameters."""
+    return _safe_cache_path(PARAMS_CACHE_DIR, ticker, "_prophet_params.json")
 
 def _get_strategy_params_path(strategy_id: str) -> str:
-    """Returns the file path for tuned strategy hyperparameters."""
-    return os.path.join(PARAMS_CACHE_DIR, f"{strategy_id}_strategy_params.json")
+    """Returns the sanitized file path for tuned strategy hyperparameters."""
+    return _safe_cache_path(PARAMS_CACHE_DIR, strategy_id, "_strategy_params.json")
 
 
 # --- Strategy Class ---
@@ -145,14 +157,28 @@ class ProphetMomentumStrategy(BaseStrategy):
             coerced_params = dict(params)
             for k, v in list(coerced_params.items()):
                 if k in default_params:
-                    dtype = type(default_params[k])
+                    default_val = default_params[k]
+                    if default_val is None:
+                        # Optional integer params like max_workers (#78)
+                        if v is None:
+                            coerced_params[k] = None
+                        else:
+                            try:
+                                coerced_params[k] = max(1, int(v))
+                            except (ValueError, TypeError):
+                                self.logger.warning(
+                                    f"Could not convert optional param '{k}' value '{v}' to int. Using None."
+                                )
+                                coerced_params[k] = None
+                        continue
+                    dtype = type(default_val)
                     try:
                         coerced_params[k] = dtype(v)
                     except (ValueError, TypeError):
                         self.logger.warning(
                             f"Could not convert param '{k}' value '{v}' to type {dtype}. Using default."
                         )
-                        coerced_params[k] = default_params[k]
+                        coerced_params[k] = default_val
             self.params.update(coerced_params)
 
         if self.price_repo is None:
@@ -218,6 +244,7 @@ class ProphetMomentumStrategy(BaseStrategy):
         try:
             # Ensure fourier_order is int for JSON serialization
             params['fourier_order'] = int(params['fourier_order'])
+            os.makedirs(os.path.dirname(params_path), exist_ok=True)
             with open(params_path, 'w') as f:
                 json.dump(params, f, indent=4)
             self.prophet_params_cache[ticker] = params # Update cache
@@ -259,6 +286,7 @@ class ProphetMomentumStrategy(BaseStrategy):
         """Saves tuned strategy parameters."""
         params_path = _get_strategy_params_path(self.params['strategy_params_id'])
         try:
+            os.makedirs(os.path.dirname(params_path), exist_ok=True)
             with open(params_path, 'w') as f:
                 # Ensure basic types are JSON serializable
                 serializable_params = {}
@@ -499,6 +527,7 @@ class ProphetMomentumStrategy(BaseStrategy):
             model.fit(df_train[['ds', 'y'] + regressors])
             # Save model only in 'train' mode or if needed for 'forecast'
             if self.mode == 'train' or (self.mode == 'forecast' and not os.path.exists(model_path)):
+                 os.makedirs(os.path.dirname(model_path), exist_ok=True)
                  joblib.dump(model, model_path)
                  self.logger.info(f"Saved trained Prophet model for {ticker} to {model_path}")
             return model
@@ -845,8 +874,9 @@ class ProphetMomentumStrategy(BaseStrategy):
             return ticker_results
 
         # Parallelize ACROSS tickers (never across dates of the same ticker).
-        if len(tickers) > 1 and self.max_workers > 1:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+        eff_workers = self.max_workers if self.max_workers is not None else 1
+        if len(tickers) > 1 and eff_workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as executor:
                 per_ticker_results = list(executor.map(run_single_ticker, tickers))
         else:
             per_ticker_results = [run_single_ticker(t) for t in tickers]

@@ -64,7 +64,7 @@ class GrahamDefensiveStrategy(BaseStrategy):
         )
         if self.price_repo is None or self.fundamentals_repo is None:
             raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
-        self.params = params or {
+        default_params = {
             'min_market_cap': 2e9,
             'min_current_ratio': 2.0,
             'min_years_positive_earnings': 5,
@@ -73,6 +73,7 @@ class GrahamDefensiveStrategy(BaseStrategy):
             'max_pb_ratio': 1.5,
             'min_criteria_met': 5
         }
+        self.params = {**default_params, **(params or {})}
         self.logger = logging.getLogger(self.__class__.__name__)
 
     def generate_signals(self,
@@ -307,10 +308,14 @@ class GrahamDefensiveStrategy(BaseStrategy):
         # 2. Strong Financial Condition
         criteria['strong_financial'] = criteria['current_ratio'] >= self.params['min_current_ratio']
 
-        # 3. Earnings Stability: check rolling window (min_years_positive_earnings periods) if all earnings > 0.
-        criteria['earnings_stability'] = criteria['net_income_income_statement'].rolling(
-            window=self.params['min_years_positive_earnings'], min_periods=1
-        ).apply(lambda x: 1 if (x > 0).all() else 0, raw=False)
+        # 3. Earnings Stability: require full min_years_positive_earnings window (#75)
+        min_yrs = int(self.params['min_years_positive_earnings'])
+        criteria['earnings_stability'] = (
+            criteria['net_income_income_statement']
+            .rolling(window=min_yrs, min_periods=min_yrs)
+            .apply(lambda x: 1 if (x > 0).all() else 0, raw=False)
+            .fillna(0)
+        )
 
         # 4. Dividend Record is already computed as a boolean.
 

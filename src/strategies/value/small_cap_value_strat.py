@@ -154,10 +154,14 @@ class SmallCapValueScreenerStrategy(BaseStrategy):
             merged = pd.merge(merged, insider, on="ticker", how="left")
             merged.rename(columns={"heldpercentinsiders": "insider_ownership"}, inplace=True)
 
-            # Restrict snapshot insider_ownership to each ticker's latest row (no historical lookahead)
+            # Guard against snapshot lookahead (#59): mask company_info snapshot unless opted in
+            allow_snap = bool(self.params.get("allow_snapshot_fallback", False))
             if self.params.get("strict_point_in_time", True):
-                latest_dates = merged.groupby("ticker")["date"].transform("max")
-                merged.loc[merged["date"] != latest_dates, "insider_ownership"] = np.nan
+                if allow_snap:
+                    latest_dates = merged.groupby("ticker")["date"].transform("max")
+                    merged.loc[merged["date"] != latest_dates, "insider_ownership"] = np.nan
+                else:
+                    merged["insider_ownership"] = np.nan
 
             price_data = self._get_price_data(merged, tickers)
             if price_data.empty:

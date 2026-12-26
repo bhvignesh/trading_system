@@ -348,7 +348,9 @@ class GarchXStrategyStrategy(BaseStrategy):
                 self.logger.warning(f"Invalid price data for {ticker}")
                 return False
 
-            cache_key = f"{ticker}_{len(data)}_{self.vol_window}"
+            first_dt = str(data.index.min()) if len(data) else ""
+            last_dt = str(data.index.max()) if len(data) else ""
+            cache_key = f"{ticker}_{len(data)}_{first_dt}_{last_dt}_{self.vol_window}"
             if self.enable_feature_cache and cache_key in self._feature_cache:
                 processed_data = self._feature_cache[cache_key]
                 self._cache_hits += 1
@@ -554,17 +556,19 @@ class GarchXStrategyStrategy(BaseStrategy):
         min_train_size = self.forecast_lookback
         test_size = max(30, self.forecast_horizon)
 
-        if total_periods < min_train_size + test_size * self.cv_folds:
-            self.logger.warning(f"Insufficient data for {self.cv_folds} folds on {ticker}")
+        effective_folds = self.cv_folds
+        if total_periods < min_train_size + test_size * effective_folds:
+            self.logger.warning(f"Insufficient data for {effective_folds} folds on {ticker}")
             reduced_folds = max(1, (total_periods - min_train_size) // test_size)
             if reduced_folds > 0:
-                self.logger.info(f"Reducing folds from {self.cv_folds} to {reduced_folds}")
-                self.cv_folds = reduced_folds
+                self.logger.info(f"Reducing folds from {effective_folds} to {reduced_folds}")
+                # Do NOT mutate self.cv_folds (which invalidates _get_model_params_hash; #76)
+                effective_folds = reduced_folds
             else:
                 return cv_results
 
         fold_ranges = []
-        for fold in range(self.cv_folds):
+        for fold in range(effective_folds):
             train_end_idx = min_train_size + fold * test_size
             test_start_idx = train_end_idx
             test_end_idx = min(test_start_idx + test_size, total_periods)
@@ -1016,27 +1020,48 @@ class GarchXStrategyStrategy(BaseStrategy):
         param_str = json.dumps(model_params, sort_keys=True)
         return hashlib.md5(param_str.encode()).hexdigest()
 
-    def _load_ticker_model_optimized(self, ticker: str) -> Optional[Dict[str, Any]]:
+    def _load_ticker_model_optimized(
+        self,
+        ticker: str,
+        as_of_date: Optional[pd.Timestamp] = None,
+    ) -> Optional[Dict[str, Any]]:
         try:
-            if ticker in self._model_cache:
+            cache_entry = self._model_cache.get(ticker)
+            if cache_entry is not None:
+                trained_at = cache_entry.get("trained_at")
+                if as_of_date is not None and trained_at is not None and pd.Timestamp(trained_at) > pd.Timestamp(as_of_date):
+                    self.logger.warning(
+                        f"Rejecting cached model for {ticker}: trained_at ({trained_at}) > as_of_date ({as_of_date}) (#76)"
+                    )
+                    return None
                 self._cache_hits += 1
-                return self._model_cache[ticker]
+                return cache_entry
 
             self._cache_misses += 1
 
-            safe_ticker = ticker.replace('.', '_').replace('/', '_')
-            model_file = os.path.join(self.model_cache_folder, f"{safe_ticker}_model.pkl")
-
-            if not os.path.exists(model_file):
+            import re
+            safe_ticker = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(ticker)).strip("._")
+            if not safe_ticker:
+                return None
+            root = Path(self.model_cache_folder).resolve()
+            model_path = (root / f"{safe_ticker}_model.pkl").resolve()
+            if model_path.parent != root or not model_path.exists():
                 return None
 
-            model_data = load(model_file)
+            model_data = load(str(model_path))
 
             current_hash = self._get_model_params_hash()
             saved_hash = model_data.get('params_hash', '')
 
             if saved_hash != current_hash:
                 self.logger.warning(f"Model parameters changed for {ticker}")
+                return None
+
+            trained_at = model_data.get("trained_at")
+            if as_of_date is not None and trained_at is not None and pd.Timestamp(trained_at) > pd.Timestamp(as_of_date):
+                self.logger.warning(
+                    f"Rejecting cached model for {ticker}: trained_at ({trained_at}) > as_of_date ({as_of_date}) (#76)"
+                )
                 return None
 
             if len(self._model_cache) >= self._max_cache_size:
@@ -1262,7 +1287,8 @@ class GarchXStrategyStrategy(BaseStrategy):
     ) -> Tuple[Optional[float], int, float, float]:
         try:
             if self.mode == "forecast" and ticker_name:
-                model_data = self._load_ticker_model_optimized(ticker_name)
+                as_of_ts = pd.Timestamp(train.index.max()) if len(train) > 0 else None
+                model_data = self._load_ticker_model_optimized(ticker_name, as_of_date=as_of_ts)
                 if model_data is None:
                     return None, 0, 0.0, 0.0
                 else:

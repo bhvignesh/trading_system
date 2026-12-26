@@ -118,12 +118,18 @@ class InsiderActivistInvestorStrategy(BaseStrategy):
                 how="left",
             )
 
-            # Guard against snapshot lookahead on historical statement dates
+            # Guard against snapshot lookahead (#59): disable company_info snapshot
+            # unless allow_snapshot_fallback=True (or strict_point_in_time=False).
+            allow_snap = bool(self.params.get("allow_snapshot_fallback", False))
             if self.params.get("strict_point_in_time", True):
-                latest_dates = merged.groupby("ticker")["date"].transform("max")
-                is_latest = merged["date"] == latest_dates
-                merged.loc[~is_latest, "heldpercentinsiders"] = np.nan
-                merged.loc[~is_latest, "companyofficers"] = ""
+                if allow_snap:
+                    latest_dates = merged.groupby("ticker")["date"].transform("max")
+                    is_latest = merged["date"] == latest_dates
+                    merged.loc[~is_latest, "heldpercentinsiders"] = np.nan
+                    merged.loc[~is_latest, "companyofficers"] = ""
+                else:
+                    merged["heldpercentinsiders"] = np.nan
+                    merged["companyofficers"] = ""
 
             insider_threshold = float(self.params.get("insider_threshold", 0.10))
             insider_weight = float(self.params.get("insider_weight", 1.0))

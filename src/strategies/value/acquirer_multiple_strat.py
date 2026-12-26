@@ -50,11 +50,12 @@ class AcquirersMultipleStrategy(BaseStrategy):
         )
         if self.price_repo is None or self.fundamentals_repo is None:
             raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
-        self.params = params or {
+        default_params = {
             'min_market_cap': 50e6,  # $50M minimum market cap
             'max_multiple': 8.0,     # EV/EBIT threshold
             'min_ebit': 5e6          # Minimum operating earnings (EBIT)
         }
+        self.params = {**default_params, **(params or {})}
 
     def generate_signals(
         self,

@@ -801,9 +801,16 @@ def test_issue_34_value_strategies_and_pairs_trading(tmp_path):
         assert len(dv_out) == 1
         assert np.isclose(dv_out["dividend_yield"].iloc[0], 0.04, rtol=1e-5)
 
-        # 3. InsiderActivist: reads 'companyofficers', masks historical row, emits binary 'signal'
-        ia = InsiderActivistInvestorStrategy(
+        # 3. InsiderActivist: strict PIT default masks snapshot; opt-in allow_snapshot_fallback=True reads latest
+        ia_pit = InsiderActivistInvestorStrategy(
             params={"activist_names": ["Rakesh Jhunjhunwala"]},
+            price_repo=pr,
+            fundamentals_repo=fr,
+        ).generate_signals("VAL.NS")
+        assert pd.isna(ia_pit["heldpercentinsiders"]).all()
+
+        ia = InsiderActivistInvestorStrategy(
+            params={"activist_names": ["Rakesh Jhunjhunwala"], "allow_snapshot_fallback": True},
             price_repo=pr,
             fundamentals_repo=fr,
         ).generate_signals("VAL.NS")
@@ -812,8 +819,12 @@ def test_issue_34_value_strategies_and_pairs_trading(tmp_path):
         assert ia["activist_flag"].iloc[-1] == 1
         assert ia["signal"].iloc[-1] == 1
 
-        # 4. SmallCapValue: masks historical insider snapshot (no lookahead)
-        scv = SmallCapValueScreenerStrategy(price_repo=pr, fundamentals_repo=fr).generate_signals("VAL.NS")
+        # 4. SmallCapValue: strict PIT default masks snapshot; opt-in allow_snapshot_fallback=True exposes latest only
+        scv = SmallCapValueScreenerStrategy(
+            params={"allow_snapshot_fallback": True},
+            price_repo=pr,
+            fundamentals_repo=fr,
+        ).generate_signals("VAL.NS")
         assert pd.isna(scv["insider_ownership"].iloc[0])
         assert np.isclose(scv["insider_ownership"].iloc[-1], 0.35)
 

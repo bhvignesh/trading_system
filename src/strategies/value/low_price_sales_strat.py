@@ -55,10 +55,11 @@ class LowPriceToSalesStrategy(BaseStrategy):
         )
         if self.price_repo is None or self.fundamentals_repo is None:
             raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
-        self.params = params or {
+        default_params = {
             'ps_threshold': 1.0,      # P/S ratio threshold below which a signal is generated.
             'min_total_revenue': 1e6  # Minimum total revenue (can be tuned for Indian market requirements).
         }
+        self.params = {**default_params, **(params or {})}
 
     def generate_signals(
         self,

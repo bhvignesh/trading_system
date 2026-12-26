@@ -30,7 +30,7 @@ import mlflow
 import numpy as np
 import pandas as pd
 
-from src.config.settings import DEFAULT_ARTIFACTS_DIR
+from src.config.settings import DEFAULT_ARTIFACTS_DIR, DEFAULT_MLFLOW_URI
 from src.optimizer.performance_evaluator import MetricsDict, PerformanceEvaluator
 from src.optimizer.strategy_factory import (
     create_data_repositories,
@@ -706,6 +706,10 @@ class StrategyOptimizer:
 
     def run_optimization(self) -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame]:
         """Execute Hyperopt TPE optimization and persist MLflow & CSV/JSON artifacts."""
+        # Anchor MLflow tracking URI to DEFAULT_MLFLOW_URI unless caller explicitly configured one (#90)
+        cur_uri = mlflow.get_tracking_uri()
+        if not cur_uri or cur_uri == "file:///mlruns" or cur_uri.startswith("file:./"):
+            mlflow.set_tracking_uri(DEFAULT_MLFLOW_URI)
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         main_run_name = f"{self.run_name}_{self.strategy_class.__name__}_{ts}"
         with mlflow.start_run(run_name=main_run_name):

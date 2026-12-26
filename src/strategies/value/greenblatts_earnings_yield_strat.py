@@ -67,10 +67,11 @@ class GreenblattEarningsYieldReturnOnCapitalStrategy(BaseStrategy):
         )
         if self.price_repo is None or self.fundamentals_repo is None:
             raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
-        self.params = params or {
+        default_params = {
             'min_market_cap': 500e6,  # e.g., 500 million INR; adjust as necessary.
             'min_ebit': 25e6          # e.g., 25 million INR minimum EBIT.
         }
+        self.params = {**default_params, **(params or {})}
     
     def generate_signals(
         self,

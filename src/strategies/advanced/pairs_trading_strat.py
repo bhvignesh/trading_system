@@ -352,8 +352,7 @@ class PairsTradingStrategy(BaseStrategy):
         else:
             merged_data = price_data.copy().sort_index()
 
-        if start_date:
-            merged_data = merged_data[merged_data.index >= pd.to_datetime(start_date)]
+        # Preserve pre-start warmup bars for rolling OLS/spread; only enforce upper end_date before indicators (#77)
         if end_date:
             merged_data = merged_data[merged_data.index <= pd.to_datetime(end_date)]
 
@@ -470,7 +469,11 @@ class PairsTradingStrategy(BaseStrategy):
             index=merged_data.index,
         )
 
-        if latest_only:
+        if start_date:
+            result = result[result.index >= pd.to_datetime(start_date)]
+        if end_date:
+            result = result[result.index <= pd.to_datetime(end_date)]
+        if latest_only and not result.empty:
             result = result.iloc[-1:].copy()
 
         t1 = perf_counter()
@@ -488,21 +491,54 @@ class PairsTradingStrategy(BaseStrategy):
         """Generate causal two-leg signals for a pair tuple or candidate ticker universe."""
         tickers = ticker
         t0 = perf_counter()
+        warmup_bars = max(int(self.params["lookback_window"]) * 2, int(self.params["min_data_points"]))
         if isinstance(tickers, tuple) and len(tickers) == 2:
             ticker1, ticker2 = tickers
             pairs_to_process = [(ticker1, ticker2, None)]
             search_for_pairs = False
         elif isinstance(tickers, list) and len(tickers) >= 2:
             self.logger.info(f"Finding cointegrated pairs among {len(tickers)} tickers")
-            lookback = (
-                max(self.params["lookback_window"] * 3, self.params["min_data_points"])
-                if latest_only
-                else None
+            price_data = self._fetch_prices_with_warmup(
+                tickers,
+                warmup_bars=warmup_bars,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=max(warmup_bars * 2, 252),
+                latest_only=latest_only and not (start_date or end_date),
             )
-            price_data = self.price_repo.get_historical_prices(
-                tickers, lookback, from_date=start_date, to_date=end_date
-            )
-            cointegrated_pairs = self.find_cointegrated_pairs(price_data, tickers)
+            if price_data.empty:
+                return pd.DataFrame(columns=OUTPUT_COLUMNS)
+
+            # Causal pair discovery (#61): fit cointegration strictly on prior pre-start
+            # history (or initial training prefix) rather than full-sample future bars!
+            if isinstance(price_data.index, pd.MultiIndex):
+                date_vals = pd.to_datetime(price_data.index.get_level_values("date"))
+            else:
+                date_vals = pd.to_datetime(price_data.index)
+
+            selection_data = price_data
+            if start_date:
+                pre_start = price_data.loc[date_vals < pd.Timestamp(start_date)]
+                unique_pre_dates = (
+                    pre_start.index.get_level_values("date").nunique()
+                    if isinstance(pre_start.index, pd.MultiIndex)
+                    else pre_start.index.nunique()
+                )
+                if unique_pre_dates >= int(self.params["min_data_points"]):
+                    selection_data = pre_start
+                else:
+                    # Fall back to strictly causal initial min_data_points prefix
+                    sorted_dates = sorted(date_vals.unique())
+                    cut_idx = min(len(sorted_dates), max(int(self.params["min_data_points"]), len(sorted_dates) // 2))
+                    if cut_idx > 0:
+                        selection_data = price_data.loc[date_vals <= sorted_dates[cut_idx - 1]]
+            else:
+                sorted_dates = sorted(date_vals.unique())
+                cut_idx = min(len(sorted_dates), max(int(self.params["min_data_points"]), len(sorted_dates) // 2))
+                if cut_idx > 0:
+                    selection_data = price_data.loc[date_vals <= sorted_dates[cut_idx - 1]]
+
+            cointegrated_pairs = self.find_cointegrated_pairs(selection_data, tickers)
             if not cointegrated_pairs:
                 self.logger.warning("No cointegrated pairs found")
                 return pd.DataFrame(columns=OUTPUT_COLUMNS)
@@ -520,13 +556,13 @@ class PairsTradingStrategy(BaseStrategy):
             if search_for_pairs:
                 price_data_pair = price_data
             else:
-                lookback = (
-                    max(self.params["lookback_window"] * 3, self.params["min_data_points"])
-                    if latest_only
-                    else None
-                )
-                price_data_pair = self.price_repo.get_historical_prices(
-                    [ticker1, ticker2], lookback, from_date=start_date, to_date=end_date
+                price_data_pair = self._fetch_prices_with_warmup(
+                    [ticker1, ticker2],
+                    warmup_bars=warmup_bars,
+                    start_date=start_date,
+                    end_date=end_date,
+                    default_lookback=max(warmup_bars * 2, 252),
+                    latest_only=latest_only and not (start_date or end_date),
                 )
             pair_result = self.generate_pair_signals(
                 ticker1=ticker1,
@@ -539,7 +575,11 @@ class PairsTradingStrategy(BaseStrategy):
                 latest_only=latest_only,
             )
             if not pair_result.empty:
-                result_dfs.append(pair_result)
+                pair_result = self._slice_to_requested_dates(
+                    pair_result, start_date=start_date, end_date=end_date, latest_only=latest_only
+                )
+                if not pair_result.empty:
+                    result_dfs.append(pair_result)
 
         if not result_dfs:
             self.logger.warning("No valid results generated")

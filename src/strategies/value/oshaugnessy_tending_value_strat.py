@@ -78,7 +78,7 @@ class TrendingValueStrategy(BaseStrategy):
         )
         if self.price_repo is None or self.fundamentals_repo is None:
             raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
-        self.params = params or {
+        default_params = {
             'w_pe': 1.0,
             'w_ps': 1.0,
             'w_pb': 1.0,
@@ -87,6 +87,7 @@ class TrendingValueStrategy(BaseStrategy):
             'momentum_12m_days': 365,
             'min_market_cap': 100e6  # e.g., INR 100M minimum market cap
         }
+        self.params = {**default_params, **(params or {})}
 
     def generate_signals(
         self,

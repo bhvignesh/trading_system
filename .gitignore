@@ -24,4 +24,8 @@ optimization_artifact_*.json
 optimization_artefact_*.csv
 optimization_artefact_*.json
 sensitivity_analysis_*.csv
+.coverage
+.coverage.*
+.env
+params_cache/
 

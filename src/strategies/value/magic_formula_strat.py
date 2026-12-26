@@ -198,25 +198,24 @@ class MagicFormulaStrategy(BaseStrategy):
                 merged_fp['cash'] = merged_fp['end_cash_position']
             merged_fp.drop(columns=['end_cash_position'], inplace=True)
 
-        # For any missing required columns, attempt to use fallback data from company_info.
-        for col in ['ebit', 'current_assets', 'current_liabilities', 'net_ppe',
-                    'short_term_debt', 'long_term_debt', 'cash', 'shares_outstanding']:
-            if col not in merged_fp.columns or merged_fp[col].isna().all():
-                try:
-                    comp_info = self.fundamentals_repo.get_company_info(tickers)
-                    # For multi-ticker, comp_info is a DataFrame indexed by ticker;
-                    # for a single ticker, comp_info is a Series.
-                    def fill_value(row):
-                        ticker_val = row.name[0] if isinstance(row.name, tuple) else None
-                        if ticker_val and ticker_val in comp_info.index:
-                            if col == 'shares_outstanding' and 'sharesoutstanding' in comp_info.columns:
-                                return comp_info.loc[ticker_val]['sharesoutstanding']
-                        # Otherwise, no value
-                        return row[col] if col in row else np.nan
+        # Only fall back to current company_info snapshot if explicitly enabled for live screening (#59)
+        if self.params.get("allow_snapshot_fallback", False):
+            for col in ['ebit', 'current_assets', 'current_liabilities', 'net_ppe',
+                        'short_term_debt', 'long_term_debt', 'cash', 'shares_outstanding']:
+                if col not in merged_fp.columns or merged_fp[col].isna().all():
+                    try:
+                        comp_info = self.fundamentals_repo.get_company_info(tickers)
 
-                    merged_fp[col] = merged_fp.apply(fill_value, axis=1)
-                except Exception as e:
-                    self.logger.warning(f"Missing {col} and unable to retrieve fallback from company_info: {e}")
+                        def fill_value(row):
+                            ticker_val = row.name[0] if isinstance(row.name, tuple) else None
+                            if ticker_val and ticker_val in comp_info.index:
+                                if col == 'shares_outstanding' and 'sharesoutstanding' in comp_info.columns:
+                                    return comp_info.loc[ticker_val]['sharesoutstanding']
+                            return row[col] if col in row else np.nan
+
+                        merged_fp[col] = merged_fp.apply(fill_value, axis=1)
+                    except Exception as e:
+                        self.logger.warning(f"Missing {col} and unable to retrieve fallback from company_info: {e}")
         return merged_fp
 
     def _standardize_columns(self, df: pd.DataFrame, stmt_type: str, fields: List[str]) -> pd.DataFrame:

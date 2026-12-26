@@ -171,10 +171,16 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
                 return pd.DataFrame(index=empty_index)
 
             lookback_buffer = 2 * self.window
-            if start_date and end_date:
-                data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
-            else:
-                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_buffer).sort_index()
+            data = self._fetch_prices_with_warmup(
+                tickers_list,
+                warmup_bars=lookback_buffer,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=max(252, lookback_buffer + 40),
+                latest_only=latest_only and not (start_date or end_date),
+            )
+            if not data.empty:
+                data = data.sort_index()
 
             if data.empty:
                 return pd.DataFrame(index=empty_index)
@@ -206,8 +212,9 @@ class EnhancedMarketPressureStrategy(BaseStrategy):
                 return pd.DataFrame(index=empty_index)
 
             signals = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
-            if latest_only:
-                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
+            signals = self._slice_to_requested_dates(
+                signals, start_date=start_date, end_date=end_date, latest_only=latest_only
+            )
             return signals
 
         except Exception as e:

@@ -5,6 +5,7 @@ import logging
 from typing import Callable, Optional
 
 import pandas as pd
+from sqlalchemy import inspect, text
 from tenacity import retry, stop_after_attempt, wait_exponential
 import yfinance as yf
 
@@ -80,8 +81,10 @@ class StatementsCollector(BaseCollector):
             if getattr(data["date"].dt, "tz", None) is not None:
                 data["date"] = data["date"].dt.tz_localize(None)
 
-            # Deduplicate strictly against previously stored fiscal period dates.
-            if latest_fiscal_date is not None:
+            # When force=False, append only strictly newer fiscal periods;
+            # when force=True, upsert matching (ticker, date) periods to ingest restatements
+            # without ever deleting older years that Yahoo no longer returns (#52).
+            if not force and latest_fiscal_date is not None:
                 data = data[data["date"] > latest_fiscal_date]
 
             if not data.empty:
@@ -97,6 +100,18 @@ class StatementsCollector(BaseCollector):
 
                 self._ensure_table_schema(table_name, data)
                 required_columns = ["date", "ticker", "updated_at"]
+                if force:
+                    date_strs = pd.to_datetime(data["date"]).dt.strftime("%Y-%m-%d").unique().tolist()
+                    with self._db_connection() as conn:
+                        if inspect(conn).has_table(table_name):
+                            for d_str in date_strs:
+                                conn.execute(
+                                    text(
+                                        f"DELETE FROM {table_name} WHERE ticker = :ticker "
+                                        f"AND substr(CAST(date AS TEXT), 1, 10) = :d_str"
+                                    ),
+                                    {"ticker": ticker, "d_str": d_str},
+                                )
                 self._save_to_database(data, table_name, required_columns)
 
         except Exception as e:
@@ -104,8 +119,9 @@ class StatementsCollector(BaseCollector):
             raise
 
     def refresh_data(self, ticker: str) -> None:
-        """Intentionally left empty - statements are appended by fiscal period."""
-        pass
+        """Force-refresh available fiscal periods (ingesting restatements while keeping older years)."""
+        for statement_type, fetch_func in self.financial_statements:
+            self.fetch_financial_statement(ticker, statement_type, fetch_func, force=True)
 
     def fetch_and_save(self, ticker: str) -> None:
         """Fetch all configured statement types for ``ticker``."""

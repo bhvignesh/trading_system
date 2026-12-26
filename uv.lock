@@ -3140,7 +3140,6 @@ dependencies = [
     { name = "openpyxl" },
     { name = "pandas" },
     { name = "prophet" },
-    { name = "pytest" },
     { name = "requests" },
     { name = "scikit-learn", version = "1.9.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scikit-learn", version = "1.10.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -3158,6 +3157,7 @@ dependencies = [
 dev = [
     { name = "ipykernel" },
     { name = "mypy" },
+    { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
 ]
@@ -3176,7 +3176,6 @@ requires-dist = [
     { name = "openpyxl", specifier = ">=3.1.5,<4.0" },
     { name = "pandas", specifier = ">=2.2.0,<3.0" },
     { name = "prophet", specifier = ">=1.1.6,<2.0" },
-    { name = "pytest", specifier = ">=9.0.3,<10.0" },
     { name = "requests", specifier = ">=2.32.3,<3.0" },
     { name = "scikit-learn", specifier = ">=1.5.0,<2.0" },
     { name = "scipy", specifier = ">=1.15.2,<2.0" },
@@ -3192,6 +3191,7 @@ requires-dist = [
 dev = [
     { name = "ipykernel", specifier = ">=6.29.5,<7.0" },
     { name = "mypy", specifier = ">=1.13.0,<2.0" },
+    { name = "pytest", specifier = ">=9.0.3,<10.0" },
     { name = "pytest-cov", specifier = ">=6.0.0,<7.0" },
     { name = "ruff", specifier = ">=0.8.0,<1.0" },
 ]

@@ -47,7 +47,7 @@ class FundamentalsRepository:
         executor: QueryExecutor,
         cache: Optional[TTLCache] = None,
         logger: Optional[logging.Logger] = None,
-        filing_lag_days: int = 0,
+        filing_lag_days: int = 60,
     ) -> None:
         self.executor = executor
         self.cache = cache

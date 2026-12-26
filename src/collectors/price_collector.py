@@ -156,8 +156,18 @@ class PriceCollector(BaseCollector):
         table_name: str,
         ticker: str,
         required_columns: List[str],
+        *,
+        force: bool = False,
+        min_retention_ratio: float = 0.90,
+        max_start_regression_days: int = 30,
     ) -> None:
-        """Atomically delete existing rows for ``ticker`` and insert ``df`` in one transaction."""
+        """Atomically replace rows for ``ticker`` with truncation protection (#52).
+
+        Refuses to clobber existing multi-year history when Yahoo returns a
+        suspiciously truncated payload (``len(df) < min_retention_ratio * existing_rows``
+        or ``new_min_date > existing_min_date + max_start_regression_days``)
+        unless ``force=True`` is explicitly passed.
+        """
         if not self._validate_dataframe(df, required_columns):
             raise ValueError(f"Invalid data for {table_name}")
 
@@ -169,6 +179,36 @@ class PriceCollector(BaseCollector):
         chunksize = self._safe_chunksize(len(df_clean.columns))
         self._ensure_table_schema(table_name, df_clean)
         with self._db_connection() as conn:
+            if not force and inspect(conn).has_table(table_name):
+                stats = conn.execute(
+                    text(
+                        f"SELECT COUNT(*), MIN(date), MAX(date) FROM {table_name} WHERE ticker = :ticker"
+                    ),
+                    {"ticker": ticker},
+                ).fetchone()
+                old_count = int(stats[0]) if stats and stats[0] else 0
+                if old_count >= 50:
+                    new_count = len(df_clean)
+                    if new_count < int(old_count * min_retention_ratio):
+                        raise ValueError(
+                            f"Refusing destructive replace for {ticker}: payload has {new_count} rows "
+                            f"(< {min_retention_ratio:.0%} of existing {old_count} rows). "
+                            f"Preserving existing history."
+                        )
+                    old_min = self._to_naive_utc(stats[1]) if stats else None
+                    new_min = pd.to_datetime(df_clean["date"]).min()
+                    if getattr(new_min, "tzinfo", None) is not None:
+                        new_min = new_min.tz_convert("UTC").tz_localize(None)
+                    if (
+                        old_min is not None
+                        and pd.notna(new_min)
+                        and (new_min - old_min) > timedelta(days=max_start_regression_days)
+                    ):
+                        raise ValueError(
+                            f"Refusing destructive replace for {ticker}: payload starts at {new_min.date()} "
+                            f"(existing starts at {old_min.date()}). Preserving existing history."
+                        )
+
             conn.execute(
                 text(f"DELETE FROM {table_name} WHERE ticker = :ticker"),
                 {"ticker": ticker},

@@ -148,10 +148,16 @@ def test_fundamentals_repo_company_info_and_financials(executor):
     single_bs = repo.get_financials("AAA.NS", "balance_sheet", lookback=2)
     assert list(single_bs["total_assets"]) == [1200.0, 1500.0]
 
+    # Default filing_lag_days=60 (SEBI LODR) shifts 2024-03-31 -> 2024-05-30
     multi_bs = repo.get_financials(["AAA.NS", "BBB.NS"], "balance_sheet", lookback=1)
     assert isinstance(multi_bs.index, pd.MultiIndex)
-    assert multi_bs.loc[("AAA.NS", pd.Timestamp("2024-03-31")), "total_assets"] == 1500.0
-    assert multi_bs.loc[("BBB.NS", pd.Timestamp("2024-03-31")), "total_assets"] == 5500.0
+    assert multi_bs.loc[("AAA.NS", pd.Timestamp("2024-05-30")), "total_assets"] == 1500.0
+    assert multi_bs.loc[("BBB.NS", pd.Timestamp("2024-05-30")), "total_assets"] == 5500.0
+
+    # Explicit filing_lag_days=0 preserves raw fiscal period-end date
+    raw_repo = FundamentalsRepository(executor, filing_lag_days=0)
+    raw_bs = raw_repo.get_financials(["AAA.NS", "BBB.NS"], "balance_sheet", lookback=1)
+    assert raw_bs.loc[("AAA.NS", pd.Timestamp("2024-03-31")), "total_assets"] == 1500.0
 
     with pytest.raises(ValueError, match="Invalid statement type"):
         repo.get_financials("AAA.NS", "invalid_statement")

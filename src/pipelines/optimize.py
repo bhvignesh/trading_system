@@ -30,7 +30,16 @@ from sqlalchemy import inspect, text
 import src.optimizer.search_space as search_spaces
 from src.collectors.universe_collector import UniverseCollector
 from src.config.logging_config import configure_logging
+from src.config.settings import (
+    OOS_END,
+    OOS_START,
+    TRAIN_END,
+    TRAIN_START,
+    VAL_END,
+    VAL_START,
+)
 from src.data import PriceRepository, QueryExecutor, StrategyParamsRepository
+from src.data.returns import compute_safe_returns
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
 from src.optimizer.performance_evaluator import PerformanceEvaluator
@@ -330,7 +339,7 @@ def compute_equal_weight_benchmark(
     else:
         close_wide = prices[["close"]].sort_index()
 
-    daily_rets = close_wide.pct_change(fill_method=None).mean(axis=1, skipna=True).dropna()
+    daily_rets = compute_safe_returns(close_wide).mean(axis=1, skipna=True).dropna()
     if daily_rets.empty:
         return None
 
@@ -373,10 +382,10 @@ def optimize_strategy_for_scope(
     tickers: List[str],
     scope_type: str,
     scope_value: str,
-    train_start: str = "2016-01-01",
-    train_end: str = "2023-12-31",
-    val_start: str = "2024-01-01",
-    val_end: str = "2025-06-30",
+    train_start: str = TRAIN_START,
+    train_end: str = TRAIN_END,
+    val_start: str = VAL_START,
+    val_end: str = VAL_END,
     oos_start: Optional[str] = None,
     oos_end: Optional[str] = None,
     optimization_metric: str = "composite_risk_adjusted",
@@ -402,6 +411,7 @@ def optimize_strategy_for_scope(
         min_trades=min_trades,
         max_evals=max_evals,
         run_name=f"Opt_{strategy_name}_{scope_type}_{scope_value}",
+        scope_tag=f"{scope_type}_{scope_value}",
         n_jobs=n_jobs,
     ) as optimizer:
         best_params, train_report, _ = optimizer.run_optimization()

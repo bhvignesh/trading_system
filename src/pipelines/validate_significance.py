@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 
 from src.config.logging_config import configure_logging
+from src.config.settings import DEFAULT_ARTIFACTS_DIR, VAL_END, VAL_START
 from src.data import (
     FundamentalsRepository,
     PriceRepository,
@@ -33,6 +34,7 @@ from src.data import (
     StrategyParamsRepository,
     TTLCache,
 )
+from src.data.returns import compute_safe_returns
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
 from src.optimizer.hypothesis_testing import (
@@ -46,7 +48,6 @@ from src.optimizer.hypothesis_testing import (
     newey_west_alpha_test,
 )
 from src.optimizer.strategy_factory import instantiate_strategy
-from src.optimizer.strategy_optimizer import DEFAULT_ARTIFACTS_DIR
 from src.pipelines.optimize import FAST_STRATEGY_REGISTRY, resolve_scope_tickers
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,7 @@ def _compute_benchmark_daily_returns(
         close_wide = prices["close"].unstack(level=0).sort_index()
     else:
         close_wide = prices[["close"]].sort_index()
-    return close_wide.pct_change(fill_method=None).mean(axis=1, skipna=True).dropna()
+    return compute_safe_returns(close_wide).mean(axis=1, skipna=True).dropna()
 
 
 def run_significance_audit(
@@ -126,8 +127,8 @@ def run_significance_audit(
             s_name = str(rec["strategy_name"])
             sc_type = str(rec["scope_type"])
             sc_val = str(rec["scope_value"])
-            ev_start = start_date or str(rec["val_start"] or "2024-01-01")
-            ev_end = end_date or str(rec["val_end"] or "2025-06-30")
+            ev_start = start_date or str(rec["val_start"] or VAL_START)
+            ev_end = end_date or str(rec["val_end"] or VAL_END)
             params = json.loads(rec["params_json"])
 
             scope_key = (sc_type, sc_val)

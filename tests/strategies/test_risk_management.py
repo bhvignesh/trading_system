@@ -163,10 +163,13 @@ def test_direct_signal_reversal_flips_position_cleanly():
     assert out.loc[dates[2], "exit_type"] == "signal_exit"
     assert np.isclose(out.loc[dates[2], "return"], 0.10, atol=1e-6)
     assert out.loc[dates[2], "position"] == -1
-    # Day 4 exits short at 95 from 110 entry: ~+15.79% short return
+    # Day 4 exits short at 95 from 110 entry: exact (110 - 95) / 110 = +13.636% short return
     assert out.loc[dates[4], "exit_type"] == "signal_exit"
-    assert out.loc[dates[4], "return"] > 0.15
+    assert np.isclose(out.loc[dates[4], "return"], (110.0 - 95.0) / 110.0, atol=1e-6)
     assert out.loc[dates[4], "position"] == 0
+    # Compounded mtm_return matches cumulative_return exactly
+    comp_mtm = float((1.0 + out["mtm_return"]).prod() - 1.0)
+    assert np.isclose(comp_mtm, out["cumulative_return"].iloc[-1], atol=1e-6)
 
 
 def test_cummax_cummin_helpers_accept_arrays_and_empty():

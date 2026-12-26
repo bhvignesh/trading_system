@@ -25,10 +25,16 @@ def test_pure_beta_bull_market_has_zero_alpha_and_fails_timing():
     # Strategy is just 50% passive exposure to the market (beta=0.5, alpha=0)
     strat = 0.5 * bnh
 
-    hac = newey_west_alpha_test(strat, bnh)
-    assert abs(hac["alpha_ann"]) < 1e-6
-    assert abs(hac["beta"] - 0.5) < 1e-6
-    assert hac["p_alpha_hac"] >= 0.45
+    # With rf_annual=0.0, 50% passive beta has exact zero alpha
+    hac_zero_rf = newey_west_alpha_test(strat, bnh, rf_annual=0.0)
+    assert abs(hac_zero_rf["alpha_ann"]) < 1e-6
+    assert abs(hac_zero_rf["beta"] - 0.5) < 1e-6
+    assert hac_zero_rf["p_alpha_hac"] >= 0.45
+
+    # With India's 6.5% default rf_annual, holding 50% idle cash incurs -(1 - beta)*rf drag
+    hac_india = newey_west_alpha_test(strat, bnh)
+    assert hac_india["alpha_ann"] < -0.025
+    assert hac_india["p_alpha_hac"] > 0.90
 
     # Constant weight matrix => exact circular shift must yield p_timing == 1.0
     weights_df = pd.DataFrame({"A": 0.5, "B": 0.5}, index=dates)

@@ -22,6 +22,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -173,6 +174,9 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
             pd.DataFrame: Merged DataFrame containing columns ['ticker', 'date', 'ebitda',
                         'ordinary_shares_number', 'net_debt'].
         """
+        income_stmt = enrich_statement_columns(income_stmt)
+        balance_sheet = enrich_statement_columns(balance_sheet)
+
         # Ensure that 'ticker' and 'date' are columns (reset index if necessary).
         if 'ticker' not in income_stmt.columns or 'date' not in income_stmt.columns:
             income_stmt = income_stmt.reset_index()
@@ -187,6 +191,22 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
                 break
         if not ebitda_col:
             self.logger.warning("EBITDA data not found in income statement.")
+            return pd.DataFrame()
+
+        # Derive net_debt from total_debt - cash_and_cash_equivalents if absent/NULL
+        if 'net_debt' not in balance_sheet.columns or balance_sheet['net_debt'].isna().any():
+            if 'total_debt' in balance_sheet.columns and 'cash_and_cash_equivalents' in balance_sheet.columns:
+                derived_nd = pd.to_numeric(balance_sheet['total_debt'], errors='coerce') - pd.to_numeric(
+                    balance_sheet['cash_and_cash_equivalents'], errors='coerce'
+                ).fillna(0.0)
+                if 'net_debt' in balance_sheet.columns:
+                    balance_sheet['net_debt'] = pd.to_numeric(
+                        balance_sheet['net_debt'], errors='coerce'
+                    ).combine_first(derived_nd)
+                else:
+                    balance_sheet['net_debt'] = derived_nd
+        if 'ordinary_shares_number' not in balance_sheet.columns or 'net_debt' not in balance_sheet.columns:
+            self.logger.warning("Required balance sheet columns ('ordinary_shares_number', 'net_debt') not found.")
             return pd.DataFrame()
 
         # Ensure that dates are in datetime format.
@@ -229,8 +249,8 @@ class EVEBITDAScreenerStrategy(BaseStrategy):
         if merged_data.empty:
             return pd.DataFrame()
 
-        # Determine the date range for price retrieval.
-        min_date = merged_data['date'].min().strftime('%Y-%m-%d')
+        # Determine the date range for price retrieval (14-day pre-buffer).
+        min_date = (merged_data['date'].min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data using the base strategy's method.

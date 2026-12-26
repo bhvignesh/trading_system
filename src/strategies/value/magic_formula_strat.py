@@ -19,6 +19,7 @@ import numpy as np
 from typing import Dict, Optional, List, Union
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -117,16 +118,21 @@ class MagicFormulaStrategy(BaseStrategy):
             # Generate signals and compute final score (ranking for multi-ticker)
             signals = self._generate_signals(filtered_data)
 
+            out = signals.reset_index()
+            if not out.empty and 'date' in out.columns:
+                out['date'] = pd.to_datetime(out['date'])
+                if start_date:
+                    out = out[out['date'] >= pd.to_datetime(start_date)]
+                if end_date:
+                    out = out[out['date'] <= pd.to_datetime(end_date)]
+
             # Return only the most recent signal(s) if requested
-            if latest_only and not signals.empty:
-                if isinstance(tickers, list):
-                    # For multi-ticker, get most recent reporting date per ticker
-                    signals = signals.reset_index().sort_values(by='date')\
-                        .groupby('ticker', group_keys=False).tail(1).set_index(['ticker', 'date'])
+            if latest_only and not out.empty:
+                if 'ticker' in out.columns:
+                    out = out.sort_values(by='date').groupby('ticker', group_keys=False).tail(1)
                 else:
-                    signals = signals.iloc[[-1]]
-                return signals.reset_index()
-            return signals.reset_index()
+                    out = out.sort_values(by='date').tail(1)
+            return out.reset_index(drop=True)
         except DataRetrievalError as e:
             self.logger.error(f"Data retrieval error for {tickers}: {str(e)}")
             return pd.DataFrame()
@@ -160,12 +166,14 @@ class MagicFormulaStrategy(BaseStrategy):
         income_stmt = self.fundamentals_repo.get_financials(tickers, 'income_statement')
         if income_stmt.empty:
             return pd.DataFrame()
+        income_stmt = enrich_statement_columns(income_stmt)
         income_stmt = self._standardize_columns(income_stmt, 'income', ['ebit'])
 
         # Retrieve balance sheet and standardize key columns
         balance_sheet = self.fundamentals_repo.get_financials(tickers, 'balance_sheet')
         if balance_sheet.empty:
             return pd.DataFrame()
+        balance_sheet = enrich_statement_columns(balance_sheet)
         balance_sheet = self._standardize_columns(balance_sheet, 'balance', [
             'current_assets', 'current_liabilities', 'net_ppe',
             'short_term_debt', 'long_term_debt', 'cash', 'shares_outstanding'
@@ -271,8 +279,8 @@ class MagicFormulaStrategy(BaseStrategy):
         """
         # Reset index to bring 'date' (and possibly 'ticker') to columns.
         df = financial_data.reset_index()
-        # Determine boundary dates from financial statement dates.
-        min_date = df['date'].min().strftime('%Y-%m-%d')
+        # Determine boundary dates from financial statement dates (14-day pre-buffer).
+        min_date = (df['date'].min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
         max_date = df['date'].max().strftime('%Y-%m-%d')
         if isinstance(tickers, list):
             prices = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)

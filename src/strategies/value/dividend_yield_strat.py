@@ -6,6 +6,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -95,10 +96,14 @@ class DividendYieldStrategy(BaseStrategy):
 
             # Format the final output containing key metrics and signals
             results = self._format_output(signals)
-            if latest_only:
+            if start_date:
+                results = results[results['date'] >= pd.to_datetime(start_date)]
+            if end_date:
+                results = results[results['date'] <= pd.to_datetime(end_date)]
+            if latest_only and not results.empty:
                 # Return only the latest signal for each ticker.
                 results = results.sort_values('date').groupby('ticker', as_index=False).last()
-            return results
+            return results.reset_index(drop=True)
 
         except DataRetrievalError as e:
             self.logger.error(f"Data error for tickers {tickers}: {str(e)}")
@@ -118,19 +123,34 @@ class DividendYieldStrategy(BaseStrategy):
             pd.DataFrame: DataFrame with merged financial statement metrics along with historical close prices.
         """
         # Retrieve financial statements for all tickers
-        bs = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
-        is_ = self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)
-        cf = self.fundamentals_repo.get_financials(tickers, 'cash_flow', lookback=None)
+        bs = enrich_statement_columns(
+            self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
+        )
+        is_ = enrich_statement_columns(
+            self.fundamentals_repo.get_financials(tickers, 'income_statement', lookback=None)
+        )
+        cf = enrich_statement_columns(
+            self.fundamentals_repo.get_financials(tickers, 'cash_flow', lookback=None)
+        )
+        if bs.empty or is_.empty or cf.empty:
+            return pd.DataFrame()
 
         # Reset indexes so that both 'ticker' and 'date' are available
-        bs = bs.reset_index() if 'ticker' not in bs.columns else bs.reset_index()
-        is_ = is_.reset_index() if 'ticker' not in is_.columns else is_.reset_index()
-        cf = cf.reset_index() if 'ticker' not in cf.columns else cf.reset_index()
+        bs = bs.reset_index()
+        is_ = is_.reset_index()
+        cf = cf.reset_index()
+        for frame in (bs, is_, cf):
+            if 'ticker' not in frame.columns:
+                frame['ticker'] = tickers[0] if len(tickers) == 1 else np.nan
 
-        # Select required columns and standardize names:
-        # - Balance sheet: use ordinary_shares_number for shares outstanding.
-        # - Income statement: use net_income.
-        # - Cash flow: use cash_dividends_paid.
+        if (
+            'ordinary_shares_number' not in bs.columns
+            or 'net_income' not in is_.columns
+            or 'cash_dividends_paid' not in cf.columns
+        ):
+            return pd.DataFrame()
+
+        # Select required columns and standardize names
         bs = bs[['ticker', 'date', 'ordinary_shares_number']]
         is_ = is_[['ticker', 'date', 'net_income']]
         cf = cf[['ticker', 'date', 'cash_dividends_paid']]
@@ -138,24 +158,32 @@ class DividendYieldStrategy(BaseStrategy):
         # Merge the three financial statements on ticker and date (inner join)
         merged = pd.merge(bs, is_, on=['ticker', 'date'], how='inner')
         merged = pd.merge(merged, cf, on=['ticker', 'date'], how='inner')
+        if merged.empty:
+            return pd.DataFrame()
 
         # Convert date to datetime
         merged['date'] = pd.to_datetime(merged['date'])
 
-        # Retrieve historical prices for the tickers
-        prices = self.price_repo.get_historical_prices(tickers, lookback=0)
-        prices = prices.reset_index()  # Expect columns: ticker, date, close, etc.
+        # Retrieve historical prices covering statements with a 14-day pre-buffer
+        from_date = (merged['date'].min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
+        to_date = merged['date'].max().strftime('%Y-%m-%d')
+        prices = self.price_repo.get_historical_prices(tickers, from_date=from_date, to_date=to_date)
+        if prices.empty:
+            return pd.DataFrame()
+        prices = prices.reset_index()
+        if 'ticker' not in prices.columns:
+            prices['ticker'] = tickers[0] if len(tickers) == 1 else np.nan
         prices['date'] = pd.to_datetime(prices['date'])
 
-        # Merge financials with prices using merge_asof by 'ticker' on date
-        merged = merged.sort_values('date')
-        prices = prices.sort_values('date')
+        # Strictly causal backward merge_asof (never future-looking 'nearest')
+        merged = merged.sort_values(['date', 'ticker'])
+        prices = prices.sort_values(['date', 'ticker'])
         merged = pd.merge_asof(
-            merged.sort_values('date'),
-            prices[['ticker', 'date', 'close']].sort_values('date'),
+            merged,
+            prices[['ticker', 'date', 'close']],
             on='date',
             by='ticker',
-            direction='nearest'
+            direction='backward',
         )
         # Drop any rows with missing values after the merge
         merged = merged.dropna().reset_index(drop=True)

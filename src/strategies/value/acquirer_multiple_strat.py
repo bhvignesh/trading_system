@@ -6,6 +6,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -153,6 +154,9 @@ class AcquirersMultipleStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: Merged DataFrame containing the required financial metrics.
         """
+        income_stmt = enrich_statement_columns(income_stmt)
+        balance_sheet = enrich_statement_columns(balance_sheet)
+
         required_income_cols = ['ebit', 'operating_income']
         ebit_source = next((col for col in required_income_cols if col in income_stmt.columns), None)
         if not ebit_source:
@@ -206,8 +210,8 @@ class AcquirersMultipleStrategy(BaseStrategy):
         if merged_data.empty:
             return pd.DataFrame()
 
-        # Determine the date range from the financial statement dates.
-        min_date = merged_data['date'].min().strftime('%Y-%m-%d')
+        # Determine the date range from the financial statement dates (14-day pre-buffer).
+        min_date = (merged_data['date'].min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data for the tickers over the determined date range.

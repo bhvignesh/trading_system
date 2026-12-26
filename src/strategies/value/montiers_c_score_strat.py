@@ -39,6 +39,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -132,6 +133,10 @@ class MontiersCScoreStrategy(BaseStrategy):
             if income_df.empty or cf_df.empty or bs_df.empty:
                 self.logger.warning(f"Incomplete financial data for {tickers}")
                 return pd.DataFrame()
+
+            income_df = enrich_statement_columns(income_df)
+            cf_df = enrich_statement_columns(cf_df)
+            bs_df = enrich_statement_columns(bs_df)
 
             # Ensure 'ticker' and 'date' are explicit columns for both single- and multi-ticker indexes.
             if 'ticker' not in income_df.columns or 'date' not in income_df.columns:
@@ -278,8 +283,8 @@ class MontiersCScoreStrategy(BaseStrategy):
         if merged_data.empty:
             return pd.DataFrame()
 
-        # Determine the date range from the fundamentals data.
-        min_date = merged_data['date'].min().strftime('%Y-%m-%d')
+        # Determine the date range from the fundamentals data (14-day pre-buffer).
+        min_date = (merged_data['date'].min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data over the determined date range.

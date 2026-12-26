@@ -1,62 +1,35 @@
-# trading_strategy/src/strategies/value/net_net_start.py
+# trading_system/src/strategies/value/net_net_strat.py
 
-# TODO: Verify
+"""Net-Net Strategy (Benjamin Graham).
 
-"""
-Net-Net Strategy (Benjamin Graham)
+Identifies stocks whose **market capitalization** (``close * ordinary_shares_number``)
+trades below a target fraction (default 66%) of Net Current Asset Value::
 
-This module implements Benjamin Graham's Net-Net strategy as a subclass of BaseStrategy.
-The strategy identifies stocks trading below their Net Current Asset Value (NCAV).
-NCAV is computed as:
-    
     NCAV = current_assets - total_liabilities
+    net_net_ratio = market_cap / NCAV  (== close / NCAV_per_share)
+    signal = 1 if market_cap < netnet_threshold * NCAV else 0
 
-A stock is considered deeply undervalued if its closing price is less than a given threshold (default 66%)
-of NCAV (i.e., price < 0.66 * NCAV).
-
-The script retrieves balance sheet data (from which it uses the columns 'current_assets' and 
-'total_liabilities_net_minority_interest'), then obtains historical closing prices corresponding 
-to the financial statement dates (using merge_asof), computes the net‑net ratio (price / NCAV) and 
-finally generates a binary signal along with a final score (net_net_ratio) that can be used for ranking.
-
-Default parameters are tuned for the Indian market (NSE and BSE).
-
-The returned DataFrame contains the following columns:
-    ['ticker', 'date', 'current_assets', 'total_liabilities', 'NCAV', 'price', 'net_net_ratio', 'signal']
-    
- where:
-   • NCAV = current_assets - total_liabilities,
-   • net_net_ratio = price / NCAV, and 
-   • signal = 1 if price < (0.66 * NCAV), else 0.
+Includes yfinance column alias coalescing (``#25``), USD/INR currency-mismatch
+guarding, and a 14-day pre-buffer on historical prices so weekend or lagged
+reporting dates align cleanly via causal backward ``merge_asof``.
 """
 
-import pandas as pd
-import numpy as np
-from typing import Dict, Optional, Union, List
-from datetime import datetime
+from typing import Dict, List, Optional, Union
 
-from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+import numpy as np
+import pandas as pd
+
+from src.data import FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import (
+    detect_currency_mismatches,
+    enrich_statement_columns,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
 
 class NetNetStrategy(BaseStrategy):
-    """
-    Implementation of Benjamin Graham's Net‑Net Strategy.
-    
-    This strategy identifies stocks trading at a discount to their Net Current Asset Value (NCAV).
-    NCAV is calculated as:
-    
-        NCAV = current_assets - total_liabilities
-        
-    A stock is considered deeply undervalued if its closing price is less than the threshold percentage
-    (default 66%) of NCAV. The computed net‑net ratio (price/NCAV) can be used for ranking tickers.
-    
-    Attributes:
-        params (dict): Strategy parameters, including:
-            - 'netnet_threshold': The fraction (default 0.66) of NCAV that the stock price must be below
-                                  to generate a buy signal.
-    """
+    """Benjamin Graham Net-Net strategy comparing market cap against NCAV."""
 
     def __init__(
         self,
@@ -66,15 +39,6 @@ class NetNetStrategy(BaseStrategy):
         price_repo: Optional[PriceRepository] = None,
         fundamentals_repo: Optional[FundamentalsRepository] = None,
     ):
-        """
-        Initialize the Net‑Net Strategy.
-        
-        Args:
-            db_config: Database configuration settings.
-            params (dict, optional): Dictionary to override default parameters.
-                                     Default: {'netnet_threshold': 0.66}
-        """
-        # Initialize the BaseStrategy which sets up logging, caching, and db connection.
         super().__init__(
             db_config=db_config,
             params=params,
@@ -83,9 +47,11 @@ class NetNetStrategy(BaseStrategy):
         )
         if self.price_repo is None or self.fundamentals_repo is None:
             raise ValueError("Provide price_repo and fundamentals_repo, or db_config.")
-        self.params = params or {
-            'netnet_threshold': 0.66  # For example: price must be less than 66% of NCAV.
+        default_params = {
+            "netnet_threshold": 0.66,
         }
+        default_params.update(params or {})
+        self.params = default_params
 
     def generate_signals(
         self,
@@ -93,143 +59,214 @@ class NetNetStrategy(BaseStrategy):
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         initial_position: int = 0,
-        latest_only: bool = False
+        latest_only: bool = False,
     ) -> pd.DataFrame:
-        """
-        Generate trading signals based on Benjamin Graham's Net‑Net Strategy.
-        
-        This function performs the following steps:
-        
-          1. Retrieves balance sheet data for the provided ticker(s) using the base class’s get_financials method.
-             It expects to find at least the 'current_assets' and
-             'total_liabilities_net_minority_interest' columns.
-             
-          2. Determines the date range from the balance sheet (i.e., the financial statement dates).
-          
-          3. Retrieves historical price data over that date range using get_historical_prices.
-          
-          4. Uses a merge_asof to align each financial statement date
-             with the most recent available closing price (backward fill).
-          
-          5. Computes NCAV as:
-          
-                 NCAV = current_assets - total_liabilities_net_minority_interest
-          
-          6. Calculates the net‑net ratio as:
-          
-                 net_net_ratio = price / NCAV
-                 
-          7. Generates a binary signal:
-             A signal of 1 is produced if price < (netnet_threshold * NCAV) (i.e. if the stock is trading
-             below 66% of NCAV by default), otherwise 0.
-         
-          8. Optionally applies date filtering and selects only the most recent signal per ticker.
-          
-        Args:
-            ticker (Union[str, List[str]]): Single ticker or list of tickers to analyze.
-            start_date (str, optional): Start date (YYYY-MM-DD) to filter the results.
-            end_date (str, optional): End date (YYYY-MM-DD) to filter the results.
-            initial_position (int): (Not used in this strategy.)
-            latest_only (bool): If True, returns only the most recent signal per ticker.
-        
-        Returns:
-            pd.DataFrame: DataFrame containing the following columns:
-              ['ticker', 'date', 'current_assets', 'total_liabilities', 'NCAV', 'price', 'net_net_ratio', 'signal']
-              where 'net_net_ratio' is computed as price / NCAV.
-        """
+        """Generate historical Net-Net signals using market cap vs. NCAV."""
         tickers = ticker
         try:
-            # Step 1: Retrieve balance sheet data
-            bs_df = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
+            bs_df = self.fundamentals_repo.get_financials(tickers, "balance_sheet", lookback=None)
             if bs_df.empty:
                 self.logger.warning("Balance sheet data is empty for tickers: %s", tickers)
                 return pd.DataFrame()
 
-            # Ensure 'ticker' and 'date' are explicit columns for both single- and multi-ticker indexes.
-            if 'ticker' not in bs_df.columns or 'date' not in bs_df.columns:
+            bs_df = enrich_statement_columns(bs_df)
+
+            if "ticker" not in bs_df.columns or "date" not in bs_df.columns:
                 bs_df = bs_df.reset_index()
-            if 'ticker' not in bs_df.columns:
-                bs_df['ticker'] = tickers if isinstance(tickers, str) else np.nan
+            if "ticker" not in bs_df.columns:
+                bs_df["ticker"] = tickers if isinstance(tickers, str) else np.nan
 
-            # Ensure the 'date' column is in datetime format.
-            bs_df['date'] = pd.to_datetime(bs_df['date'])
+            bs_df["date"] = pd.to_datetime(bs_df["date"])
 
-            # Check that the required balance sheet columns are present.
-            required_balance_cols = ['current_assets', 'total_liabilities_net_minority_interest']
+            required_balance_cols = [
+                "current_assets",
+                "total_liabilities_net_minority_interest",
+            ]
             for col in required_balance_cols:
                 if col not in bs_df.columns:
                     self.logger.error("Missing required balance sheet column: %s", col)
                     return pd.DataFrame()
 
-            # Step 2: Determine date range from financial statements.
-            min_date = bs_df['date'].min().strftime('%Y-%m-%d')
-            max_date = bs_df['date'].max().strftime('%Y-%m-%d')
+            # Check currency mismatches (e.g., INR price vs USD balance sheet)
+            mismatched_tickers = set()
+            shares_fallback: Dict[str, float] = {}
+            try:
+                comp_info = self.fundamentals_repo.get_company_info(tickers)
+                if isinstance(comp_info, pd.Series) and not comp_info.empty:
+                    comp_df = comp_info.to_frame().T
+                    if "ticker" not in comp_df.columns:
+                        comp_df["ticker"] = tickers if isinstance(tickers, str) else tickers[0]
+                elif isinstance(comp_info, pd.DataFrame) and not comp_info.empty:
+                    comp_df = (
+                        comp_info.reset_index()
+                        if "ticker" not in comp_info.columns
+                        else comp_info
+                    )
+                else:
+                    comp_df = pd.DataFrame()
 
-            # Step 3: Retrieve historical price data over that date range.
-            price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
+                if not comp_df.empty:
+                    mismatched_tickers = detect_currency_mismatches(comp_df)
+                    if "sharesoutstanding" in comp_df.columns and "ticker" in comp_df.columns:
+                        for _, r in comp_df[["ticker", "sharesoutstanding"]].iterrows():
+                            val = pd.to_numeric(r["sharesoutstanding"], errors="coerce")
+                            if pd.notna(val) and val > 0:
+                                shares_fallback[str(r["ticker"])] = float(val)
+            except Exception:
+                pass
+
+            if "ordinary_shares_number" not in bs_df.columns:
+                bs_df["ordinary_shares_number"] = np.nan
+            bs_df["ordinary_shares_number"] = pd.to_numeric(
+                bs_df["ordinary_shares_number"], errors="coerce"
+            )
+            if shares_fallback:
+                # Only use snapshot shares fallback on each ticker's latest row to prevent lookahead
+                latest_idx = bs_df.groupby("ticker")["date"].idxmax()
+                for idx in latest_idx:
+                    if pd.isna(bs_df.loc[idx, "ordinary_shares_number"]):
+                        tk = str(bs_df.loc[idx, "ticker"])
+                        if tk in shares_fallback:
+                            bs_df.loc[idx, "ordinary_shares_number"] = shares_fallback[tk]
+
+            # Buffer start date by 14 calendar days so weekend/holiday reporting dates find prior close
+            min_date = (bs_df["date"].min() - pd.Timedelta(days=14)).strftime("%Y-%m-%d")
+            max_date = bs_df["date"].max().strftime("%Y-%m-%d")
+
+            price_df = self.price_repo.get_historical_prices(
+                tickers, from_date=min_date, to_date=max_date
+            )
             if price_df.empty:
                 self.logger.warning("Historical price data is empty for tickers: %s", tickers)
                 return pd.DataFrame()
 
-            # Ensure 'ticker' and 'date' are explicit columns for price data.
-            if 'ticker' not in price_df.columns or 'date' not in price_df.columns:
+            if "ticker" not in price_df.columns or "date" not in price_df.columns:
                 price_df = price_df.reset_index()
-            if 'ticker' not in price_df.columns:
-                price_df['ticker'] = tickers if isinstance(tickers, str) else tickers[0]
+            if "ticker" not in price_df.columns:
+                price_df["ticker"] = tickers if isinstance(tickers, str) else tickers[0]
 
-            # Ensure price 'date' column is in datetime format.
-            price_df['date'] = pd.to_datetime(price_df['date'])
+            price_df["date"] = pd.to_datetime(price_df["date"])
 
-            # Step 4: Align financial statement dates with closing prices (sort by date first for merge_asof).
-            bs_df.sort_values(by=['date', 'ticker'], inplace=True)
-            price_df.sort_values(by=['date', 'ticker'], inplace=True)
+            bs_df.sort_values(by=["date", "ticker"], inplace=True)
+            price_df.sort_values(by=["date", "ticker"], inplace=True)
 
             aligned_df = pd.merge_asof(
                 bs_df,
-                price_df[['ticker', 'date', 'close']],
-                on='date',
-                by='ticker',
-                direction='backward'
+                price_df[["ticker", "date", "close"]],
+                on="date",
+                by="ticker",
+                direction="backward",
             )
 
-            # Step 5: Calculate NCAV.
-            aligned_df['NCAV'] = aligned_df['current_assets'] - aligned_df['total_liabilities_net_minority_interest']
+            aligned_df["current_assets"] = pd.to_numeric(
+                aligned_df["current_assets"], errors="coerce"
+            )
+            aligned_df["total_liabilities_net_minority_interest"] = pd.to_numeric(
+                aligned_df["total_liabilities_net_minority_interest"], errors="coerce"
+            )
+            aligned_df["close"] = pd.to_numeric(aligned_df["close"], errors="coerce")
 
-            # Remove any records where NCAV is not positive (to avoid division by zero or negative valuations).
-            aligned_df = aligned_df[aligned_df['NCAV'] > 0].copy()
+            aligned_df["NCAV"] = (
+                aligned_df["current_assets"]
+                - aligned_df["total_liabilities_net_minority_interest"]
+            )
 
-            # Step 6: Compute the net‑net ratio.
-            # net_net_ratio = price / NCAV   where 'close' is the retrieved price.
-            aligned_df['net_net_ratio'] = aligned_df['close'] / aligned_df['NCAV']
+            # Require positive NCAV, positive close, and positive share count so market_cap vs NCAV is unit-consistent
+            shares = aligned_df["ordinary_shares_number"]
+            aligned_df["market_cap"] = np.where(
+                (shares > 0) & (aligned_df["close"] > 0),
+                aligned_df["close"] * shares,
+                np.nan,
+            )
+            aligned_df["ncav_per_share"] = np.where(
+                shares > 0,
+                aligned_df["NCAV"] / shares,
+                np.nan,
+            )
 
-            # Step 7: Generate the trading signal.
-
-            # Signal is 1 if price < (netnet_threshold * NCAV), else 0.
-            threshold = self.params.get('netnet_threshold', 0.66)
-            aligned_df['signal'] = (aligned_df['close'] < (threshold * aligned_df['NCAV'])).astype(int)
-
-            # Optional: Date filtering.
-            if start_date:
-                aligned_df = aligned_df[aligned_df['date'] >= pd.to_datetime(start_date)]
-            if end_date:
-                aligned_df = aligned_df[aligned_df['date'] <= pd.to_datetime(end_date)]
-
-            # Optional: Keep only the latest record per ticker.
-            if latest_only:
-                aligned_df = aligned_df.sort_values('date').groupby('ticker', group_keys=False).tail(1)
-
-            # Step 8: Prepare and return the final result.
-            result_df = aligned_df[
-                ['ticker', 'date', 'current_assets', 'total_liabilities_net_minority_interest',
-                 'NCAV', 'close', 'net_net_ratio', 'signal']
+            # Filter positive NCAV & valid market cap
+            aligned_df = aligned_df[
+                (aligned_df["NCAV"] > 0) & aligned_df["market_cap"].notna()
             ].copy()
-            result_df.rename(columns={
-                'close': 'price',
-                'total_liabilities_net_minority_interest': 'total_liabilities'
-            }, inplace=True)
+
+            if aligned_df.empty:
+                return pd.DataFrame(
+                    columns=[
+                        "ticker",
+                        "date",
+                        "current_assets",
+                        "total_liabilities",
+                        "NCAV",
+                        "ncav_per_share",
+                        "market_cap",
+                        "price",
+                        "net_net_ratio",
+                        "signal",
+                    ]
+                )
+
+            # Exclude currency-mismatched tickers (e.g. INR market cap vs USD balance sheet)
+            if mismatched_tickers:
+                aligned_df = aligned_df[~aligned_df["ticker"].isin(mismatched_tickers)].copy()
+                if aligned_df.empty:
+                    return pd.DataFrame(
+                        columns=[
+                            "ticker",
+                            "date",
+                            "current_assets",
+                            "total_liabilities",
+                            "NCAV",
+                            "ncav_per_share",
+                            "market_cap",
+                            "price",
+                            "net_net_ratio",
+                            "signal",
+                        ]
+                    )
+
+            # Correct Graham Net-Net comparison: market_cap / NCAV == close / ncav_per_share
+            aligned_df["net_net_ratio"] = aligned_df["market_cap"] / aligned_df["NCAV"]
+            threshold = float(self.params.get("netnet_threshold", 0.66))
+            aligned_df["signal"] = (aligned_df["net_net_ratio"] < threshold).astype(int)
+
+            if start_date:
+                aligned_df = aligned_df[aligned_df["date"] >= pd.to_datetime(start_date)]
+            if end_date:
+                aligned_df = aligned_df[aligned_df["date"] <= pd.to_datetime(end_date)]
+
+            if latest_only and not aligned_df.empty:
+                aligned_df = (
+                    aligned_df.sort_values("date")
+                    .groupby("ticker", group_keys=False)
+                    .tail(1)
+                )
+
+            result_df = aligned_df[
+                [
+                    "ticker",
+                    "date",
+                    "current_assets",
+                    "total_liabilities_net_minority_interest",
+                    "NCAV",
+                    "ncav_per_share",
+                    "market_cap",
+                    "close",
+                    "net_net_ratio",
+                    "signal",
+                ]
+            ].copy()
+            result_df.rename(
+                columns={
+                    "close": "price",
+                    "total_liabilities_net_minority_interest": "total_liabilities",
+                },
+                inplace=True,
+            )
 
             return result_df.reset_index(drop=True)
 
         except Exception as e:
-            self.logger.error("Error generating signals for tickers %s: %s", tickers, str(e), exc_info=True)
+            self.logger.error(
+                "Error generating signals for tickers %s: %s", tickers, str(e), exc_info=True
+            )
             return pd.DataFrame()

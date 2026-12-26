@@ -8,6 +8,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -155,6 +156,9 @@ class LowPriceToSalesStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: Merged DataFrame containing ['ticker', 'date', 'total_revenue', 'ordinary_shares_number'].
         """
+        income_stmt = enrich_statement_columns(income_stmt)
+        balance_sheet = enrich_statement_columns(balance_sheet)
+
         # Ensure the dataframes have explicit 'ticker' and 'date' columns.
         for df in [income_stmt, balance_sheet]:
             if 'ticker' not in df.columns or 'date' not in df.columns:
@@ -198,8 +202,8 @@ class LowPriceToSalesStrategy(BaseStrategy):
         if merged_data.empty:
             return pd.DataFrame()
 
-        # Determine the overall date range for financial statement data.
-        min_date = merged_data['date'].min().strftime('%Y-%m-%d')
+        # Determine the overall date range for financial statement data (14-day pre-buffer).
+        min_date = (merged_data['date'].min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data.

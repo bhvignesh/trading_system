@@ -8,6 +8,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -103,7 +104,9 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
         tickers = ticker
         try:
             # Retrieve all available historical balance sheet data.
-            bs_raw = self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
+            bs_raw = enrich_statement_columns(
+                self.fundamentals_repo.get_financials(tickers, 'balance_sheet', lookback=None)
+            )
 
             # Ensure that the required columns are available.
             required_columns = ['stockholders_equity', 'ordinary_shares_number']
@@ -193,8 +196,8 @@ class SchlossLowPBScreenerStrategy(BaseStrategy):
         if fs_data.empty:
             return pd.DataFrame()
 
-        # Determine the date range from the financial statement dates.
-        min_date = fs_data['date'].min().strftime('%Y-%m-%d')
+        # Determine the date range from the financial statement dates (14-day pre-buffer).
+        min_date = (fs_data['date'].min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
         max_date = fs_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data.

@@ -37,6 +37,7 @@ from typing import Dict, Optional, Union, List
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -197,6 +198,15 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
         Returns:
             pd.DataFrame: Merged DataFrame containing the financial data.
         """
+        income_stmt = enrich_statement_columns(income_stmt)
+        balance_sheet = enrich_statement_columns(balance_sheet)
+        cash_flow = enrich_statement_columns(cash_flow)
+
+        if 'net_income_common_stockholders' not in income_stmt.columns and 'net_income' in income_stmt.columns:
+            income_stmt['net_income_common_stockholders'] = income_stmt['net_income']
+        if 'common_stock_equity' not in balance_sheet.columns and 'stockholders_equity' in balance_sheet.columns:
+            balance_sheet['common_stock_equity'] = balance_sheet['stockholders_equity']
+
         # Ensure each DataFrame has explicit 'ticker' and 'date' columns and convert 'date' to datetime.
         for df in [income_stmt, balance_sheet, cash_flow]:
             if 'ticker' not in df.columns or 'date' not in df.columns:
@@ -244,8 +254,8 @@ class BuffettsQualityAtReasonablePriceStrategy(BaseStrategy):
         if merged_data.empty:
             return pd.DataFrame()
 
-        # Determine the minimum and maximum dates from the merged financial data.
-        min_date = merged_data['date'].min().strftime('%Y-%m-%d')
+        # Determine the minimum and maximum dates from the merged financial data (14-day pre-buffer).
+        min_date = (merged_data['date'].min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
 
         # Retrieve historical price data using the base strategy method.

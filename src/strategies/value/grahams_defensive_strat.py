@@ -7,6 +7,7 @@ import logging
 from datetime import datetime
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -117,8 +118,15 @@ class GrahamDefensiveStrategy(BaseStrategy):
 
         final_df = pd.concat(results, axis=0) if results else pd.DataFrame()
 
-        if latest_only and not final_df.empty:
-            final_df = final_df.groupby('ticker', group_keys=False).last().reset_index()
+        if not final_df.empty:
+            final_df['date'] = pd.to_datetime(final_df['date'])
+            if start_date:
+                final_df = final_df[final_df['date'] >= pd.to_datetime(start_date)]
+            if end_date:
+                final_df = final_df[final_df['date'] <= pd.to_datetime(end_date)]
+            if latest_only and not final_df.empty:
+                final_df = final_df.sort_values('date').groupby('ticker', group_keys=False).tail(1)
+            final_df = final_df.reset_index(drop=True)
 
         return final_df
 
@@ -138,8 +146,8 @@ class GrahamDefensiveStrategy(BaseStrategy):
         if financials.empty:
             return pd.DataFrame()
 
-        # Obtain historical prices for the period covering the financial statement dates
-        from_date = financials.index.min().strftime('%Y-%m-%d')
+        # Obtain historical prices for the period covering the financial statement dates (14-day pre-buffer)
+        from_date = (financials.index.min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
         to_date = financials.index.max().strftime('%Y-%m-%d')
         prices = self.price_repo.get_historical_prices(ticker, from_date=from_date, to_date=to_date)
         if prices.empty:
@@ -184,6 +192,7 @@ class GrahamDefensiveStrategy(BaseStrategy):
         for stmt_type in ['balance_sheet', 'income_statement', 'cash_flow']:
             stmt = self.fundamentals_repo.get_financials(ticker, stmt_type, lookback=None)
             if not stmt.empty:
+                stmt = enrich_statement_columns(stmt)
                 # Append a suffix (e.g., _balance_sheet) to column names to avoid collisions
                 stmt = stmt.add_suffix(f'_{stmt_type}')
                 dfs.append(stmt)
@@ -338,10 +347,10 @@ class GrahamDefensiveStrategy(BaseStrategy):
 
         criteria = criteria.reset_index()
 
-        # Define the final column order for output.
+        # Define the final column order for output (avoiding duplicate 'dividend_record').
         columns_order = [
             'ticker', 'date', 'market_cap', 'current_ratio', 'pe_ratio',
-            'pb_ratio', 'dividend_record', 'criteria_met', 'signal'
+            'pb_ratio', 'criteria_met', 'signal'
         ] + criteria_list
 
         return criteria[columns_order]

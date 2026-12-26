@@ -8,6 +8,7 @@ from datetime import timedelta
 from typing import Dict, Optional, Union, List
 
 from src.data import DataRetrievalError, FundamentalsRepository, PriceRepository
+from src.data.fundamental_utils import enrich_statement_columns
 from src.database.config import DatabaseConfig
 from src.strategies.base_strat import BaseStrategy
 
@@ -226,6 +227,12 @@ class TrendingValueStrategy(BaseStrategy):
             pd.DataFrame: Merged DataFrame containing [ticker, date, net_income, total_revenue,
                           ordinary_shares_number, common_stock_equity].
         """
+        income_stmt = enrich_statement_columns(income_stmt)
+        balance_sheet = enrich_statement_columns(balance_sheet)
+
+        if 'common_stock_equity' not in balance_sheet.columns and 'stockholders_equity' in balance_sheet.columns:
+            balance_sheet['common_stock_equity'] = balance_sheet['stockholders_equity']
+
         # Ensure that 'date' and 'ticker' are explicit columns.
         for df in [income_stmt, balance_sheet]:
             if 'ticker' not in df.columns or 'date' not in df.columns:
@@ -280,8 +287,8 @@ class TrendingValueStrategy(BaseStrategy):
         """
         if merged_data.empty:
             return pd.DataFrame()
-        # Determine the date range from the fundamental data.
-        min_date = merged_data['date'].min().strftime('%Y-%m-%d')
+        # Determine the date range from the fundamental data (14-day pre-buffer).
+        min_date = (merged_data['date'].min() - pd.Timedelta(days=14)).strftime('%Y-%m-%d')
         max_date = merged_data['date'].max().strftime('%Y-%m-%d')
         price_df = self.price_repo.get_historical_prices(tickers, from_date=min_date, to_date=max_date)
         if price_df.empty:

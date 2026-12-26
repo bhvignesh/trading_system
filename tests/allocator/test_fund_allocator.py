@@ -120,8 +120,8 @@ def test_allocator_votes_on_persistent_position_for_impulse_strategies():
     )
     alloc_pos = SignalStrengthAllocator(AllocationConfig(use_position=True))
     conv_pos = alloc_pos.compute_ticker_convictions(signals)
-    # sma_crossover holds position=1 (defaults strength to 1.0) + factor=0.8 -> avg 0.9
-    assert np.isclose(conv_pos["TREND.NS"], 0.9, atol=1e-6)
+    # sma_crossover holds position=1 (default_hold_strength=0.50) + factor=0.8 -> avg 0.65
+    assert np.isclose(conv_pos["TREND.NS"], 0.65, atol=1e-6)
 
     alloc_raw = SignalStrengthAllocator(AllocationConfig(use_position=False))
     conv_raw = alloc_raw.compute_ticker_convictions(signals)

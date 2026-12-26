@@ -73,3 +73,62 @@ def test_invalid_configuration_raises():
         TTLCache(max_size=0)
     with pytest.raises(ValueError):
         TTLCache(evict_count=0)
+    with pytest.raises(ValueError):
+        TTLCache(max_bytes=0)
+
+
+def test_lru_refreshes_recency_on_get():
+    clock = _FakeClock()
+    cache = TTLCache(ttl_seconds=300, max_size=2, evict_count=1, clock=clock)
+    cache.set("k0", "zero")
+    cache.set("k1", "one")
+
+    # Touch k0 so k1 becomes least-recently used
+    assert cache.get("k0") == "zero"
+    cache.set("k2", "two")
+
+    assert cache.get("k1") is None
+    assert cache.get("k0") == "zero"
+    assert cache.get("k2") == "two"
+
+
+def test_byte_budget_eviction_and_oversized_skip():
+    import numpy as np
+
+    cache = TTLCache(ttl_seconds=300, max_size=10, max_bytes=2000)
+    a = np.zeros(100, dtype=np.float64)  # 800 bytes
+    b = np.ones(100, dtype=np.float64)   # 800 bytes
+    c = np.full(100, 2.0, dtype=np.float64)  # 800 bytes
+    huge = np.zeros(500, dtype=np.float64)   # 4000 bytes > max_bytes
+
+    cache.set(("a",), a)
+    cache.set(("b",), b)
+    assert len(cache) == 2
+    assert cache.total_bytes == 1600
+
+    # Adding c exceeds 2000 bytes -> LRU ("a",) evicted
+    cache.set(("c",), c)
+    assert cache.get(("a",)) is None
+    assert cache.get(("b",)) is not None
+    assert cache.get(("c",)) is not None
+    assert cache.total_bytes <= 2000
+
+    # Single oversized object is silently skipped
+    cache.set(("huge",), huge)
+    assert cache.get(("huge",)) is None
+    assert cache.total_bytes <= 2000
+
+
+def test_delete_matching_invalidates_subset():
+    cache = TTLCache()
+    cache.set(("signals", "sma", "A"), 1)
+    cache.set(("signals", "rsi", "A"), 2)
+    cache.set(("prices", "A"), 3)
+
+    removed = cache.delete_matching(
+        lambda k: isinstance(k, tuple) and k[:2] == ("signals", "sma")
+    )
+    assert removed == 1
+    assert cache.get(("signals", "sma", "A")) is None
+    assert cache.get(("signals", "rsi", "A")) == 2
+    assert cache.get(("prices", "A")) == 3

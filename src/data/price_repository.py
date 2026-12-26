@@ -1,11 +1,17 @@
 """Repository for historical market price queries."""
 
+from collections.abc import Iterable
 import logging
 from typing import List, Optional, Union
 
 import pandas as pd
 from sqlalchemy import bindparam, text
 
+from src.data._sql_utils import (
+    normalize_date_bounds,
+    normalize_tickers,
+    validate_and_quote_columns,
+)
 from src.data.cache import TTLCache
 from src.data.exceptions import DataRetrievalError
 from src.data.executor import QueryExecutor
@@ -36,7 +42,7 @@ class PriceRepository:
 
     def get_historical_prices(
         self,
-        tickers: Union[str, List[str]],
+        tickers: Union[str, Iterable[str]],
         lookback: Optional[int] = None,
         data_source: str = "yfinance",
         from_date: Optional[str] = None,
@@ -50,9 +56,23 @@ class PriceRepository:
             ``MultiIndex(['ticker', 'date'])`` (multiple tickers), sorted ascending.
         """
         selected_cols = list(columns) if columns is not None else list(DEFAULT_PRICE_COLUMNS)
+        is_multi, ticker_list = normalize_tickers(tickers)
+        if not ticker_list:
+            return pd.DataFrame()
+
+        norm_from, norm_to = normalize_date_bounds(from_date, to_date)
+        normalized_ticker_key = (
+            tuple(sorted(set(ticker_list))) if is_multi else ticker_list[0]
+        )
         cache_key = (
-            f"prices_{tickers}_{lookback}_{data_source}_{from_date}_{to_date}_"
-            f"{','.join(selected_cols)}"
+            "prices",
+            is_multi,
+            normalized_ticker_key,
+            lookback,
+            data_source,
+            norm_from,
+            norm_to,
+            tuple(selected_cols),
         )
 
         if self.cache is not None:
@@ -64,13 +84,23 @@ class PriceRepository:
                 return cached.copy()
 
         try:
-            if isinstance(tickers, str):
+            if not is_multi:
                 df = self._fetch_single_ticker_prices(
-                    tickers, lookback, data_source, from_date, to_date, selected_cols
+                    ticker_list[0],
+                    lookback,
+                    data_source,
+                    norm_from,
+                    norm_to,
+                    selected_cols,
                 )
             else:
                 df = self._fetch_multiple_ticker_prices(
-                    tickers, lookback, data_source, from_date, to_date, selected_cols
+                    list(dict.fromkeys(ticker_list)),
+                    lookback,
+                    data_source,
+                    norm_from,
+                    norm_to,
+                    selected_cols,
                 )
         except DataRetrievalError:
             raise
@@ -88,11 +118,11 @@ class PriceRepository:
         ticker: str,
         lookback: Optional[int],
         data_source: str,
-        from_date: Optional[str],
-        to_date: Optional[str],
+        norm_from: Optional[str],
+        norm_to: Optional[tuple],
         columns: List[str],
     ) -> pd.DataFrame:
-        column_str = ", ".join(columns)
+        column_str, _ = validate_and_quote_columns(columns)
         params = {"ticker": ticker, "data_source": data_source}
 
         base_query = f"""
@@ -100,17 +130,18 @@ class PriceRepository:
             FROM daily_prices
             WHERE ticker = :ticker AND data_source = :data_source
         """
-        if from_date:
+        if norm_from is not None:
             base_query += " AND date >= :from_date"
-            params["from_date"] = from_date
-        if to_date:
-            base_query += " AND date <= :to_date"
-            params["to_date"] = to_date
+            params["from_date"] = norm_from
+        if norm_to is not None:
+            to_op, to_val = norm_to
+            base_query += f" AND date {to_op} :to_date"
+            params["to_date"] = to_val
 
-        use_lookback_desc = not from_date and not to_date and bool(lookback)
+        use_lookback_desc = norm_from is None and norm_to is None and bool(lookback)
         if use_lookback_desc:
             base_query += " ORDER BY date DESC LIMIT :lookback"
-            params["lookback"] = lookback
+            params["lookback"] = int(lookback)
         else:
             base_query += " ORDER BY date ASC"
 
@@ -129,33 +160,50 @@ class PriceRepository:
         tickers: List[str],
         lookback: Optional[int],
         data_source: str,
-        from_date: Optional[str],
-        to_date: Optional[str],
+        norm_from: Optional[str],
+        norm_to: Optional[tuple],
         columns: List[str],
     ) -> pd.DataFrame:
-        query_columns = columns if "ticker" in columns else columns + ["ticker"]
-        column_str = ", ".join(query_columns)
+        extra = ("ticker",) if "ticker" not in columns else ()
+        column_str, _ = validate_and_quote_columns(columns, extra=extra)
 
         batch_size = 100
         all_dfs: List[pd.DataFrame] = []
+        use_sql_lookback = norm_from is None and norm_to is None and bool(lookback)
 
         for i in range(0, len(tickers), batch_size):
             batch_tickers = tickers[i : i + batch_size]
             params = {"tickers": batch_tickers, "data_source": data_source}
 
-            base_query = f"""
-                SELECT {column_str}
-                FROM daily_prices
-                WHERE ticker IN :tickers AND data_source = :data_source
-            """
-            if from_date:
-                base_query += " AND date >= :from_date"
-                params["from_date"] = from_date
-            if to_date:
-                base_query += " AND date <= :to_date"
-                params["to_date"] = to_date
-
-            base_query += " ORDER BY ticker, date ASC"
+            if use_sql_lookback:
+                params["lookback"] = int(lookback)
+                base_query = f"""
+                    SELECT {column_str}
+                    FROM (
+                        SELECT {column_str},
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY ticker ORDER BY date DESC
+                               ) AS _rn
+                        FROM daily_prices
+                        WHERE ticker IN :tickers AND data_source = :data_source
+                    ) sub
+                    WHERE _rn <= :lookback
+                    ORDER BY ticker, date ASC
+                """
+            else:
+                base_query = f"""
+                    SELECT {column_str}
+                    FROM daily_prices
+                    WHERE ticker IN :tickers AND data_source = :data_source
+                """
+                if norm_from is not None:
+                    base_query += " AND date >= :from_date"
+                    params["from_date"] = norm_from
+                if norm_to is not None:
+                    to_op, to_val = norm_to
+                    base_query += f" AND date {to_op} :to_date"
+                    params["to_date"] = to_val
+                base_query += " ORDER BY ticker, date ASC"
 
             query = text(base_query).bindparams(bindparam("tickers", expanding=True))
             batch_df = self.executor.execute(query, params)
@@ -166,10 +214,6 @@ class PriceRepository:
             return pd.DataFrame()
 
         df = pd.concat(all_dfs, ignore_index=True)
-
-        # Apply lookback per ticker without deprecated groupby().apply()
-        if not from_date and not to_date and lookback:
-            df = df.groupby("ticker", group_keys=False).tail(lookback)
 
         if not df.empty and "date" in df.columns:
             df["date"] = pd.to_datetime(df["date"])

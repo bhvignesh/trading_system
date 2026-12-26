@@ -8,13 +8,14 @@ general and returns the best active validated parameter set.
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-import numpy as np
 import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+
+from src.data._sql_utils import to_jsonable as _to_jsonable
 
 VALID_SCOPE_TYPES = frozenset(
     {"global", "market_cap", "sector", "market_cap_sector", "ticker"}
@@ -45,24 +46,6 @@ STRATEGY_PARAMS_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_strategy_params_lookup
 ON strategy_params(strategy_name, scope_type, scope_value, is_active)
 """
-
-
-def _to_jsonable(obj: Any) -> Any:
-    """Recursively convert numpy scalars/arrays into JSON-serializable Python types."""
-    if isinstance(obj, dict):
-        return {str(k): _to_jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_to_jsonable(v) for v in obj]
-    if isinstance(obj, np.ndarray):
-        return obj.tolist()
-    if isinstance(obj, np.bool_):
-        return bool(obj)
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.floating):
-        val = float(obj)
-        return None if (np.isnan(val) or np.isinf(val)) else val
-    return obj
 
 
 class StrategyParamsRepository:
@@ -132,7 +115,7 @@ class StrategyParamsRepository:
             if metrics is not None
             else None,
             "is_active": 1 if is_active else 0,
-            "created_at": datetime.now().isoformat(sep=" "),
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         }
 
         with self.engine.begin() as conn:

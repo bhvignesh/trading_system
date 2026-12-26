@@ -5,13 +5,20 @@ Uses idempotent SQLite ``INSERT OR REPLACE`` keyed on
 re-run safely without raising duplicate-key errors.
 """
 
-from datetime import datetime
+from collections.abc import Iterable
+from datetime import datetime, timezone
+import json
 import logging
 from typing import Dict, List, Optional, Union
 
 import pandas as pd
 from sqlalchemy import bindparam, text
 
+from src.data._sql_utils import (
+    normalize_date_bounds,
+    normalize_tickers,
+    to_jsonable,
+)
 from src.data.cache import TTLCache
 from src.data.executor import QueryExecutor
 
@@ -49,61 +56,104 @@ class SignalRepository:
     def get_signals_history(
         self,
         strategy_name: str,
-        tickers: Union[str, List[str], None] = None,
+        tickers: Union[str, Iterable[str], None] = None,
         from_date: Optional[str] = None,
         to_date: Optional[str] = None,
-        min_confidence: float = 0.0,
+        min_confidence: Optional[float] = 0.0,
     ) -> pd.DataFrame:
         """Retrieve historical signals for a strategy, optionally filtered."""
+        is_multi = False
+        ticker_list: Optional[List[str]] = None
+        if tickers is not None:
+            is_multi, ticker_list = normalize_tickers(tickers)
+            if not ticker_list:
+                return pd.DataFrame()
+
+        norm_from, norm_to = normalize_date_bounds(from_date, to_date)
+        ticker_key = (
+            None
+            if ticker_list is None
+            else (tuple(sorted(set(ticker_list))) if is_multi else ticker_list[0])
+        )
         cache_key = (
-            f"signals_{strategy_name}_{tickers}_{from_date}_{to_date}_{min_confidence}"
+            "signals",
+            strategy_name,
+            is_multi,
+            ticker_key,
+            norm_from,
+            norm_to,
+            min_confidence,
         )
         if self.cache is not None:
             cached = self.cache.get(cache_key)
             if cached is not None:
                 return cached.copy()
 
-        params = {
-            "strategy_name": strategy_name,
-            "min_confidence": min_confidence,
-        }
-        query = """
-            SELECT ticker, date, signal, signal_strength, confidence, metadata
-            FROM signals
-            WHERE strategy_name = :strategy_name
-            AND confidence >= :min_confidence
-        """
+        base_params: Dict[str, object] = {"strategy_name": strategy_name}
+        base_where = "WHERE strategy_name = :strategy_name"
 
-        if tickers:
-            if isinstance(tickers, str):
-                query += " AND ticker = :ticker"
-                params["ticker"] = tickers
+        if min_confidence is not None:
+            base_params["min_confidence"] = float(min_confidence)
+            if float(min_confidence) > 0.0:
+                base_where += " AND confidence >= :min_confidence"
             else:
-                query += " AND ticker IN :tickers"
-                params["tickers"] = tickers
+                # Rows persisted with confidence=None remain readable when caller
+                # asks for the default min_confidence=0.0 threshold.
+                base_where += " AND (confidence IS NULL OR confidence >= :min_confidence)"
 
-        if from_date:
-            query += " AND date >= :from_date"
-            params["from_date"] = from_date
-        if to_date:
-            query += " AND date <= :to_date"
-            params["to_date"] = to_date
+        if norm_from is not None:
+            base_where += " AND date >= :from_date"
+            base_params["from_date"] = norm_from
+        if norm_to is not None:
+            to_op, to_val = norm_to
+            base_where += f" AND date {to_op} :to_date"
+            base_params["to_date"] = to_val
 
-        query += " ORDER BY ticker, date"
+        all_dfs: List[pd.DataFrame] = []
+        if ticker_list is None:
+            query = f"""
+                SELECT ticker, date, signal, signal_strength, confidence, metadata
+                FROM signals
+                {base_where}
+                ORDER BY ticker, date
+            """
+            df_part = self.executor.execute(text(query), base_params)
+            if not df_part.empty:
+                all_dfs.append(df_part)
+        elif not is_multi:
+            params = dict(base_params, ticker=ticker_list[0])
+            query = f"""
+                SELECT ticker, date, signal, signal_strength, confidence, metadata
+                FROM signals
+                {base_where} AND ticker = :ticker
+                ORDER BY ticker, date
+            """
+            df_part = self.executor.execute(text(query), params)
+            if not df_part.empty:
+                all_dfs.append(df_part)
+        else:
+            unique_tickers = list(dict.fromkeys(ticker_list))
+            batch_size = 100
+            for i in range(0, len(unique_tickers), batch_size):
+                batch = unique_tickers[i : i + batch_size]
+                params = dict(base_params, tickers=batch)
+                query = text(f"""
+                    SELECT ticker, date, signal, signal_strength, confidence, metadata
+                    FROM signals
+                    {base_where} AND ticker IN :tickers
+                    ORDER BY ticker, date
+                """).bindparams(bindparam("tickers", expanding=True))
+                df_part = self.executor.execute(query, params)
+                if not df_part.empty:
+                    all_dfs.append(df_part)
 
-        query_obj = (
-            text(query).bindparams(bindparam("tickers", expanding=True))
-            if isinstance(tickers, list)
-            else text(query)
-        )
-
-        df = self.executor.execute(query_obj, params)
+        df = pd.concat(all_dfs, ignore_index=True) if all_dfs else pd.DataFrame()
         if not df.empty:
             df["date"] = pd.to_datetime(df["date"])
-            if isinstance(tickers, list) or tickers is None:
-                df = df.set_index(["ticker", "date"])
+            if is_multi or ticker_list is None:
+                df = df.set_index(["ticker", "date"]).sort_index()
             else:
-                df = df.set_index("date")
+                df = df.set_index("date").sort_index()
 
         if self.cache is not None:
             self.cache.set(cache_key, df.copy())
@@ -127,29 +177,31 @@ class SignalRepository:
         if missing_cols:
             raise ValueError(f"Missing required columns: {missing_cols}")
 
-        signals_to_save = signals_df[REQUIRED_SIGNAL_COLUMNS].copy()
-        signals_to_save["date"] = pd.to_datetime(signals_to_save["date"]).dt.strftime(
-            "%Y-%m-%d"
+        tickers_col = signals_df["ticker"].astype(str).tolist()
+        dates_col = pd.to_datetime(signals_df["date"]).dt.strftime("%Y-%m-%d").tolist()
+        signals_col = signals_df["signal"].tolist()
+        strengths_col = signals_df["signal_strength"].tolist()
+
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        meta_str = (
+            json.dumps(to_jsonable(metadata), sort_keys=True)
+            if metadata is not None
+            else None
         )
-        now_ts = datetime.now().isoformat(sep=" ")
-        meta_str = str(metadata) if metadata else None
+        conf_val = float(confidence) if confidence is not None else None
 
         records = [
             {
-                "ticker": str(row["ticker"]),
-                "date": row["date"],
+                "ticker": t,
+                "date": d,
                 "strategy_name": strategy_name,
-                "signal": int(row["signal"]) if pd.notna(row["signal"]) else None,
-                "signal_strength": (
-                    float(row["signal_strength"])
-                    if pd.notna(row["signal_strength"])
-                    else None
-                ),
-                "confidence": float(confidence) if confidence is not None else None,
+                "signal": int(s) if pd.notna(s) else None,
+                "signal_strength": float(st) if pd.notna(st) else None,
+                "confidence": conf_val,
                 "metadata": meta_str,
                 "created_at": now_ts,
             }
-            for _, row in signals_to_save.iterrows()
+            for t, d, s, st in zip(tickers_col, dates_col, signals_col, strengths_col)
         ]
 
         upsert_sql = text("""
@@ -163,6 +215,15 @@ class SignalRepository:
             with self.executor.engine.begin() as conn:
                 conn.execute(text(SIGNALS_TABLE_SQL))
                 conn.execute(upsert_sql, records)
+
+            if self.cache is not None:
+                self.cache.delete_matching(
+                    lambda k: isinstance(k, tuple)
+                    and len(k) >= 2
+                    and k[0] == "signals"
+                    and k[1] == strategy_name
+                )
+
             self.logger.info(
                 f"Saved {len(records)} signals for strategy {strategy_name}"
             )

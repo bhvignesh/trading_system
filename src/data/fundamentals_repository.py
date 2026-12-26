@@ -4,12 +4,17 @@ Only value/fundamental strategies need this repository — technical strategies
 depend solely on PriceRepository (Interface Segregation Principle).
 """
 
+from collections.abc import Iterable
 import logging
 from typing import List, Optional, Union
 
 import pandas as pd
 from sqlalchemy import bindparam, text
 
+from src.data._sql_utils import (
+    normalize_tickers,
+    validate_and_quote_columns,
+)
 from src.data.cache import TTLCache
 from src.data.exceptions import DataRetrievalError
 from src.data.executor import QueryExecutor
@@ -51,7 +56,7 @@ class FundamentalsRepository:
 
     def get_company_info(
         self,
-        tickers: Union[str, List[str]],
+        tickers: Union[str, Iterable[str]],
         data_source: str = "yfinance",
         columns: Optional[List[str]] = None,
     ) -> Union[pd.Series, pd.DataFrame]:
@@ -64,43 +69,73 @@ class FundamentalsRepository:
         Raises:
             DataRetrievalError: If no matching company info rows exist.
         """
-        cache_key = f"company_info_{tickers}_{data_source}_{columns}"
+        is_multi, ticker_list = normalize_tickers(tickers)
+        if not ticker_list:
+            raise DataRetrievalError(f"No company info found for {tickers}")
+
+        cols_tuple = tuple(columns) if columns is not None else None
+        ticker_key = tuple(sorted(set(ticker_list))) if is_multi else ticker_list[0]
+        cache_key = ("company_info", is_multi, ticker_key, data_source, cols_tuple)
         if self.cache is not None:
             cached = self.cache.get(cache_key)
             if cached is not None:
                 return cached.copy()
 
-        column_str = ", ".join(list(columns) + ["ticker"]) if columns else "*"
+        drop_updated_at = False
+        if columns is not None:
+            extra_cols = ["ticker"]
+            if is_multi and "updated_at" not in columns:
+                extra_cols.append("updated_at")
+                drop_updated_at = True
+            column_str, _ = validate_and_quote_columns(columns, extra=extra_cols)
+        else:
+            column_str = "*"
 
-        if isinstance(tickers, str):
+        if not is_multi:
             query = text(f"""
                 SELECT {column_str}
                 FROM company_info
                 WHERE ticker = :ticker AND data_source = :data_source
                 ORDER BY updated_at DESC LIMIT 1
             """)
-            params = {"ticker": tickers, "data_source": data_source}
+            df = self.executor.execute(
+                query, {"ticker": ticker_list[0], "data_source": data_source}
+            )
         else:
-            query = text(f"""
-                SELECT {column_str}
-                FROM company_info
-                WHERE ticker IN :tickers AND data_source = :data_source
-                ORDER BY ticker, updated_at DESC
-            """).bindparams(bindparam("tickers", expanding=True))
-            params = {"tickers": tickers, "data_source": data_source}
+            unique_tickers = list(dict.fromkeys(ticker_list))
+            batch_size = 100
+            parts: List[pd.DataFrame] = []
+            for i in range(0, len(unique_tickers), batch_size):
+                batch = unique_tickers[i : i + batch_size]
+                query = text(f"""
+                    SELECT {column_str}
+                    FROM company_info
+                    WHERE ticker IN :tickers AND data_source = :data_source
+                    ORDER BY ticker, updated_at DESC
+                """).bindparams(bindparam("tickers", expanding=True))
+                part = self.executor.execute(
+                    query, {"tickers": batch, "data_source": data_source}
+                )
+                if not part.empty:
+                    parts.append(part)
+            df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
-        df = self.executor.execute(query, params)
         if df.empty:
             raise DataRetrievalError(f"No company info found for {tickers}")
 
-        if isinstance(tickers, str):
+        if not is_multi:
             result: Union[pd.Series, pd.DataFrame] = df.iloc[0]
         else:
-            result = (
-                df.sort_values(["ticker", "updated_at"], ascending=[True, False])
-                .groupby("ticker")
-                .first()
+            # Keep the single latest snapshot row verbatim per ticker so NULL fields
+            # in a newer snapshot are never silently backfilled with stale values.
+            df = df.sort_values(
+                ["ticker", "updated_at"], ascending=[True, False], kind="mergesort"
             )
+            result = df.drop_duplicates(subset=["ticker"], keep="first").set_index(
+                "ticker"
+            )
+            if drop_updated_at and "updated_at" in result.columns:
+                result = result.drop(columns=["updated_at"])
 
         if self.cache is not None:
             self.cache.set(cache_key, result.copy())
@@ -109,7 +144,7 @@ class FundamentalsRepository:
 
     def get_financials(
         self,
-        tickers: Union[str, List[str]],
+        tickers: Union[str, Iterable[str]],
         statement_type: str,
         lookback: Optional[int] = None,
         data_source: str = "yfinance",
@@ -119,7 +154,7 @@ class FundamentalsRepository:
         """Retrieve financial statement rows for one or more tickers.
 
         Args:
-            tickers: Single ticker or list of tickers.
+            tickers: Single ticker or iterable of tickers.
             statement_type: One of ``'balance_sheet'``, ``'income_statement'``,
                 or ``'cash_flow'``.
             lookback: Optional max number of most-recent periods per ticker.
@@ -132,23 +167,43 @@ class FundamentalsRepository:
         Raises:
             ValueError: If ``statement_type`` is not recognized.
         """
-        lag_days = self.filing_lag_days if filing_lag_days is None else max(0, int(filing_lag_days))
+        if statement_type not in VALID_STATEMENTS:
+            raise ValueError(f"Invalid statement type: {statement_type}")
+
+        is_multi, ticker_list = normalize_tickers(tickers)
+        if not ticker_list:
+            return pd.DataFrame()
+
+        lag_days = (
+            self.filing_lag_days
+            if filing_lag_days is None
+            else max(0, int(filing_lag_days))
+        )
+        cols_tuple = tuple(columns) if columns is not None else None
+        ticker_key = tuple(sorted(set(ticker_list))) if is_multi else ticker_list[0]
         cache_key = (
-            f"financials_{tickers}_{statement_type}_{lookback}_{data_source}_{columns}_{lag_days}"
+            "financials",
+            is_multi,
+            ticker_key,
+            statement_type,
+            lookback,
+            data_source,
+            cols_tuple,
+            lag_days,
         )
         if self.cache is not None:
             cached = self.cache.get(cache_key)
             if cached is not None:
                 return cached.copy()
 
-        if statement_type not in VALID_STATEMENTS:
-            raise ValueError(f"Invalid statement type: {statement_type}")
+        if columns is not None:
+            column_str, _ = validate_and_quote_columns(
+                columns, extra=("ticker", "date")
+            )
+        else:
+            column_str = "*"
 
-        column_str = (
-            ", ".join(list(columns) + ["ticker", "date"]) if columns else "*"
-        )
-
-        if isinstance(tickers, str):
+        if not is_multi:
             if lookback:
                 query = text(f"""
                     SELECT {column_str}
@@ -157,9 +212,9 @@ class FundamentalsRepository:
                     ORDER BY date DESC LIMIT :lookback
                 """)
                 params = {
-                    "ticker": tickers,
+                    "ticker": ticker_list[0],
                     "data_source": data_source,
-                    "lookback": lookback,
+                    "lookback": int(lookback),
                 }
             else:
                 query = text(f"""
@@ -168,31 +223,40 @@ class FundamentalsRepository:
                     WHERE ticker = :ticker AND data_source = :data_source
                     ORDER BY date ASC
                 """)
-                params = {"ticker": tickers, "data_source": data_source}
+                params = {"ticker": ticker_list[0], "data_source": data_source}
+            df = self.executor.execute(query, params)
         else:
-            query = text(f"""
-                SELECT {column_str}
-                FROM {statement_type}
-                WHERE ticker IN :tickers AND data_source = :data_source
-                ORDER BY ticker, date ASC
-            """).bindparams(bindparam("tickers", expanding=True))
-            params = {"tickers": tickers, "data_source": data_source}
-
-        df = self.executor.execute(query, params)
+            unique_tickers = list(dict.fromkeys(ticker_list))
+            batch_size = 100
+            parts: List[pd.DataFrame] = []
+            for i in range(0, len(unique_tickers), batch_size):
+                batch = unique_tickers[i : i + batch_size]
+                query = text(f"""
+                    SELECT {column_str}
+                    FROM {statement_type}
+                    WHERE ticker IN :tickers AND data_source = :data_source
+                    ORDER BY ticker, date ASC
+                """).bindparams(bindparam("tickers", expanding=True))
+                part = self.executor.execute(
+                    query, {"tickers": batch, "data_source": data_source}
+                )
+                if not part.empty:
+                    parts.append(part)
+            df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
         if not df.empty:
             df = _coerce_numeric_columns(df)
             df["date"] = pd.to_datetime(df["date"])
             if lag_days > 0:
                 df["date"] = df["date"] + pd.Timedelta(days=lag_days)
-            if isinstance(tickers, list):
+            if is_multi:
                 df = df.set_index(["ticker", "date"]).sort_index()
                 if lookback:
-                    df = df.groupby(level=0, group_keys=False).tail(lookback)
+                    df = df.groupby(level=0, group_keys=False).tail(int(lookback))
             else:
                 df = df.set_index("date").sort_index()
                 if lookback:
-                    df = df.tail(lookback)
+                    df = df.tail(int(lookback))
 
         if self.cache is not None:
             self.cache.set(cache_key, df.copy())

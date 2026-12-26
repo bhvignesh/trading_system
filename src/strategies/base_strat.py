@@ -103,6 +103,8 @@ class BaseStrategy(ABC):
             "atr_period",
             "max_holding_days",
             "reenter_on_same_signal",
+            "execution_lag",
+            "fill_price",
         ):
             if opt_key not in rm_kwargs and opt_key in self.params and self.params[opt_key] is not None:
                 rm_kwargs[opt_key] = self.params[opt_key]

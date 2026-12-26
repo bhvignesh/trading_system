@@ -21,7 +21,9 @@ def test_trailing_stop_long_and_short_multi_trade_isolation():
         index=dates,
     )
 
-    rm = RiskManager(stop_loss_pct=0.20, take_profit_pct=2.0, trailing_stop_pct=0.05)
+    rm = RiskManager(
+        stop_loss_pct=0.20, take_profit_pct=2.0, trailing_stop_pct=0.05, execution_lag=0
+    )
     out = rm.apply(df, initial_position=0)
 
     # Trade 1 triggers trailing stop on day 2 (low 180 <= 200 * 0.95 = 190)
@@ -56,7 +58,9 @@ def test_trailing_stop_short_and_multi_ticker():
     )
     multi = pd.concat({"A.NS": a, "B.NS": b}, names=["ticker", "date"])
 
-    rm = RiskManager(stop_loss_pct=0.20, take_profit_pct=0.50, trailing_stop_pct=0.05)
+    rm = RiskManager(
+        stop_loss_pct=0.20, take_profit_pct=0.50, trailing_stop_pct=0.05, execution_lag=0
+    )
     out = rm.apply(multi, initial_position=0)
 
     assert isinstance(out.index, pd.MultiIndex)
@@ -79,7 +83,7 @@ def test_no_phantom_reentry_after_stop_loss_while_stale_signal_persists():
         },
         index=dates,
     )
-    rm = RiskManager(stop_loss_pct=0.05, take_profit_pct=None)
+    rm = RiskManager(stop_loss_pct=0.05, take_profit_pct=None, execution_lag=0)
     out = rm.apply(df, initial_position=0)
 
     assert out.loc[dates[0], "position"] == 1
@@ -106,7 +110,9 @@ def test_atr_chandelier_uncapped_take_profit_preserves_right_tail():
     )
 
     # ATR mode with no take_profit_atr defaults to uncapped TP!
-    rm_atr = RiskManager(stop_loss_atr=2.5, trailing_stop_atr=3.0, atr_period=5)
+    rm_atr = RiskManager(
+        stop_loss_atr=2.5, trailing_stop_atr=3.0, atr_period=5, execution_lag=0
+    )
     assert rm_atr.take_profit_pct == 0.0
     assert rm_atr.take_profit_atr == 0.0
     out_atr = rm_atr.apply(df)
@@ -117,7 +123,7 @@ def test_atr_chandelier_uncapped_take_profit_preserves_right_tail():
     assert out_atr.iloc[-1]["cumulative_return"] > 0.70
 
     # Compare vs legacy fixed 10% TP: cuts off the winner early around bar 4!
-    rm_fixed = RiskManager(stop_loss_pct=0.05, take_profit_pct=0.10)
+    rm_fixed = RiskManager(stop_loss_pct=0.05, take_profit_pct=0.10, execution_lag=0)
     out_fixed = rm_fixed.apply(df)
     assert (out_fixed["exit_type"] == "take_profit").any()
     assert out_fixed.iloc[-1]["cumulative_return"] < 0.15
@@ -135,7 +141,9 @@ def test_triple_barrier_time_limit_exits_stagnant_trade():
         },
         index=dates,
     )
-    rm = RiskManager(stop_loss_atr=3.0, take_profit_atr=3.0, max_holding_days=5)
+    rm = RiskManager(
+        stop_loss_atr=3.0, take_profit_atr=3.0, max_holding_days=5, execution_lag=0
+    )
     out = rm.apply(df)
 
     # Entered day 0 -> held bars 1,2,3,4,5 -> exits on day 5 via time_barrier
@@ -156,7 +164,13 @@ def test_direct_signal_reversal_flips_position_cleanly():
         },
         index=dates,
     )
-    rm = RiskManager(stop_loss_pct=0.20, take_profit_pct=None, slippage_pct=0.0, transaction_cost_pct=0.0)
+    rm = RiskManager(
+        stop_loss_pct=0.20,
+        take_profit_pct=None,
+        slippage_pct=0.0,
+        transaction_cost_pct=0.0,
+        execution_lag=0,
+    )
     out = rm.apply(df)
 
     # Day 2 flips long -> short: records +10% long return AND holds position=-1
@@ -190,7 +204,13 @@ def test_impulse_mode_holds_through_zero_signals_until_chandelier_stop():
     signals = np.array([1] + [0] * 14, dtype=int)
     df = pd.DataFrame({"close": closes, "high": highs, "low": lows, "signal": signals}, index=dates)
 
-    rm = RiskManager(stop_loss_atr=2.5, trailing_stop_atr=3.0, atr_period=5, exit_on_zero_signal=False)
+    rm = RiskManager(
+        stop_loss_atr=2.5,
+        trailing_stop_atr=3.0,
+        atr_period=5,
+        exit_on_zero_signal=False,
+        execution_lag=0,
+    )
     out = rm.apply(df)
 
     assert (out.iloc[:-1]["position"] == 1).all()

@@ -13,6 +13,10 @@ Triple-Barrier exits (Lopez de Prado, *Advances in Financial Machine Learning*):
     ``take_profit_atr`` in ATR mode) to preserve positive right-tail skewness
     on trend-following and momentum strategies.
   - Optional Time Barrier: ``max_holding_days`` exits stagnant trades cleanly.
+  - Realistic execution timing: defaults to ``execution_lag=1, fill_price="next_open"``
+    so signals generated at bar ``t`` close execute at bar ``t+1`` open (eliminating
+    unachievable overnight gap capture), while emitting ``target_position`` for live
+    EOD order generation. Pass ``execution_lag=0`` explicitly for same-bar unit tests.
   - Realistic gap-through stop fills using bar ``open`` when available (never
     filling an overnight gap-down stop at an untraded interior stop price).
   - Exact daily mark-to-market net-of-cost return stream (``mtm_return``) whose
@@ -98,6 +102,8 @@ class RiskManager:
         max_holding_days: Optional[int] = None,
         reenter_on_same_signal: bool = False,
         exit_on_zero_signal: bool = True,
+        execution_lag: int = 1,
+        fill_price: str = "next_open",
     ):
         """
         Initialize the RiskManager.
@@ -142,6 +148,10 @@ class RiskManager:
             raise ValueError("atr_period must be >= 1.")
         if max_holding_days is not None and max_holding_days < 1:
             raise ValueError("max_holding_days must be >= 1 when specified.")
+        if int(execution_lag) < 0:
+            raise ValueError("execution_lag must be >= 0.")
+        if fill_price not in ("next_open", "close"):
+            raise ValueError("fill_price must be 'next_open' or 'close'.")
 
         self.stop_loss_pct = stop_loss_pct
         self.take_profit_pct = take_profit_pct
@@ -153,6 +163,8 @@ class RiskManager:
         self.max_holding_days = int(max_holding_days) if max_holding_days is not None else None
         self.reenter_on_same_signal = bool(reenter_on_same_signal)
         self.exit_on_zero_signal = bool(exit_on_zero_signal)
+        self.execution_lag = int(execution_lag)
+        self.fill_price = str(fill_price)
 
         self.slippage_pct = float(slippage_pct)
         self.transaction_cost_pct = float(transaction_cost_pct)
@@ -179,6 +191,7 @@ class RiskManager:
         logger.info(
             f"RiskManager initialized with: SL={sl_desc}, TP={tp_desc}, "
             f"TSL={tsl_desc}, TimeBarrier={tb_desc}, "
+            f"Lag={self.execution_lag}, Fill={self.fill_price}, "
             f"Slip={self.slippage_pct:.3%}, Cost={self.transaction_cost_pct:.3%}"
         )
 
@@ -190,6 +203,23 @@ class RiskManager:
         # Short: unit notional sold at entry_px, marked/covered at mark_px
         return max(eps, 1.0 + (entry_px - mark_px) / (entry_px + eps))
 
+    @staticmethod
+    def _compute_target_position(
+        pos: int,
+        stopped_dir: int,
+        raw_sig: int,
+        exit_on_zero: bool,
+    ) -> int:
+        """Intended position for the next session given EOD state and bar-t signal."""
+        next_stopped = 0 if (stopped_dir != 0 and raw_sig != stopped_dir) else stopped_dir
+        if pos != 0:
+            if (exit_on_zero and raw_sig == 0) or raw_sig == -pos:
+                return raw_sig if raw_sig == -pos else 0
+            return pos
+        if raw_sig != 0 and raw_sig != next_stopped:
+            return raw_sig
+        return 0
+
     def _simulate_arrays(
         self,
         signals: np.ndarray,
@@ -198,21 +228,22 @@ class RiskManager:
         lows: np.ndarray,
         initial_position: int,
         opens: Optional[np.ndarray] = None,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Stateful single-ticker trade simulation (zero lookahead, gap-aware, exact MTM).
 
         Returns:
-            ``(positions, trade_returns, cum_returns, exit_types, mtm_returns)``
+            ``(positions, trade_returns, cum_returns, exit_types, mtm_returns, target_positions)``
         """
         n = len(closes)
         positions = np.zeros(n, dtype=int)
+        target_positions = np.zeros(n, dtype=int)
         returns = np.zeros(n, dtype=float)
         cum_returns = np.zeros(n, dtype=float)
         mtm_returns = np.zeros(n, dtype=float)
         exit_types = np.full(n, "none", dtype=object)
 
         if n == 0:
-            return positions, returns, cum_returns, exit_types, mtm_returns
+            return positions, returns, cum_returns, exit_types, mtm_returns, target_positions
 
         need_atr = (
             self.stop_loss_atr > 0
@@ -237,6 +268,8 @@ class RiskManager:
         max_hold = self.max_holding_days
         reenter_same = self.reenter_on_same_signal
         exit_on_zero = self.exit_on_zero_signal
+        exec_lag = self.execution_lag
+        fill_at_open = self.fill_price == "next_open"
 
         pos = int(np.sign(initial_position)) if initial_position != 0 else 0
         entry_px = np.nan
@@ -249,17 +282,141 @@ class RiskManager:
         cum_mult = 1.0
         initial_initialized = pos == 0
 
+        def _compute_barriers(
+            side: int,
+            ent_px: float,
+            ent_atr: float,
+            prev_atr: float,
+            pk_high: float,
+            tr_low: float,
+        ) -> Tuple[float, float, float]:
+            s_lvl = np.nan
+            if sl_atr > 0 and ent_atr > 0:
+                s_lvl = ent_px - sl_atr * ent_atr if side == 1 else ent_px + sl_atr * ent_atr
+            elif sl_pct > 0:
+                s_lvl = ent_px * (1.0 - sl_pct) if side == 1 else ent_px * (1.0 + sl_pct)
+
+            t_lvl = np.nan
+            if tp_atr > 0 and ent_atr > 0:
+                t_lvl = ent_px + tp_atr * ent_atr if side == 1 else ent_px - tp_atr * ent_atr
+            elif tp_pct > 0:
+                t_lvl = ent_px * (1.0 + tp_pct) if side == 1 else ent_px * (1.0 - tp_pct)
+
+            ts_lvl = np.nan
+            if tsl_atr > 0 and prev_atr > 0:
+                ts_lvl = pk_high - tsl_atr * prev_atr if side == 1 else tr_low + tsl_atr * prev_atr
+            elif tsl_pct > 0:
+                ts_lvl = pk_high * (1.0 - tsl_pct) if side == 1 else tr_low * (1.0 + tsl_pct)
+            return s_lvl, t_lvl, ts_lvl
+
+        def _enter_at_open_and_mark(
+            new_side: int,
+            open_px: float,
+            high_px: float,
+            low_px: float,
+            close_px: float,
+            prev_atr: float,
+            bar_idx: int,
+            bar_mtm: float,
+            cur_cum_mult: float,
+        ) -> Tuple[int, float, float, float, float, float, int, int, float, float]:
+            """Enter at bar open[i], evaluate conservative same-day barriers, else mark to close[i]."""
+            ent_px = open_px * (1.0 + new_side * entry_cost)
+            ent_atr = prev_atr
+            pk_h = open_px if new_side == 1 else np.nan
+            tr_l = open_px if new_side == -1 else np.nan
+            held = 1
+
+            s_lvl, t_lvl, ts_lvl = _compute_barriers(
+                new_side, ent_px, ent_atr, prev_atr, pk_h, tr_l
+            )
+            ts_hit = (
+                (new_side == 1 and np.isfinite(ts_lvl) and low_px <= ts_lvl)
+                or (new_side == -1 and np.isfinite(ts_lvl) and high_px >= ts_lvl)
+            )
+            s_hit = (
+                (new_side == 1 and np.isfinite(s_lvl) and low_px <= s_lvl)
+                or (new_side == -1 and np.isfinite(s_lvl) and high_px >= s_lvl)
+            )
+            t_hit = (
+                (new_side == 1 and np.isfinite(t_lvl) and high_px >= t_lvl)
+                or (new_side == -1 and np.isfinite(t_lvl) and low_px <= t_lvl)
+            )
+            tm_hit = max_hold is not None and held >= max_hold
+
+            same_reason = "none"
+            same_raw_px = np.nan
+            if ts_hit and s_hit:
+                if (new_side == 1 and ts_lvl >= s_lvl) or (new_side == -1 and ts_lvl <= s_lvl):
+                    same_reason = "trailing_stop"
+                    same_raw_px = ts_lvl
+                else:
+                    same_reason = "stop_loss"
+                    same_raw_px = s_lvl
+            elif ts_hit:
+                same_reason = "trailing_stop"
+                same_raw_px = ts_lvl
+            elif s_hit:
+                same_reason = "stop_loss"
+                same_raw_px = s_lvl
+            elif t_hit:
+                same_reason = "take_profit"
+                same_raw_px = t_lvl
+            elif tm_hit:
+                same_reason = "time_barrier"
+                same_raw_px = close_px
+
+            if same_reason != "none":
+                ex_px = same_raw_px * (1.0 - new_side * exit_cost)
+                if new_side == 1:
+                    t_ret = (ex_px / (ent_px + eps)) - 1.0
+                else:
+                    t_ret = 1.0 - (ex_px / (ent_px + eps))
+                if not np.isfinite(t_ret):
+                    t_ret = 0.0
+                if returns[bar_idx] != 0.0:
+                    returns[bar_idx] = (1.0 + returns[bar_idx]) * (1.0 + t_ret) - 1.0
+                else:
+                    returns[bar_idx] = t_ret
+                eq_ex = max(eps, 1.0 + t_ret)
+                bar_mtm = (1.0 + bar_mtm) * eq_ex - 1.0
+                cur_cum_mult *= eq_ex
+                exit_types[bar_idx] = same_reason
+                new_stopped = new_side if not reenter_same else 0
+                return 0, np.nan, 0.0, np.nan, np.nan, 1.0, 0, new_stopped, bar_mtm, cur_cum_mult
+
+            eq_new = self._trade_equity(new_side, ent_px, close_px, eps)
+            bar_mtm = (1.0 + bar_mtm) * eq_new - 1.0
+            pk_h = max(open_px, high_px) if new_side == 1 else np.nan
+            tr_l = min(open_px, low_px) if new_side == -1 else np.nan
+            return new_side, ent_px, ent_atr, pk_h, tr_l, eq_new, held, 0, bar_mtm, cur_cum_mult
+
         for i in range(n):
-            sig_raw = signals[i]
-            sig = 0 if (sig_raw != sig_raw) else int(np.sign(sig_raw))
+            raw_sig_val = signals[i]
+            raw_sig_i = 0 if (raw_sig_val != raw_sig_val) else int(np.sign(raw_sig_val))
+
+            if exec_lag == 0:
+                sig = raw_sig_i
+            elif i >= exec_lag:
+                lag_val = signals[i - exec_lag]
+                sig = 0 if (lag_val != lag_val) else int(np.sign(lag_val))
+            else:
+                sig = 0
+
             c = closes[i]
             h = highs[i]
             lo = lows[i]
             o = opens[i] if opens is not None else np.nan
             o_valid = bool(np.isfinite(o))
+            use_open_fill = exec_lag > 0 and fill_at_open and o_valid
 
             if not np.isfinite(c) or not np.isfinite(h) or not np.isfinite(lo):
                 positions[i] = pos
+                target_positions[i] = (
+                    pos
+                    if exec_lag == 0
+                    else self._compute_target_position(pos, stopped_dir, raw_sig_i, exit_on_zero)
+                )
                 cum_returns[i] = cum_mult - 1.0
                 mtm_returns[i] = 0.0
                 continue
@@ -275,6 +432,11 @@ class RiskManager:
                 bars_held = 0
                 initial_initialized = True
                 positions[i] = pos
+                target_positions[i] = (
+                    pos
+                    if exec_lag == 0
+                    else self._compute_target_position(pos, stopped_dir, raw_sig_i, exit_on_zero)
+                )
                 cum_returns[i] = cum_mult - 1.0
                 mtm_returns[i] = 0.0
                 continue
@@ -288,125 +450,23 @@ class RiskManager:
             exit_reason = "none"
             exit_px = np.nan
             bar_mtm_ret = 0.0
+            entered_via_reversal = False
 
             # --- 1. Check exits on an open position (strictly i > entry bar) ---
             if pos != 0:
                 bars_held += 1
                 prev_pos = pos
-
-                stop_lvl = np.nan
-                if sl_atr > 0 and entry_atr > 0:
-                    stop_lvl = (
-                        entry_px - sl_atr * entry_atr
-                        if pos == 1
-                        else entry_px + sl_atr * entry_atr
-                    )
-                elif sl_pct > 0:
-                    stop_lvl = (
-                        entry_px * (1.0 - sl_pct)
-                        if pos == 1
-                        else entry_px * (1.0 + sl_pct)
-                    )
-
-                target_lvl = np.nan
-                if tp_atr > 0 and entry_atr > 0:
-                    target_lvl = (
-                        entry_px + tp_atr * entry_atr
-                        if pos == 1
-                        else entry_px - tp_atr * entry_atr
-                    )
-                elif tp_pct > 0:
-                    target_lvl = (
-                        entry_px * (1.0 + tp_pct)
-                        if pos == 1
-                        else entry_px * (1.0 - tp_pct)
-                    )
-
-                tsl_lvl = np.nan
-                if tsl_atr > 0 and atr_prev > 0:
-                    tsl_lvl = (
-                        peak_high - tsl_atr * atr_prev
-                        if pos == 1
-                        else trough_low + tsl_atr * atr_prev
-                    )
-                elif tsl_pct > 0:
-                    tsl_lvl = (
-                        peak_high * (1.0 - tsl_pct)
-                        if pos == 1
-                        else trough_low * (1.0 + tsl_pct)
-                    )
-
-                eff_low = min(lo, o) if o_valid else lo
-                eff_high = max(h, o) if o_valid else h
-
-                tsl_hit = (
-                    (pos == 1 and np.isfinite(tsl_lvl) and eff_low <= tsl_lvl)
-                    or (pos == -1 and np.isfinite(tsl_lvl) and eff_high >= tsl_lvl)
-                )
-                sl_hit = (
-                    (pos == 1 and np.isfinite(stop_lvl) and eff_low <= stop_lvl)
-                    or (pos == -1 and np.isfinite(stop_lvl) and eff_high >= stop_lvl)
-                )
-                tp_hit = (
-                    (pos == 1 and np.isfinite(target_lvl) and eff_high >= target_lvl)
-                    or (pos == -1 and np.isfinite(target_lvl) and eff_low <= target_lvl)
-                )
-                time_hit = max_hold is not None and bars_held >= max_hold
                 sig_exit = (exit_on_zero and sig == 0) or (sig == -pos)
 
-                raw_fill_px = np.nan
-                if tsl_hit and sl_hit:
-                    if (pos == 1 and tsl_lvl >= stop_lvl) or (
-                        pos == -1 and tsl_lvl <= stop_lvl
-                    ):
-                        exit_reason = "trailing_stop"
-                        raw_fill_px = (
-                            (min(o, tsl_lvl) if pos == 1 else max(o, tsl_lvl))
-                            if o_valid
-                            else tsl_lvl
-                        )
-                    else:
-                        exit_reason = "stop_loss"
-                        raw_fill_px = (
-                            (min(o, stop_lvl) if pos == 1 else max(o, stop_lvl))
-                            if o_valid
-                            else stop_lvl
-                        )
-                    exited_by_barrier = True
-                elif tsl_hit:
-                    exit_reason = "trailing_stop"
-                    raw_fill_px = (
-                        (min(o, tsl_lvl) if pos == 1 else max(o, tsl_lvl))
-                        if o_valid
-                        else tsl_lvl
-                    )
-                    exited_by_barrier = True
-                elif sl_hit:
-                    exit_reason = "stop_loss"
-                    raw_fill_px = (
-                        (min(o, stop_lvl) if pos == 1 else max(o, stop_lvl))
-                        if o_valid
-                        else stop_lvl
-                    )
-                    exited_by_barrier = True
-                elif tp_hit:
-                    exit_reason = "take_profit"
-                    raw_fill_px = target_lvl
-                    exited_by_barrier = True
-                elif time_hit:
-                    exit_reason = "time_barrier"
-                    raw_fill_px = c
-                    exited_by_barrier = True
-                elif sig_exit:
+                if use_open_fill and sig_exit:
+                    # Signal generated at prior close executes at today's opening bell
+                    # BEFORE any intraday high/low moves occur.
                     exit_reason = "signal_exit"
-                    raw_fill_px = c
-
-                if exit_reason != "none":
+                    raw_fill_px = o
                     exit_px = raw_fill_px * (1.0 - prev_pos * exit_cost)
                     if prev_pos == 1:
                         trade_ret = (exit_px / (entry_px + eps)) - 1.0
                     else:
-                        # Exact linear short P&L: (entry_px - exit_px) / entry_px
                         trade_ret = 1.0 - (exit_px / (entry_px + eps))
                     if not np.isfinite(trade_ret):
                         trade_ret = 0.0
@@ -425,46 +485,188 @@ class RiskManager:
                     trade_eq_prev = 1.0
                     bars_held = 0
 
-                    if exited_by_barrier and not reenter_same:
-                        stopped_dir = prev_pos
-                    elif exit_reason == "signal_exit" and sig == -prev_pos:
-                        # Clean direct reversal into opposite side at bar close
-                        pos = sig
-                        entry_px = c * (1.0 + pos * entry_cost)
-                        entry_atr = atr[i]
-                        peak_high = c if pos == 1 else np.nan
-                        trough_low = c if pos == -1 else np.nan
-                        trade_eq_new = self._trade_equity(pos, entry_px, c, eps)
-                        bar_mtm_ret = (1.0 + bar_mtm_ret) * trade_eq_new - 1.0
-                        trade_eq_prev = trade_eq_new
-                        bars_held = 0
+                    if sig == -prev_pos:
+                        (
+                            pos,
+                            entry_px,
+                            entry_atr,
+                            peak_high,
+                            trough_low,
+                            trade_eq_prev,
+                            bars_held,
+                            rev_stopped,
+                            bar_mtm_ret,
+                            cum_mult,
+                        ) = _enter_at_open_and_mark(
+                            sig, o, h, lo, c, atr_prev, i, bar_mtm_ret, cum_mult
+                        )
+                        if rev_stopped != 0:
+                            stopped_dir = rev_stopped
+                            exited_by_barrier = True
+                        entered_via_reversal = True
                 else:
-                    # Position survived bar i -> mark to close and update peak/trough
-                    trade_eq_curr = self._trade_equity(pos, entry_px, c, eps)
-                    bar_mtm_ret = (trade_eq_curr / max(eps, trade_eq_prev)) - 1.0
-                    trade_eq_prev = trade_eq_curr
-                    if pos == 1 and h > peak_high:
-                        peak_high = h
-                    elif pos == -1 and lo < trough_low:
-                        trough_low = lo
+                    stop_lvl, target_lvl, tsl_lvl = _compute_barriers(
+                        pos, entry_px, entry_atr, atr_prev, peak_high, trough_low
+                    )
+
+                    eff_low = min(lo, o) if o_valid else lo
+                    eff_high = max(h, o) if o_valid else h
+
+                    tsl_hit = (
+                        (pos == 1 and np.isfinite(tsl_lvl) and eff_low <= tsl_lvl)
+                        or (pos == -1 and np.isfinite(tsl_lvl) and eff_high >= tsl_lvl)
+                    )
+                    sl_hit = (
+                        (pos == 1 and np.isfinite(stop_lvl) and eff_low <= stop_lvl)
+                        or (pos == -1 and np.isfinite(stop_lvl) and eff_high >= stop_lvl)
+                    )
+                    tp_hit = (
+                        (pos == 1 and np.isfinite(target_lvl) and eff_high >= target_lvl)
+                        or (pos == -1 and np.isfinite(target_lvl) and eff_low <= target_lvl)
+                    )
+                    time_hit = max_hold is not None and bars_held >= max_hold
+
+                    raw_fill_px = np.nan
+                    if tsl_hit and sl_hit:
+                        if (pos == 1 and tsl_lvl >= stop_lvl) or (
+                            pos == -1 and tsl_lvl <= stop_lvl
+                        ):
+                            exit_reason = "trailing_stop"
+                            raw_fill_px = (
+                                (min(o, tsl_lvl) if pos == 1 else max(o, tsl_lvl))
+                                if o_valid
+                                else tsl_lvl
+                            )
+                        else:
+                            exit_reason = "stop_loss"
+                            raw_fill_px = (
+                                (min(o, stop_lvl) if pos == 1 else max(o, stop_lvl))
+                                if o_valid
+                                else stop_lvl
+                            )
+                        exited_by_barrier = True
+                    elif tsl_hit:
+                        exit_reason = "trailing_stop"
+                        raw_fill_px = (
+                            (min(o, tsl_lvl) if pos == 1 else max(o, tsl_lvl))
+                            if o_valid
+                            else tsl_lvl
+                        )
+                        exited_by_barrier = True
+                    elif sl_hit:
+                        exit_reason = "stop_loss"
+                        raw_fill_px = (
+                            (min(o, stop_lvl) if pos == 1 else max(o, stop_lvl))
+                            if o_valid
+                            else stop_lvl
+                        )
+                        exited_by_barrier = True
+                    elif tp_hit:
+                        exit_reason = "take_profit"
+                        raw_fill_px = target_lvl
+                        exited_by_barrier = True
+                    elif time_hit:
+                        exit_reason = "time_barrier"
+                        raw_fill_px = c
+                        exited_by_barrier = True
+                    elif sig_exit:
+                        exit_reason = "signal_exit"
+                        raw_fill_px = c
+
+                    if exit_reason != "none":
+                        exit_px = raw_fill_px * (1.0 - prev_pos * exit_cost)
+                        if prev_pos == 1:
+                            trade_ret = (exit_px / (entry_px + eps)) - 1.0
+                        else:
+                            # Exact linear short P&L: (entry_px - exit_px) / entry_px
+                            trade_ret = 1.0 - (exit_px / (entry_px + eps))
+                        if not np.isfinite(trade_ret):
+                            trade_ret = 0.0
+
+                        returns[i] = trade_ret
+                        trade_eq_exit = max(eps, 1.0 + trade_ret)
+                        bar_mtm_ret = (trade_eq_exit / max(eps, trade_eq_prev)) - 1.0
+                        cum_mult *= trade_eq_exit
+                        exit_types[i] = exit_reason
+
+                        pos = 0
+                        entry_px = np.nan
+                        entry_atr = 0.0
+                        peak_high = np.nan
+                        trough_low = np.nan
+                        trade_eq_prev = 1.0
+                        bars_held = 0
+
+                        if exited_by_barrier and not reenter_same:
+                            stopped_dir = prev_pos
+                        elif exit_reason == "signal_exit" and sig == -prev_pos:
+                            # Clean direct reversal into opposite side at bar close
+                            pos = sig
+                            entry_px = c * (1.0 + pos * entry_cost)
+                            entry_atr = atr[i]
+                            peak_high = c if pos == 1 else np.nan
+                            trough_low = c if pos == -1 else np.nan
+                            trade_eq_new = self._trade_equity(pos, entry_px, c, eps)
+                            bar_mtm_ret = (1.0 + bar_mtm_ret) * trade_eq_new - 1.0
+                            trade_eq_prev = trade_eq_new
+                            bars_held = 0
+                            entered_via_reversal = True
+                    else:
+                        # Position survived bar i -> mark to close and update peak/trough
+                        trade_eq_curr = self._trade_equity(pos, entry_px, c, eps)
+                        bar_mtm_ret = (trade_eq_curr / max(eps, trade_eq_prev)) - 1.0
+                        trade_eq_prev = trade_eq_curr
+                        if pos == 1 and h > peak_high:
+                            peak_high = h
+                        elif pos == -1 and lo < trough_low:
+                            trough_low = lo
 
             # --- 2. Check fresh entry when flat ---
-            if pos == 0 and not exited_by_barrier and sig != 0 and sig != stopped_dir:
-                pos = sig
-                entry_px = c * (1.0 + pos * entry_cost)
-                entry_atr = atr[i]
-                peak_high = c if pos == 1 else np.nan
-                trough_low = c if pos == -1 else np.nan
-                trade_eq_new = self._trade_equity(pos, entry_px, c, eps)
-                bar_mtm_ret = (1.0 + bar_mtm_ret) * trade_eq_new - 1.0
-                trade_eq_prev = trade_eq_new
-                bars_held = 0
+            if (
+                pos == 0
+                and not exited_by_barrier
+                and not entered_via_reversal
+                and sig != 0
+                and sig != stopped_dir
+            ):
+                if use_open_fill:
+                    (
+                        pos,
+                        entry_px,
+                        entry_atr,
+                        peak_high,
+                        trough_low,
+                        trade_eq_prev,
+                        bars_held,
+                        entry_stopped,
+                        bar_mtm_ret,
+                        cum_mult,
+                    ) = _enter_at_open_and_mark(
+                        sig, o, h, lo, c, atr_prev, i, bar_mtm_ret, cum_mult
+                    )
+                    if entry_stopped != 0:
+                        stopped_dir = entry_stopped
+                else:
+                    pos = sig
+                    entry_px = c * (1.0 + pos * entry_cost)
+                    entry_atr = atr[i]
+                    peak_high = c if pos == 1 else np.nan
+                    trough_low = c if pos == -1 else np.nan
+                    trade_eq_new = self._trade_equity(pos, entry_px, c, eps)
+                    bar_mtm_ret = (1.0 + bar_mtm_ret) * trade_eq_new - 1.0
+                    trade_eq_prev = trade_eq_new
+                    bars_held = 0
 
             positions[i] = pos
+            target_positions[i] = (
+                pos
+                if exec_lag == 0
+                else self._compute_target_position(pos, stopped_dir, raw_sig_i, exit_on_zero)
+            )
             mtm_returns[i] = bar_mtm_ret if np.isfinite(bar_mtm_ret) else 0.0
             cum_returns[i] = cum_mult - 1.0
 
-        return positions, returns, cum_returns, exit_types, mtm_returns
+        return positions, returns, cum_returns, exit_types, mtm_returns, target_positions
 
     def _apply_logic_single_ticker(self, df_single: pd.DataFrame, initial_position: int) -> pd.DataFrame:
         """Internal method with stateful RM logic for a single ticker."""
@@ -473,6 +675,7 @@ class RiskManager:
                 f"Internal RM logic received non-DatetimeIndex: {type(df_single.index)}. Returning input."
             )
             df_single["position"] = initial_position
+            df_single["target_position"] = initial_position
             df_single["return"] = 0.0
             df_single["cumulative_return"] = 0.0
             df_single["exit_type"] = "error_bad_index_internal"
@@ -490,17 +693,25 @@ class RiskManager:
             else None
         )
 
-        positions, rets, cum_rets, exit_types, mtm_rets = self._simulate_arrays(
+        positions, rets, cum_rets, exit_types, mtm_rets, target_positions = self._simulate_arrays(
             signals, closes, highs, lows, initial_position, opens=opens
         )
 
         df["position"] = positions
+        df["target_position"] = target_positions
         df["return"] = rets
         df["cumulative_return"] = cum_rets
         df["exit_type"] = exit_types
         df["mtm_return"] = mtm_rets
 
-        output_cols = ["position", "return", "cumulative_return", "exit_type", "mtm_return"]
+        output_cols = [
+            "position",
+            "target_position",
+            "return",
+            "cumulative_return",
+            "exit_type",
+            "mtm_return",
+        ]
         original_cols_filtered = [col for col in df_single.columns if col not in output_cols]
         return df[original_cols_filtered + output_cols]
 
@@ -522,6 +733,7 @@ class RiskManager:
             logger.warning("Input DataFrame to RiskManager is empty. Returning empty DataFrame.")
             output_cols = list(signals_df.columns) + [
                 "position",
+                "target_position",
                 "return",
                 "cumulative_return",
                 "exit_type",

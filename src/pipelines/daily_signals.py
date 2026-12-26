@@ -209,7 +209,9 @@ def _extract_latest_rows(
             latest["signal_strength"] = pd.to_numeric(latest["strength"], errors="coerce").abs().clip(0.0, 1.0).fillna(0.0)
         else:
             latest["signal_strength"] = latest["signal"].abs().astype(float)
-    if "position" not in latest.columns:
+    if "target_position" in latest.columns:
+        latest["position"] = latest["target_position"]
+    elif "position" not in latest.columns:
         latest["position"] = latest["signal"]
 
     cols = ["ticker", "date", "signal", "signal_strength", "position"]
@@ -314,6 +316,20 @@ def generate_daily_signals(
                     latest_market_date = pd.to_datetime(max_dt_raw)
         except Exception:
             latest_market_date = None
+
+        if (
+            latest_market_date is not None
+            and max_signal_age_days is not None
+            and max_signal_age_days >= 0
+        ):
+            db_age_days = int((pd.Timestamp(now.date()) - latest_market_date.normalize()).days)
+            if db_age_days > int(max_signal_age_days):
+                logger.warning(
+                    f"Price database appears stale: MAX(daily_prices.date) is "
+                    f"{latest_market_date.date()} ({db_age_days} days behind today "
+                    f"{now.date()}, threshold={max_signal_age_days}d). "
+                    f"Run with --update-prices before acting on live orders."
+                )
 
         # Pull validated quality weights per strategy from strategy_params (fallback 1.0)
         active_params_df = params_repo.list_active_params()

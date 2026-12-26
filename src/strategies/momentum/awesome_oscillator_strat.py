@@ -67,7 +67,11 @@ import logging
 from typing import Dict, Optional, Union, List
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -155,10 +159,14 @@ class AwesomeOscillatorStrategy(BaseStrategy):
 
         try:
             lookback_buffer = 2 * max(self.short_period, self.long_period)
-            if start_date and end_date:
-                data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
-            else:
-                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_buffer).sort_index()
+            data = self._fetch_prices_with_warmup(
+                tickers_list,
+                warmup_bars=lookback_buffer,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=max(252, lookback_buffer),
+                latest_only=latest_only,
+            )
 
             if data.empty:
                 return pd.DataFrame(index=empty_index)
@@ -190,9 +198,9 @@ class AwesomeOscillatorStrategy(BaseStrategy):
                 return pd.DataFrame(index=empty_index)
 
             signals = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
-            if latest_only:
-                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
-            return signals
+            return self._slice_to_requested_dates(
+                signals, start_date=start_date, end_date=end_date, latest_only=latest_only
+            )
 
         except Exception as e:
             self.logger.error(f"Error generating signals for {ticker}: {str(e)}")
@@ -241,11 +249,9 @@ class AwesomeOscillatorStrategy(BaseStrategy):
         df['signal'] = 0
         df.loc[buy_mask, 'signal'] = 1
         df.loc[sell_mask, 'signal'] = -1
-        # Enforce long-only mode if specified.
+        # Enforce long-only mode before computing [0, 1] normalized signal strength (#30)
         if self.long_only:
             df.loc[sell_mask, 'signal'] = 0
-        # Set signal strength only at the crossing points.
-        df['signal_strength'] = 0.0
-        df.loc[buy_mask, 'signal_strength'] = df.loc[buy_mask, 'normalized_strength']
-        df.loc[sell_mask, 'signal_strength'] = df.loc[sell_mask, 'normalized_strength']
+        raw_str = np.where(df['signal'] != 0, df['normalized_strength'], 0.0)
+        df['signal_strength'] = normalize_signal_strength(pd.Series(raw_str, index=df.index))
         return df[['open', 'close', 'high', 'low', 'ao', 'signal', 'signal_strength']]

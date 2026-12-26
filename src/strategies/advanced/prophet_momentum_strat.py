@@ -139,21 +139,22 @@ class ProphetMomentumStrategy(BaseStrategy):
             # Execution Params
             'max_workers': None, # Uses os.cpu_count() if None
         }
-        # Ensure provided params override defaults
+        # Initialize BaseStrategy BEFORE logging any param coercion warnings (#33)
+        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
         if params:
-             # Convert numeric params from string if necessary (e.g., from config file)
-            for k, v in params.items():
+            coerced_params = dict(params)
+            for k, v in list(coerced_params.items()):
                 if k in default_params:
                     dtype = type(default_params[k])
                     try:
-                        params[k] = dtype(v)
+                        coerced_params[k] = dtype(v)
                     except (ValueError, TypeError):
-                         self.logger.warning(f"Could not convert param '{k}' value '{v}' to type {dtype}. Using default.")
-                         params[k] = default_params[k] # fallback to default if conversion fails
-            default_params.update(params)
+                        self.logger.warning(
+                            f"Could not convert param '{k}' value '{v}' to type {dtype}. Using default."
+                        )
+                        coerced_params[k] = default_params[k]
+            self.params.update(coerced_params)
 
-
-        super().__init__(db_config=db_config, params=default_params, price_repo=price_repo)
         if self.price_repo is None:
             raise ValueError("Either price_repo or db_config must be provided.")
 

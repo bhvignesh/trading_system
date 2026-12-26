@@ -63,7 +63,11 @@ import numpy as np
 from typing import Dict, Optional, Union, List
 from src.database.config import DatabaseConfig
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 import logging
 
@@ -139,11 +143,13 @@ class BollingerBandsStrategy(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(index=empty_index)
 
-        prices = self.price_repo.get_historical_prices(
+        prices = self._fetch_prices_with_warmup(
             tickers_list,
-            from_date=start_date,
-            to_date=end_date,
-            lookback=self.window * 2 if not (start_date or end_date) else None,
+            warmup_bars=self.window + 5,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=max(252, self.window * 2),
+            latest_only=latest_only,
         )
 
         if not self._validate_data(prices, min_records=self.window + 1):
@@ -179,21 +185,27 @@ class BollingerBandsStrategy(BaseStrategy):
         signals = raw_signals.where(raw_signals != prev_signals, 0)
 
         # Build the signals DataFrame that holds indicators and prices.
-        signals_df = prices[['close', 'high', 'low', 'sma', 'upper_bb', 'lower_bb', 'percent_b']].copy()
-        signals_df.rename(columns={'percent_b': 'signal_strength'}, inplace=True)
+        signals_df = prices[['open', 'close', 'high', 'low', 'sma', 'upper_bb', 'lower_bb', 'percent_b']].copy()
         if self.long_only:
-            # Remove short signals if long-only mode is enabled.
             signals[signals == -1] = 0
         signals_df['signal'] = signals
+        # Non-negative [0, 1] strength based on band excursion magnitude
+        excursion = np.where(
+            signals == 1,
+            np.maximum(0.0, 0.5 - signals_df['percent_b']),
+            np.where(signals == -1, np.maximum(0.0, signals_df['percent_b'] - 0.5), 0.0),
+        )
+        signals_df['signal_strength'] = normalize_signal_strength(
+            pd.Series(excursion, index=signals_df.index)
+        )
 
         # Drop rows with missing indicator values.
         signals_df = signals_df.dropna()
 
         if signals_df.empty:
             self.logger.warning("Signals DataFrame is empty after indicator computation")
-            return pd.DataFrame()
+            return pd.DataFrame(index=empty_index)
 
-        # Apply risk management adjustments (stop-loss, take profit, slippage, transaction costs).
         risk_manager = self.build_risk_manager(
             stop_loss_pct=self.stop_loss_pct,
             take_profit_pct=self.take_profit_pct,
@@ -203,12 +215,6 @@ class BollingerBandsStrategy(BaseStrategy):
         )
         results = risk_manager.apply(signals_df, initial_position)
 
-        # If latest signal is required, return only the last row per ticker (or overall for single ticker).
-        if latest_only:
-            if multi_ticker:
-                # For multi-ticker, group by 'ticker' (assumed to be part of the MultiIndex) and take the last date.
-                results = results.reset_index(level='date')
-                results = results.groupby('ticker', group_keys=False).last()
-            else:
-                results = results.tail(1)
-        return results
+        return self._slice_to_requested_dates(
+            results, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )

@@ -5,7 +5,11 @@ import numpy as np
 import logging
 from typing import Dict, Optional, Tuple, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
 
@@ -126,11 +130,13 @@ class StochasticStrategy(BaseStrategy):
                 return pd.DataFrame(index=empty_index)
 
             min_data_points = self.k_period + self.d_period - 1
-            prices = self.price_repo.get_historical_prices(
+            prices = self._fetch_prices_with_warmup(
                 tickers_list,
-                from_date=start_date,
-                to_date=end_date,
-                lookback=min_data_points if latest_only else None,
+                warmup_bars=min_data_points + 5,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=max(252, min_data_points + 60),
+                latest_only=latest_only,
             )
             if prices.empty:
                 return pd.DataFrame(index=empty_index)
@@ -144,7 +150,7 @@ class StochasticStrategy(BaseStrategy):
                     continue
                 df_ind = self._calculate_indicators(group_dt)
                 signals, strengths = self._generate_vectorized_signals(df_ind, initial_position)
-                result = self._apply_risk_management(df_ind, signals, strengths, initial_position, latest_only)
+                result = self._apply_risk_management(df_ind, signals, strengths, initial_position, False)
                 grouped_results.append(result)
                 processed_keys.append(tck)
 
@@ -152,9 +158,9 @@ class StochasticStrategy(BaseStrategy):
                 return pd.DataFrame(index=empty_index)
 
             final_result = pd.concat(grouped_results, keys=processed_keys, names=['ticker', 'date']).sort_index()
-            if latest_only:
-                final_result = final_result.groupby(level='ticker', group_keys=False).tail(1)
-            return final_result
+            return self._slice_to_requested_dates(
+                final_result, start_date=start_date, end_date=end_date, latest_only=latest_only
+            )
 
         except Exception as e:
             self.logger.error(f"Error processing {ticker}: {str(e)}", exc_info=True)
@@ -185,6 +191,7 @@ class StochasticStrategy(BaseStrategy):
         d = k.rolling(self.d_period, min_periods=self.d_period).mean()
 
         df = pd.DataFrame({
+            'open': prices['open'] if 'open' in prices.columns else prices['close'],
             'close': prices['close'],
             'high': prices['high'],
             'low': prices['low'],
@@ -265,8 +272,9 @@ class StochasticStrategy(BaseStrategy):
             max_level = np.maximum(k[sell_mask], d[sell_mask])
             strengths[sell_mask] = np.clip((max_level - self.overbought) / (100 - self.overbought), 0, 1)
 
-        # For long-only strategies, override any sell (-1) signal to 0.
+        # For long-only strategies, override any sell (-1) signal to 0 and zero its strength.
         if self.params.get('long_only', True):
+            strengths[signals == -1] = 0.0
             signals[signals == -1] = 0
 
         return signals, strengths
@@ -296,7 +304,10 @@ class StochasticStrategy(BaseStrategy):
         """
         df = df.copy()
         df['signal'] = signals
-        df['strength'] = strengths
+        df['signal_strength'] = normalize_signal_strength(
+            pd.Series(strengths, index=df.index), already_unit_scaled=True
+        )
+        df['strength'] = df['signal_strength']
 
         risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params.get('stop_loss_pct', 0.05),

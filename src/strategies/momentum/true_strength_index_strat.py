@@ -7,7 +7,11 @@ from typing import Dict, Optional, Union, List, Tuple
 
 # Assuming these imports are correct relative to the project structure
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig # Added for type hinting __init__
 
@@ -167,11 +171,13 @@ class TSIStrategy(BaseStrategy):
         self.logger.info(f"Generating TSI signals for {tickers_list} from {start_date} to {end_date}")
 
         try:
-            prices_df = self.price_repo.get_historical_prices(
-                tickers=tickers_list,
-                from_date=start_date,
-                to_date=end_date,
-                lookback=self.lookback_buffer,
+            prices_df = self._fetch_prices_with_warmup(
+                tickers_list,
+                warmup_bars=self.lookback_buffer,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=max(252, self.lookback_buffer),
+                latest_only=latest_only,
             )
 
             if prices_df.empty:
@@ -209,14 +215,15 @@ class TSIStrategy(BaseStrategy):
                 results_list, keys=processed_keys, names=['ticker', 'date']
             ).sort_index()
 
-            if latest_only:
-                return final_df.groupby(level='ticker', group_keys=False).tail(1)
+            final_df = self._slice_to_requested_dates(
+                final_df, start_date=start_date, end_date=end_date, latest_only=latest_only
+            )
 
             output_cols = [
                 'open', 'high', 'low', 'close',
-                'tsi', 'signal_line', 'strength',
+                'tsi', 'signal_line', 'signal_strength', 'strength',
                 'signal',
-                'position', 'return', 'cumulative_return', 'exit_type',
+                'position', 'return', 'cumulative_return', 'exit_type', 'mtm_return',
             ]
             for col in output_cols:
                 if col not in final_df.columns:
@@ -255,8 +262,9 @@ class TSIStrategy(BaseStrategy):
         # Calculate TSI and Signal Line
         df['tsi'], df['signal_line'] = self._calculate_tsi(df['close'])
 
-        # Calculate Strength
-        df['strength'] = df['tsi'] - df['signal_line']
+        # Calculate normalized [0, 1] signal_strength (preserving 'strength' alias) (#30)
+        df['signal_strength'] = normalize_signal_strength(df['tsi'] - df['signal_line'])
+        df['strength'] = df['signal_strength']
 
         # Generate Raw Crossover Signals
         df['signal'] = 0 # Default to no signal
@@ -271,9 +279,8 @@ class TSIStrategy(BaseStrategy):
             df.loc[df['signal'] == -1, 'signal'] = 0 # Override sell signals to hold/exit
 
         # Select and return columns required by RiskManager + indicators
-        # OHLC + signal are minimum for RM. Indicators are for context.
         required_cols = ['open', 'high', 'low', 'close', 'signal',
-                         'tsi', 'signal_line', 'strength']
+                         'tsi', 'signal_line', 'signal_strength', 'strength']
 
         # Drop rows with NaNs produced during indicator calculation warmup
         df.dropna(subset=['tsi', 'signal_line'], inplace=True) # Drop rows where TSI/signal couldn't be calculated

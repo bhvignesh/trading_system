@@ -7,7 +7,11 @@ from typing import Dict, Optional, Union, List
 
 from src.data import DataRetrievalError, PriceRepository
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 
 class WilliamsRStrategy(BaseStrategy):
@@ -142,18 +146,24 @@ class WilliamsRStrategy(BaseStrategy):
         if self.long_only:
             processed_data['signal'] = processed_data['signal'].clip(lower=0)
 
-        # Calculate signal strength (only for active signals)
+        # Normalize Williams %R excursion onto [0, 1] (fixes 0..25 raw scale #30)
         processed_data['signal_strength'] = 0.0
-        
         buy_signal_mask = processed_data['signal'] == 1
         if buy_signal_mask.any():
-            processed_data.loc[buy_signal_mask, 'signal_strength'] = \
-                np.abs(processed_data.loc[buy_signal_mask, 'wr'] - oversold)
-        
+            denom_buy = max(1.0, abs(-100.0 - float(oversold)))
+            processed_data.loc[buy_signal_mask, 'signal_strength'] = (
+                np.abs(processed_data.loc[buy_signal_mask, 'wr'] - oversold) / denom_buy
+            ).clip(0.0, 1.0)
+
         sell_signal_mask = processed_data['signal'] == -1
         if sell_signal_mask.any():
-            processed_data.loc[sell_signal_mask, 'signal_strength'] = \
-                np.abs(processed_data.loc[sell_signal_mask, 'wr'] - overbought)
+            denom_sell = max(1.0, abs(0.0 - float(overbought)))
+            processed_data.loc[sell_signal_mask, 'signal_strength'] = (
+                np.abs(processed_data.loc[sell_signal_mask, 'wr'] - overbought) / denom_sell
+            ).clip(0.0, 1.0)
+        processed_data['signal_strength'] = normalize_signal_strength(
+            processed_data['signal_strength'], already_unit_scaled=True
+        )
         
         processed_data = processed_data.drop(columns=['prev_wr']) # Clean up temporary column
         
@@ -223,15 +233,13 @@ class WilliamsRStrategy(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(columns=empty_df_cols, index=empty_index)
 
-        # Single uniform path for 1 ticker or N tickers — always MultiIndex(['ticker', 'date'])
-        required_lookback_for_calc = wr_period + 1
-        effective_lookback = required_lookback_for_calc if latest_only else data_lookback
-
-        df_all = self.price_repo.get_historical_prices(
-            tickers=tickers_list,
-            lookback=effective_lookback if not (start_date or end_date) else None,
-            from_date=start_date,
-            to_date=end_date,
+        df_all = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=wr_period + 5,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=data_lookback,
+            latest_only=latest_only,
         )
 
         if df_all.empty:
@@ -260,7 +268,6 @@ class WilliamsRStrategy(BaseStrategy):
         df_processed = pd.concat(df_processed_parts, keys=processed_keys, names=['ticker', 'date']).sort_index()
         df_risk = risk_manager.apply(df_processed, initial_position).sort_index()
 
-        if latest_only and not df_risk.empty:
-            df_risk = df_risk.groupby(level='ticker', group_keys=False).tail(1)
-
-        return df_risk
+        return self._slice_to_requested_dates(
+            df_risk, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )

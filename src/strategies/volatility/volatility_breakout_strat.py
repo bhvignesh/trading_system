@@ -4,7 +4,11 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -141,14 +145,19 @@ class VolatilityBreakout(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(index=empty_index)
 
-        price_data = self.price_repo.get_historical_prices(
-            tickers_list, lookback=252, from_date=start_date, to_date=end_date
+        lb = int(self.params['lookback_period'])
+        min_required = max(lb, int(self.params['atr_period']) if self.params['use_atr'] else lb) + 10
+
+        price_data = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=min_required,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=252,
+            latest_only=latest_only,
         )
         if price_data.empty:
             return pd.DataFrame(index=empty_index)
-
-        lb = int(self.params['lookback_period'])
-        min_required = lb + 10
 
         # Filter out individually short tickers (e.g., recent IPOs) instead of aborting the whole batch.
         if "ticker" in price_data.index.names:
@@ -210,23 +219,22 @@ class VolatilityBreakout(BaseStrategy):
         result.loc[result['close'] > result['upper_band'], 'signal'] = 1
         result.loc[result['close'] < result['lower_band'], 'signal'] = -1
 
-        # Compute the signal strength (normalized breakout magnitude).
-        result['signal_strength'] = 0.0
-        result.loc[result['signal'] == 1, 'signal_strength'] = (
-            (result['close'] - result['upper_band']) / (result['volatility'] + eps)
-        )
-        result.loc[result['signal'] == -1, 'signal_strength'] = (
-            (result['close'] - result['lower_band']) / (result['volatility'] + eps)
-        )
-
-        # Apply long-only constraint if specified.
+        # Apply long-only constraint before normalizing strength onto [0, 1] (#30)
         if self.params['long_only']:
             result.loc[result['signal'] == -1, 'signal'] = 0
+
+        raw_str = pd.Series(0.0, index=result.index, dtype=float)
+        raw_str.loc[result['signal'] == 1] = (
+            (result['close'] - result['upper_band']) / (result['volatility'] + eps)
+        ).loc[result['signal'] == 1].abs()
+        raw_str.loc[result['signal'] == -1] = (
+            (result['lower_band'] - result['close']) / (result['volatility'] + eps)
+        ).loc[result['signal'] == -1].abs()
+        result['signal_strength'] = normalize_signal_strength(raw_str)
 
         # Remove observations with NaN values due to the rolling calculations.
         result = result.dropna()
 
-        # Integrate risk management (stop-loss, take-profit, slippage, transaction cost) using RiskManager.
         risk_manager = self.build_risk_manager(
             stop_loss_pct=self.params.get('stop_loss_pct', 0.05),
             take_profit_pct=self.params.get('take_profit_pct', 0.10),
@@ -236,14 +244,9 @@ class VolatilityBreakout(BaseStrategy):
         )
         result = risk_manager.apply(result, initial_position=initial_position)
 
-        # For forecasting, if latest_only is True, return only the most recent row per ticker.
-        if latest_only:
-            if "ticker" in result.index.names:
-                result = result.groupby(level='ticker').tail(1)
-            else:
-                result = result.tail(1)
-
-        return result
+        return self._slice_to_requested_dates(
+            result, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
 
     def _calculate_atr(self, price_data: pd.DataFrame, period: int = 14) -> pd.Series:
         """

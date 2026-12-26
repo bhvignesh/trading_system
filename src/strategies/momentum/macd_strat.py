@@ -7,7 +7,11 @@ from typing import Dict, Optional, Union, List
 
 # Assuming BaseStrategy and DatabaseConfig are correctly imported
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig # Assuming this exists
 
 # Assuming RiskManager is correctly imported from its location
@@ -201,8 +205,8 @@ class MACDStrategy(BaseStrategy):
         if not self.long_only:
             df.loc[cross_down, 'signal'] = -1
 
-        # Calculate signal strength
-        df['signal_strength'] = df['histogram'].abs()
+        # Scale-invariant [0, 1] signal strength (fixes rupee-scaled MACD histogram #30)
+        df['signal_strength'] = normalize_signal_strength(df['histogram'].abs())
 
         # Select and return required columns for the next stage (Risk Manager)
         # plus the calculated indicators and strength
@@ -254,12 +258,14 @@ class MACDStrategy(BaseStrategy):
         processed_keys = []
         try:
             lookback_buffer = max(self.slow_period * 3, 60) + self.smooth_period + 30
-            if latest_only:
-                self.logger.debug(f"Latest only mode: Using lookback={lookback_buffer} bars.")
-                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_buffer)
-            else:
-                self.logger.debug(f"Fetching data for {tickers_list} from {start_date} to {end_date} with lookback buffer.")
-                data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date, lookback=lookback_buffer)
+            data = self._fetch_prices_with_warmup(
+                tickers_list,
+                warmup_bars=lookback_buffer,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=max(252, lookback_buffer),
+                latest_only=latest_only,
+            )
 
             if data.empty:
                 self.logger.warning(f"No historical data retrieved for ticker(s): {tickers_list}.")
@@ -274,13 +280,16 @@ class MACDStrategy(BaseStrategy):
                 rm_initial_pos = initial_position.get(ticker_name, 0) if isinstance(initial_position, dict) else initial_position
                 processed_df = self._process_dataframe(group_data_dt_idx, rm_initial_pos, ticker_name)
                 if processed_df is not None and not processed_df.empty:
-                    all_signals.append(processed_df.iloc[[-1]].copy() if latest_only else processed_df)
+                    all_signals.append(processed_df)
                     processed_keys.append(ticker_name)
 
             if not all_signals:
                 return pd.DataFrame(index=empty_index)
 
-            return pd.concat(all_signals, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            combined = pd.concat(all_signals, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            return self._slice_to_requested_dates(
+                combined, start_date=start_date, end_date=end_date, latest_only=latest_only
+            )
 
         except DataRetrievalError as e:
             self.logger.error(f"Data retrieval failed during signal generation: {e}")
@@ -358,7 +367,7 @@ class MACDStrategy(BaseStrategy):
         expected_final_cols = [
             'open', 'high', 'low', 'close', 'volume', 'macd', 'signal_line',
             'histogram', 'signal', 'signal_strength', 'position', 'daily_return',
-            'strategy_return', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action'
+            'strategy_return', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action', 'mtm_return',
         ]
         missing_final = [col for col in expected_final_cols if col not in final_df.columns]
         if missing_final:

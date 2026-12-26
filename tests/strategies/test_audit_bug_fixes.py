@@ -149,7 +149,7 @@ def test_all_tier1_strategies_declare_signal_semantics_and_forward_atr_params():
     from src.pipelines.optimize import FAST_STRATEGY_REGISTRY
     from src.strategies.momentum.sma_crossover_strat import SMAStrategy
 
-    state_expected = {"aroon", "choppiness_index"}
+    state_expected = {"aroon", "choppiness_index", "donchian_channel"}
     for name, spec in FAST_STRATEGY_REGISTRY.items():
         cls, _ = spec.load()
         assert cls.SIGNAL_SEMANTICS in {"impulse", "state"}

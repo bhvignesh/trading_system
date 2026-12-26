@@ -5,7 +5,11 @@ import pandas as pd
 from typing import Dict, Optional, Union, List
 
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -68,11 +72,16 @@ class VolumeBreakoutStrategy(BaseStrategy):
         vol_avg = int(params['volume_avg_period'])
         atr_period = int(params['atr_period']) if params['use_atr_filter'] else 0
 
-        extra_buffer = 50
-        lookback_length = max(lookback, vol_avg, atr_period) + extra_buffer
+        warmup_bars = max(lookback, vol_avg, atr_period) + 10
+        lookback_length = warmup_bars + 40
 
-        price_data = self.price_repo.get_historical_prices(
-            tickers_list, lookback=lookback_length, from_date=start_date, to_date=end_date
+        price_data = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=warmup_bars,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=max(252, lookback_length),
+            latest_only=latest_only,
         )
         if price_data.empty:
             self.logger.warning(
@@ -128,12 +137,11 @@ class VolumeBreakoutStrategy(BaseStrategy):
             result.loc[sell_conditions, 'signal'] = -1
 
         if params['use_atr_filter']:
-            result['signal_strength'] = result['price_change'].abs().div(
-                result['price_volatility'] + 1e-9
-            )
+            raw_str = result['price_change'].abs().div(result['price_volatility'] + 1e-9)
         else:
-            result['signal_strength'] = result['price_change'].abs()
-        result['signal_strength'] = result['signal_strength'].replace([np.inf, -np.inf], 0.0).fillna(0.0)
+            raw_str = result['price_change'].abs()
+        raw_str = raw_str.where(result['signal'] != 0, 0.0).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+        result['signal_strength'] = normalize_signal_strength(raw_str)
 
         essential_cols = ['resistance', 'support', 'avg_volume', 'price_change', 'close']
         if params['use_atr_filter']:
@@ -144,10 +152,7 @@ class VolumeBreakoutStrategy(BaseStrategy):
             self.logger.warning(
                 f"DataFrame became empty after dropping NaNs for ticker(s) {ticker}. No signals to process."
             )
-            return pd.DataFrame()
-
-        if latest_only:
-            result = result.groupby(level=0).tail(1)
+            return pd.DataFrame(index=empty_index)
 
         rm_input = self._prepare_risk_manager_input(result)
         risk_manager = self.build_risk_manager(
@@ -169,15 +174,16 @@ class VolumeBreakoutStrategy(BaseStrategy):
         processed_multi = self._merge_risk_manager_output(processed, result.index)
 
         final_df = result.copy()
-        cols_from_rm = ['position', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action']
+        cols_from_rm = ['position', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action', 'mtm_return']
         for col in cols_from_rm:
             if col in processed_multi.columns:
                 final_df[col] = processed_multi[col]
             else:
                 final_df[col] = np.nan
-                self.logger.warning(f"Column {col} missing from RiskManager output.")
 
-        return final_df.sort_index()
+        return self._slice_to_requested_dates(
+            final_df.sort_index(), start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
 
     def _compute_indicators(
         self,

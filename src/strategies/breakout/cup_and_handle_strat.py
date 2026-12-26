@@ -7,7 +7,11 @@ from typing import Dict, Optional, List, Tuple, Union, Any
 import logging
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -280,6 +284,7 @@ class CupAndHandleStrategy(BaseStrategy):
         
         # Apply breakout detection
         self._detect_breakouts_vectorized(result, patterns)
+        result['signal_strength'] = normalize_signal_strength(result['signal_strength'])
 
         # Return cleaned result
         final_columns = ['open', 'high', 'low', 'close', 'volume', 'signal', 
@@ -459,6 +464,10 @@ class CupAndHandleStrategy(BaseStrategy):
         
         min_handle_dur = int(self.params['min_handle_duration'])
         max_handle_dur = int(self.params['max_handle_duration'])
+        extrema_order = int(self.params['extrema_order'])
+        # Causal confirmation: argrelextrema(order=extrema_order) needs extrema_order
+        # bars after right_idx to confirm right_idx as a local peak (prevents lookahead #22).
+        min_causal_offset = max(min_handle_dur, extrema_order)
         breakout_threshold = self.params['breakout_threshold']
         volume_confirm = self.params['volume_confirm']
 
@@ -482,13 +491,13 @@ class CupAndHandleStrategy(BaseStrategy):
         
         for left_idx, right_idx, resistance, depth, bottom_idx in patterns:
             handle_start = right_idx
-            if handle_start + min_handle_dur >= len_data:
+            if handle_start + min_causal_offset >= len_data:
                 continue
 
-            max_search_end = min(len_data, handle_start + max_handle_dur)
+            max_search_end = min(len_data, handle_start + max(max_handle_dur, min_causal_offset + 1))
             pattern_key = (left_idx, right_idx)
             
-            for current_idx in range(handle_start + min_handle_dur, max_search_end):
+            for current_idx in range(handle_start + min_causal_offset, max_search_end):
                 cooldown_until = breakout_cooldown.get(pattern_key)
                 if cooldown_until is not None and current_idx <= cooldown_until:
                     continue

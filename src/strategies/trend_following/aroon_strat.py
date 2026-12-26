@@ -8,7 +8,11 @@ from numba import njit
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 
 
@@ -165,7 +169,7 @@ class AroonStrategy(BaseStrategy):
 
         aroon_osc = aroon_up - aroon_down
         osc_std = aroon_osc.rolling(window=lookback, min_periods=lookback).std()
-        signal_strength = (aroon_osc.abs() / (osc_std + 1e-6)).fillna(0)
+        signal_strength = normalize_signal_strength((aroon_osc.abs() / (osc_std + 1e-6)).fillna(0))
 
         signal_smoothing = int(self.params.get('signal_smoothing', 1))
 
@@ -173,7 +177,7 @@ class AroonStrategy(BaseStrategy):
             aroon_up = aroon_up.rolling(window=signal_smoothing).mean()
             aroon_down = aroon_down.rolling(window=signal_smoothing).mean()
             aroon_osc = aroon_osc.rolling(window=signal_smoothing).mean()
-            signal_strength = signal_strength.rolling(window=signal_smoothing).mean()
+            signal_strength = signal_strength.rolling(window=signal_smoothing).mean().clip(0.0, 1.0).fillna(0.0)
 
         return pd.DataFrame({
             'aroon_up': aroon_up,
@@ -197,6 +201,9 @@ class AroonStrategy(BaseStrategy):
         Returns:
             pd.Series: Integer signals (1 for long, -1 for short, 0 for flat).
         """
+        # Use explicit exit sentinel (-99) in long_only mode so bearish exits are never
+        # erased by replace(0, np.nan).ffill()!
+        _EXIT_SENTINEL = -99
         raw_signals = np.zeros(len(df), dtype=int)
         long_cond = (df['aroon_up'] >= self.aroon_up_threshold) & (df['aroon_down'] <= self.aroon_down_threshold)
         short_cond = (df['aroon_up'] <= self.aroon_down_threshold) & (df['aroon_down'] >= self.aroon_up_threshold)
@@ -204,8 +211,14 @@ class AroonStrategy(BaseStrategy):
         if not self.long_only:
             raw_signals = np.where(short_cond, -1, raw_signals)
         else:
-            raw_signals = np.where(short_cond, 0, raw_signals)
-        signals = pd.Series(raw_signals, index=df.index).replace(0, np.nan).ffill().fillna(0)
+            raw_signals = np.where(short_cond, _EXIT_SENTINEL, raw_signals)
+        signals = (
+            pd.Series(raw_signals, index=df.index)
+            .replace(0, np.nan)
+            .ffill()
+            .fillna(0)
+            .replace(_EXIT_SENTINEL, 0)
+        )
         return signals.astype(int)
 
     def _process_single_ticker(self, df: pd.DataFrame, initial_position: int, latest_only: bool) -> pd.DataFrame:
@@ -270,17 +283,24 @@ class AroonStrategy(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(index=empty_index)
 
-        if latest_only:
-            df = self.price_repo.get_historical_prices(tickers_list, lookback=self.lookback)
-        else:
-            df = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
+        df = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=self.lookback * 2 + 5,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=max(252, self.lookback * 2 + 40),
+            latest_only=latest_only,
+        )
         if df.empty:
             return pd.DataFrame(index=empty_index)
 
         def process_group(group: pd.DataFrame) -> pd.DataFrame:
-            return self._process_single_ticker(group, initial_position, latest_only)
+            return self._process_single_ticker(group, initial_position, False)
 
-        return df.groupby(level='ticker', group_keys=False).apply(process_group).sort_index()
+        result = df.groupby(level='ticker', group_keys=False).apply(process_group).sort_index()
+        return self._slice_to_requested_dates(
+            result, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
 
     def _validate_data(self, df: pd.DataFrame, min_records: int = 1) -> bool:
         """

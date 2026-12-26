@@ -6,7 +6,11 @@ from typing import Dict, Optional, Union, List
 import logging
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
 
@@ -148,7 +152,10 @@ class DisparityIndexStrategy(BaseStrategy):
         signals_df = self._create_signals_df(prices_df, di, signals, signal_strength)
         
         # Apply risk management to compute final trading positions, returns, and exit types
-        return self._apply_risk_management(signals_df, initial_position, latest_only)
+        managed = self._apply_risk_management(signals_df, initial_position, False)
+        return self._slice_to_requested_dates(
+            managed, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
 
     def _get_price_data(self, 
                         ticker: Union[str, List[str]], 
@@ -179,10 +186,14 @@ class DisparityIndexStrategy(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=["ticker", "date"]))
 
-        if latest_only:
-            prices_df = self.price_repo.get_historical_prices(tickers_list, lookback=required_lookback)
-        else:
-            prices_df = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
+        prices_df = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=required_lookback + 5,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=max(252, required_lookback + 40),
+            latest_only=latest_only,
+        )
         
         if not self._validate_data(prices_df, min_records=required_lookback):
             raise DataRetrievalError(f"Insufficient data for {tickers_list}")
@@ -228,11 +239,17 @@ class DisparityIndexStrategy(BaseStrategy):
             # -1 for a sell (when DI turns negative following consecutive positives), 0 otherwise.
             signals_local = np.where(negative_mask & (di_local > 0), 1,
                                      np.where(positive_mask & (di_local < 0), -1, 0))
-            # Signal strength: equals DI for buy and -DI for sell.
-            signal_strength_local = np.where(signals_local == 1, di_local, 
-                                             np.where(signals_local == -1, -di_local, 0.0))
             if self.long_only:
                 signals_local[signals_local == -1] = 0
+            # Non-negative [0, 1] normalized signal strength (#30)
+            raw_str = np.where(
+                signals_local == 1,
+                np.maximum(0.0, di_local),
+                np.where(signals_local == -1, np.maximum(0.0, -di_local), 0.0),
+            )
+            signal_strength_local = normalize_signal_strength(
+                pd.Series(raw_str, index=series.index)
+            )
             return pd.DataFrame({'di': di_local,
                                  'signal': signals_local,
                                  'signal_strength': signal_strength_local}, index=series.index)

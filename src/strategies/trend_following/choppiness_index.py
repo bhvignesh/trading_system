@@ -8,7 +8,11 @@ import numba  # Added for optimization
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 
 
@@ -132,17 +136,14 @@ class ChoppinessIndexStrategy(BaseStrategy):
         if not tickers_list:
             return self._format_output(pd.DataFrame(), latest_only=False)
 
-        if latest_only:
-            raw_prices = self.price_repo.get_historical_prices(
-                tickers=tickers_list,
-                lookback=data_retrieval_lookback,
-            )
-        else:
-            raw_prices = self.price_repo.get_historical_prices(
-                tickers=tickers_list,
-                from_date=start_date,
-                to_date=end_date,
-            )
+        raw_prices = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=data_retrieval_lookback,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=max(252, data_retrieval_lookback * 2),
+            latest_only=latest_only,
+        )
 
         if raw_prices.empty:
             self.logger.error("No data retrieved for the given ticker(s).")
@@ -180,6 +181,9 @@ class ChoppinessIndexStrategy(BaseStrategy):
 
         # Apply risk management. RiskManager handles multi-ticker DataFrames internally.
         results = self.risk_manager.apply(signals_df, initial_position)
+        results = self._slice_to_requested_dates(
+            results, start_date=start_date, end_date=end_date, latest_only=False
+        )
 
         return self._format_output(results, latest_only)
 
@@ -361,77 +365,56 @@ class ChoppinessIndexStrategy(BaseStrategy):
         strength_values = (abs(df.loc[strength_calc_mask, 'histogram']) / safe_close) * \
                           (1 - (df.loc[strength_calc_mask, 'ci'] / 38.2))
         
-        # Assign calculated strength, filling any NaNs (e.g. from division by zero) with 0
+        # Assign calculated strength normalized onto [0, 1]
         df.loc[strength_calc_mask, 'strength'] = strength_values.fillna(0.0)
+        df['signal_strength'] = normalize_signal_strength(df['strength'])
 
-
-        # Generate raw signals (1 for bullish, -1 for bearish, 0 for neutral/exit)
+        # Generate raw signals (1 for bullish, -1 for bearish, -99 explicit exit sentinel in long_only)
+        # Sentinel prevents replace(0, np.nan).ffill() from erasing bearish exits (#23).
+        _EXIT_SENTINEL = -99
         df['raw_signal'] = 0
         df.loc[bullish_condition, 'raw_signal'] = 1
         if self.long_only:
-            # In long-only mode, bearish conditions trigger an exit (signal 0)
-            # but the actual exit logic is handled by raw_signal becoming 0
-            # and RiskManager potentially exiting based on this.
-            # If a bearish condition is met, it effectively means "close long position",
-            # which is represented by raw_signal 0 if already long.
-            # What if we are flat and bearish happens? raw_signal remains 0. Correct.
-            # What if we are long (signal=1) and bearish happens? raw_signal should become 0 to exit.
-            df.loc[bearish_condition & (df['raw_signal'].shift(1).fillna(0) == 1), 'raw_signal'] = 0
-            # Note: The original logic was simpler: df.loc[bearish, 'raw_signal'] = 0.
-            # This implies bearish signals immediately mean "go flat" or "stay flat".
-            # The ffill logic then carries forward the last non-zero signal.
-            # Let's stick to the original clearer intent for long_only:
-            df.loc[bearish_condition, 'raw_signal'] = 0 # Effectively, "don't go short" or "exit long if this is a reversal"
+            df.loc[bearish_condition, 'raw_signal'] = _EXIT_SENTINEL
         else:
             df.loc[bearish_condition, 'raw_signal'] = -1
 
-        # Forward-fill signals to maintain positions until a change.
-        # This must be done per-ticker if df is multi-indexed.
         if 'ticker' in df.index.names:
             temp_signal = df['raw_signal'].replace(0, np.nan)
             temp_signal = temp_signal.groupby(level='ticker').ffill()
-            df['signal'] = temp_signal.fillna(0).astype(int)
-        else: # Single ticker
-            df['signal'] = df['raw_signal'].replace(0, np.nan).ffill().fillna(0).astype(int)
-        
-        return df[['close', 'high', 'low', 'signal', 'strength']]
+            filled = temp_signal.fillna(0).astype(int)
+        else:
+            filled = df['raw_signal'].replace(0, np.nan).ffill().fillna(0).astype(int)
+
+        df['signal'] = filled.replace(_EXIT_SENTINEL, 0).astype(int)
+        df.loc[df['signal'] == 0, 'signal_strength'] = 0.0
+
+        return df[['open', 'close', 'high', 'low', 'signal', 'signal_strength', 'strength']]
 
 
     def _format_output(self, df: pd.DataFrame, latest_only: bool) -> pd.DataFrame:
         """
         Formats the output DataFrame to include essential columns and handles
         the `latest_only` flag for forecasting.
-
-        Args:
-            df (pd.DataFrame): DataFrame with processed signals and risk metrics.
-            latest_only (bool): If True, returns only the last observation per ticker.
-
-        Returns:
-            pd.DataFrame: Formatted DataFrame with columns: 'close', 'high', 'low',
-                          'signal', 'position', 'return', 'cumulative_return', 'exit_type'.
         """
-        # Handle empty DataFrame case (e.g., if no signals generated after indicator calculation)
+        required_cols = [
+            'close', 'high', 'low', 'signal', 'signal_strength',
+            'position', 'return', 'cumulative_return', 'exit_type', 'mtm_return',
+        ]
         if df.empty:
-            # Define expected columns for an empty output DataFrame
-            empty_cols = ['close', 'high', 'low', 'signal', 'position', 
-                          'return', 'cumulative_return', 'exit_type']
-            return pd.DataFrame(columns=empty_cols)
+            return pd.DataFrame(columns=required_cols)
 
-        # Ensure all required columns are present, adding NaNs if not (e.g. from RiskManager if no trades)
-        required_cols = ['close', 'high', 'low', 'signal', 'position',
-                         'return', 'cumulative_return', 'exit_type']
         for col in required_cols:
             if col not in df.columns:
-                df[col] = np.nan # Add missing columns with NaNs
-        
-        # Fill NaNs for specific columns that should be 0 if no activity
+                df[col] = np.nan
+
+        df['signal_strength'] = df['signal_strength'].fillna(0.0)
         df['position'] = df['position'].fillna(0).astype(int)
         df['return'] = df['return'].fillna(0.0)
-        df['cumulative_return'] = df['cumulative_return'].ffill().fillna(0.0) # ffill then 0 for initial NaNs
+        df['mtm_return'] = df['mtm_return'].fillna(0.0)
+        df['cumulative_return'] = df['cumulative_return'].ffill().fillna(0.0)
         df['exit_type'] = df['exit_type'].fillna('none')
 
-
-        # Select and reorder columns
         df = df[required_cols]
 
         if latest_only:

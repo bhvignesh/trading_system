@@ -162,8 +162,14 @@ def _load_ticker_metadata(db_engine, tickers: List[str]) -> Tuple[Dict[str, str]
     return tiers, sectors
 
 
-def _extract_latest_rows(raw_df: pd.DataFrame, strategy_name: str) -> pd.DataFrame:
-    """Extract the most recent signal row per ticker into a standardized flat DataFrame."""
+def _extract_latest_rows(
+    raw_df: pd.DataFrame,
+    strategy_name: str,
+    *,
+    max_signal_age_days: Optional[int] = 7,
+    reference_date: Optional[pd.Timestamp] = None,
+) -> pd.DataFrame:
+    """Extract the most recent signal row per ticker, rejecting stale/delisted signals (#22)."""
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
 
@@ -174,8 +180,31 @@ def _extract_latest_rows(raw_df: pd.DataFrame, strategy_name: str) -> pd.DataFra
     df["date"] = pd.to_datetime(df["date"])
     latest = df.sort_values(["ticker", "date"]).groupby("ticker", as_index=False).tail(1)
 
+    # Freshness gate: drop weeks-old stale or delisted ticker signals before allocation
+    if max_signal_age_days is not None and max_signal_age_days >= 0 and not latest.empty:
+        ref_dt = (
+            pd.Timestamp(reference_date)
+            if reference_date is not None
+            else pd.Timestamp(latest["date"].max())
+        )
+        cutoff = ref_dt - pd.Timedelta(days=int(max_signal_age_days))
+        stale_mask = latest["date"] < cutoff
+        if stale_mask.any():
+            n_stale = int(stale_mask.sum())
+            oldest = latest.loc[stale_mask, "date"].min()
+            logger.warning(
+                f"Dropping {n_stale} stale signal row(s) for {strategy_name} "
+                f"(older than {cutoff.date()}, oldest={pd.Timestamp(oldest).date()})"
+            )
+            latest = latest.loc[~stale_mask].copy()
+        if latest.empty:
+            return pd.DataFrame()
+
     if "signal_strength" not in latest.columns:
-        latest["signal_strength"] = latest["signal"].abs().astype(float)
+        if "strength" in latest.columns:
+            latest["signal_strength"] = pd.to_numeric(latest["strength"], errors="coerce").abs().clip(0.0, 1.0).fillna(0.0)
+        else:
+            latest["signal_strength"] = latest["signal"].abs().astype(float)
     if "position" not in latest.columns:
         latest["position"] = latest["signal"]
 
@@ -240,20 +269,24 @@ def generate_daily_signals(
     include_factors: bool = False,
     factor_names: Optional[List[str]] = None,
     factor_weight: float = 3.0,
+    max_signal_age_days: int = 7,
+    engine: Optional[Any] = None,
+    cache: Optional[TTLCache] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, float], Dict[str, str], Dict[str, float]]:
     """Run strategies with resolved optimal params and persist latest signals to SQLite.
 
     Returns:
         (signals_df, strategy_quality_weights, sectors_map, closes_map)
     """
-    engine = create_db_engine(db_config)
+    owns_engine = engine is None
+    db_engine = engine if engine is not None else create_db_engine(db_config)
     try:
-        cache = TTLCache(ttl_seconds=3600)
-        executor = QueryExecutor(engine)
-        price_repo = PriceRepository(executor, cache=cache)
-        fundamentals_repo = FundamentalsRepository(executor, cache=cache)
+        shared_cache = cache if cache is not None else TTLCache(ttl_seconds=3600)
+        executor = QueryExecutor(db_engine)
+        price_repo = PriceRepository(executor, cache=shared_cache)
+        fundamentals_repo = FundamentalsRepository(executor, cache=shared_cache)
         signal_repo = SignalRepository(executor)
-        params_repo = StrategyParamsRepository(engine)
+        params_repo = StrategyParamsRepository(db_engine)
 
         liquid_tickers = filter_liquid_tickers(
             price_repo, tickers, min_median_turnover=min_median_turnover
@@ -261,10 +294,22 @@ def generate_daily_signals(
         if not liquid_tickers:
             return pd.DataFrame(), {}, {}, {}
 
-        tiers_map, sectors_map = _load_ticker_metadata(engine, liquid_tickers)
+        tiers_map, sectors_map = _load_ticker_metadata(db_engine, liquid_tickers)
         now = datetime.now()
         from_date = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
         to_date = now.strftime("%Y-%m-%d")
+
+        # Determine the freshest market date available across liquid tickers for staleness gating
+        latest_market_date: Optional[pd.Timestamp] = None
+        try:
+            with db_engine.connect() as conn:
+                max_dt_raw = conn.execute(
+                    text("SELECT MAX(date) FROM daily_prices WHERE data_source = 'yfinance'")
+                ).scalar()
+                if max_dt_raw is not None:
+                    latest_market_date = pd.to_datetime(max_dt_raw)
+        except Exception:
+            latest_market_date = None
 
         # Pull validated quality weights per strategy from strategy_params (fallback 1.0)
         active_params_df = params_repo.list_active_params()
@@ -325,7 +370,12 @@ def generate_daily_signals(
                         end_date=to_date,
                         latest_only=False,
                     )
-                    latest = _extract_latest_rows(raw, s_name)
+                    latest = _extract_latest_rows(
+                        raw,
+                        s_name,
+                        max_signal_age_days=max_signal_age_days,
+                        reference_date=latest_market_date,
+                    )
                     if not latest.empty:
                         latest["strategy_weight"] = (
                             latest["ticker"].map(ticker_val_weights).fillna(0.0)
@@ -369,7 +419,7 @@ def generate_daily_signals(
                 close_wide = pivoted.get("close", pd.DataFrame())
                 if "fundamental_quality_value" in selected_factors and not close_wide.empty:
                     qv = f_engine.compute_fundamental_quality_value(
-                        engine, close_wide, tiers=tiers_map
+                        db_engine, close_wide, tiers=tiers_map, sectors=sectors_map
                     )
                     if not qv.empty and qv.notna().any().any():
                         panels["fundamental_quality_value"] = qv
@@ -398,7 +448,8 @@ def generate_daily_signals(
         combined = pd.concat(all_frames, ignore_index=True) if all_frames else pd.DataFrame()
         return combined, strategy_weights, sectors_map, closes_map
     finally:
-        engine.dispose()
+        if owns_engine:
+            db_engine.dispose()
 
 
 def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -457,6 +508,12 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-position-weight", type=float, default=0.10)
     parser.add_argument("--max-sector-weight", type=float, default=0.25)
     parser.add_argument("--min-conviction", type=float, default=0.15)
+    parser.add_argument(
+        "--max-signal-age-days",
+        type=int,
+        default=7,
+        help="Drop ticker signals older than this many calendar days before allocation (default: 7).",
+    )
     parser.add_argument("--output-csv", type=Path, default=None)
     return parser.parse_args(argv)
 
@@ -466,11 +523,15 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
     args = _parse_args(argv)
     db_config = DatabaseConfig.default()
 
+    # Share a single DB engine and TTLCache across update, signals, and allocation (#36)
     engine = create_db_engine(db_config)
+    shared_cache = TTLCache(ttl_seconds=3600)
     try:
         scope_type = "market_cap" if args.market_cap_tier else "global"
         scope_value = args.market_cap_tier or "*"
-        tickers = resolve_scope_tickers(engine, scope_type, scope_value, max_tickers=args.max_tickers)
+        tickers = resolve_scope_tickers(
+            engine, scope_type, scope_value, max_tickers=args.max_tickers
+        )
 
         if args.factors_only:
             strategy_names: List[str] = []
@@ -478,10 +539,15 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
         elif args.all_active:
             params_repo = StrategyParamsRepository(engine)
             active_df = params_repo.list_active_params()
-            strategy_names = [
-                s for s in active_df["strategy_name"].unique().tolist()
-                if s in FAST_STRATEGY_REGISTRY
-            ] if not active_df.empty else []
+            strategy_names = (
+                [
+                    s
+                    for s in active_df["strategy_name"].unique().tolist()
+                    if s in FAST_STRATEGY_REGISTRY
+                ]
+                if not active_df.empty
+                else []
+            )
             use_factors = not args.no_factors
         else:
             strategy_names = args.strategies
@@ -489,32 +555,39 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
 
         if args.update_prices and tickers:
             pc = PriceCollector(engine)
-            pc.fetch_and_save_batch(tickers)
-    finally:
-        engine.dispose()
+            succeeded, update_errors = pc.fetch_and_save_batch(tickers)
+            logger.info(
+                f"Price update finished: {len(succeeded)}/{len(tickers)} succeeded, "
+                f"{len(update_errors)} failed"
+            )
+            if update_errors:
+                sample_errs = list(update_errors.items())[:5]
+                logger.warning(f"Price update errors (first 5): {sample_errs}")
+            shared_cache.clear()
 
-    if (not strategy_names and not use_factors) or not tickers:
-        logger.warning("No strategies/factors or tickers to run.")
-        return pd.DataFrame()
+        if (not strategy_names and not use_factors) or not tickers:
+            logger.warning("No strategies/factors or tickers to run.")
+            return pd.DataFrame()
 
-    signals_df, strat_weights, sectors_map, closes_map = generate_daily_signals(
-        db_config=db_config,
-        strategy_names=strategy_names,
-        tickers=tickers,
-        min_median_turnover=args.min_median_turnover,
-        persist_signals=True,
-        include_factors=use_factors,
-        factor_weight=args.factor_weight,
-    )
+        signals_df, strat_weights, sectors_map, closes_map = generate_daily_signals(
+            db_config=db_config,
+            strategy_names=strategy_names,
+            tickers=tickers,
+            min_median_turnover=args.min_median_turnover,
+            persist_signals=True,
+            include_factors=use_factors,
+            factor_weight=args.factor_weight,
+            max_signal_age_days=args.max_signal_age_days,
+            engine=engine,
+            cache=shared_cache,
+        )
 
-    if signals_df.empty:
-        logger.warning("No daily signals generated.")
-        return pd.DataFrame()
+        if signals_df.empty:
+            logger.warning("No daily signals generated.")
+            return pd.DataFrame()
 
-    if args.allocate:
-        engine = create_db_engine(db_config)
-        try:
-            price_repo = PriceRepository(QueryExecutor(engine))
+        if args.allocate:
+            price_repo = PriceRepository(QueryExecutor(engine), cache=shared_cache)
             vols_map, latest_closes = compute_trailing_volatility_and_close(price_repo, tickers)
             closes_map.update(latest_closes)
             regime_state = (
@@ -522,45 +595,45 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
                 if not args.no_regime_throttle
                 else {"regime": "DISABLED", "exposure_multiplier": 1.0}
             )
-        finally:
-            engine.dispose()
 
-        exp_mult = float(regime_state.get("exposure_multiplier", 1.0))
-        if not args.no_regime_throttle:
-            logger.info(
-                f"Market Regime ({regime_state.get('date')}): {regime_state['regime']} | "
-                f"Exposure Cap={exp_mult:.0%} | Breadth50={regime_state.get('breadth_50dma', float('nan')):.1%} | "
-                f"Breadth200={regime_state.get('breadth_200dma', float('nan')):.1%} | "
-                f"VolRatio={regime_state.get('vol_ratio', 1.0):.2f}x"
-            )
+            exp_mult = float(regime_state.get("exposure_multiplier", 1.0))
+            if not args.no_regime_throttle:
+                logger.info(
+                    f"Market Regime ({regime_state.get('date')}): {regime_state['regime']} | "
+                    f"Exposure Cap={exp_mult:.0%} | Breadth50={regime_state.get('breadth_50dma', float('nan')):.1%} | "
+                    f"Breadth200={regime_state.get('breadth_200dma', float('nan')):.1%} | "
+                    f"VolRatio={regime_state.get('vol_ratio', 1.0):.2f}x"
+                )
 
-        allocator = SignalStrengthAllocator(
-            AllocationConfig(
-                capital=args.capital,
-                max_positions=args.max_positions,
-                max_position_weight=args.max_position_weight,
-                max_sector_weight=args.max_sector_weight,
-                max_gross_exposure=exp_mult,
-                min_conviction=args.min_conviction,
+            allocator = SignalStrengthAllocator(
+                AllocationConfig(
+                    capital=args.capital,
+                    max_positions=args.max_positions,
+                    max_position_weight=args.max_position_weight,
+                    max_sector_weight=args.max_sector_weight,
+                    max_gross_exposure=exp_mult,
+                    min_conviction=args.min_conviction,
+                )
             )
-        )
-        output_df = allocator.allocate(
-            signals_df,
-            strategy_weights=None if "strategy_weight" in signals_df.columns else strat_weights,
-            volatilities=vols_map,
-            sectors=sectors_map,
-            close_prices=closes_map,
-        )
-        if not output_df.empty:
-            invested_pct = float(output_df["target_weight"].sum())
-            cash_val = args.capital * max(0.0, 1.0 - invested_pct)
-            logger.info(
-                f"Portfolio Summary: {len(output_df)} positions | "
-                f"Invested={invested_pct:.1%} (INR {args.capital * invested_pct:,.0f}) | "
-                f"Cash={1.0 - invested_pct:.1%} (INR {cash_val:,.0f})"
+            output_df = allocator.allocate(
+                signals_df,
+                strategy_weights=None if "strategy_weight" in signals_df.columns else strat_weights,
+                volatilities=vols_map,
+                sectors=sectors_map,
+                close_prices=closes_map,
             )
-    else:
-        output_df = signals_df.sort_values(["ticker", "strategy_name"]).reset_index(drop=True)
+            if not output_df.empty:
+                invested_pct = float(output_df["target_weight"].sum())
+                cash_val = args.capital * max(0.0, 1.0 - invested_pct)
+                logger.info(
+                    f"Portfolio Summary: {len(output_df)} positions | "
+                    f"Invested={invested_pct:.1%} (INR {args.capital * invested_pct:,.0f}) | "
+                    f"Cash={1.0 - invested_pct:.1%} (INR {cash_val:,.0f})"
+                )
+        else:
+            output_df = signals_df.sort_values(["ticker", "strategy_name"]).reset_index(drop=True)
+    finally:
+        engine.dispose()
 
     if args.output_csv and not output_df.empty:
         output_df.to_csv(args.output_csv, index=False)

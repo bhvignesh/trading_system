@@ -4,7 +4,11 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 import numba
@@ -134,15 +138,13 @@ class ParabolicSARStrategy(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(index=empty_index)
 
-        lookback = None
-        if not (start_date or end_date):
-            lookback = max(252, self.min_data_len + 50)
-
-        price_data = self.price_repo.get_historical_prices(
+        price_data = self._fetch_prices_with_warmup(
             tickers_list,
-            lookback=lookback,
-            from_date=start_date,
-            to_date=end_date,
+            warmup_bars=self.min_data_len + 10,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=max(252, self.min_data_len + 50),
+            latest_only=latest_only,
         )
         if price_data.empty:
             self.logger.warning("No price data retrieved for Parabolic SAR. Returning empty DataFrame.")
@@ -166,9 +168,9 @@ class ParabolicSARStrategy(BaseStrategy):
             return pd.DataFrame(index=empty_index)
 
         result_df = pd.concat(all_results_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
-        if latest_only:
-            result_df = result_df.groupby(level='ticker', group_keys=False).tail(1)
-        return result_df
+        return self._slice_to_requested_dates(
+            result_df, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
 
 
     def _process_single_ticker(self, df: pd.DataFrame, initial_position: int) -> pd.DataFrame:
@@ -240,12 +242,15 @@ class ParabolicSARStrategy(BaseStrategy):
         result['signal'] = result['signal'].fillna(0)
 
 
-        # 5. Compute Signal Strength
-        # Normalized by ATR. Add epsilon to ATR to prevent division by zero if ATR is momentarily zero.
-        # signal_strength can be NaN if ATR is NaN for initial periods.
-        signal_strength_val = np.abs(result['close'] - result['sar']) / (result['atr'] + 1e-9)
-        result['signal_strength'] = result['signal'] * signal_strength_val
-        result['signal_strength'] = result['signal_strength'].fillna(0.0) # Fill NaN strength with 0
+        # Non-negative [0, 1] normalized signal strength (#30)
+        signal_strength_val = np.where(
+            result['signal'] != 0,
+            np.abs(result['close'] - result['sar']) / (result['atr'] + 1e-9),
+            0.0,
+        )
+        result['signal_strength'] = normalize_signal_strength(
+            pd.Series(signal_strength_val, index=result.index)
+        )
 
         # 6. Apply Risk Management
         # RiskManager expects 'signal', 'open', 'high', 'low', 'close'

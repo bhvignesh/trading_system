@@ -7,7 +7,11 @@ from typing import Dict, Optional, Union, List, Tuple
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 
 # Initialize module logger
@@ -171,14 +175,15 @@ class RVIStrategy(BaseStrategy):
         required_periods = max(lookback + 3, signal_strength_window) + 3 + 5
 
         self.logger.info(f"Generating RVI signals for {tickers_list}...")
-        if latest_only:
-            prices_df = self.price_repo.get_historical_prices(
-                tickers_list, lookback=required_periods, data_source='yfinance'
-            )
-        else:
-            prices_df = self.price_repo.get_historical_prices(
-                tickers_list, from_date=start_date, to_date=end_date, data_source='yfinance'
-            )
+        prices_df = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=required_periods,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=max(252, required_periods),
+            latest_only=latest_only,
+            data_source='yfinance',
+        )
 
         if prices_df.empty:
             self.logger.warning("No historical data retrieved for the given tickers and date range.")
@@ -207,9 +212,9 @@ class RVIStrategy(BaseStrategy):
             return pd.DataFrame(index=empty_index)
 
         final_df = pd.concat(results_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
-        if latest_only:
-            return final_df.groupby(level='ticker', group_keys=False).tail(1)
-        return final_df
+        return self._slice_to_requested_dates(
+            final_df, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
             
 
     def _calculate_rvi_components(self, prices_df: pd.DataFrame, lookback: int) -> Tuple[pd.Series, pd.Series]:
@@ -321,15 +326,8 @@ class RVIStrategy(BaseStrategy):
         rolling_mean = abs_diff.rolling(window=window, min_periods=max(1, window // 2)).mean()
         rolling_std = abs_diff.rolling(window=window, min_periods=max(1, window // 2)).std()
 
-        # Calculate Z-score: (value - mean) / (std + epsilon)
-        # Only calculate strength where RVI and signal_line are valid
-        signal_strength_raw = (abs_diff - rolling_mean) / (rolling_std + epsilon)
-
-        # Assign strength, handling potential NaNs (especially at the start)
-        # Set strength to 0 if std dev is NaN or zero (no variation) or if abs_diff is NaN
-        df['signal_strength'] = signal_strength_raw.fillna(0)
-        # Replace any infinities that might arise from epsilon edge cases (unlikely)
-        df['signal_strength'] = df['signal_strength'].replace([np.inf, -np.inf], 0)
+        # Normalize non-negative RVI divergence onto [0, 1] (#30)
+        df['signal_strength'] = normalize_signal_strength(abs_diff.fillna(0.0))
 
         # Ensure the required columns for RiskManager are present
         required_cols = ['open', 'close', 'high', 'low', 'signal']

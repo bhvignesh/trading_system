@@ -11,7 +11,7 @@ import multiprocessing
 import logging
 
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy
+from src.strategies.base_strat import BaseStrategy, normalize_signal_strength
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -136,9 +136,10 @@ def _generate_signal_for_ticker_static(
                     last_fit_result = garch_fit_result
                     last_fitted_params = garch_fit_result.params.values
 
-            forecast = last_fit_result.forecast(horizon=forecast_horizon, reindex=False) 
-            forecast_variance_h_step = forecast.variance.values[-1, 0] 
-            forecast_vol_h_step = np.sqrt(forecast_variance_h_step)
+            forecast = last_fit_result.forecast(horizon=forecast_horizon, reindex=False)
+            # Average multi-step daily variance across the requested forecast_horizon
+            horizon_vars = forecast.variance.values[-1, :max(1, forecast_horizon)]
+            forecast_vol_h_step = float(np.sqrt(np.mean(horizon_vars)))
         
         except Exception as e: 
             fit_failures += 1
@@ -150,9 +151,11 @@ def _generate_signal_for_ticker_static(
         
         result_df.iloc[i, col_idx_forecast_vol] = forecast_vol_h_step
         
+        # Compare daily forecast volatility directly against DAILY historical volatility
+        # (removing the erroneous * np.sqrt(252) annualization mismatch #23).
         hist_vol_val = np.nan
         if len(window_returns_values) > 1:
-            hist_vol_val = float(np.std(window_returns_values, ddof=1) * np.sqrt(252))
+            hist_vol_val = float(np.std(window_returns_values, ddof=1))
 
 
         if pd.notna(hist_vol_val) and hist_vol_val != 0:
@@ -177,7 +180,8 @@ def _generate_signal_for_ticker_static(
 
     min_periods_std = max(1, int(window_size * 0.25)) 
     rolling_std_vol_change = result_df['volatility_change'].rolling(window=window_size, min_periods=min_periods_std).std()
-    result_df['signal_strength'] = (result_df['volatility_change'].abs() / (rolling_std_vol_change + 1e-9))
+    raw_strength = result_df['volatility_change'].abs() / (rolling_std_vol_change + 1e-9)
+    result_df['signal_strength'] = normalize_signal_strength(raw_strength)
     
     result_df = result_df.dropna(subset=['forecast_volatility'])
 

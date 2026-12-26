@@ -69,7 +69,11 @@ import logging
 from typing import Dict, Optional, Union, List
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -233,8 +237,8 @@ class KSTStrategy(BaseStrategy):
         else:
             df['signal_line'] = np.nan
 
-        # Calculate signal strength
-        df['signal_strength'] = df['kst'] - df['signal_line']
+        # Normalize KST divergence onto non-negative [0, 1] (#30)
+        df['signal_strength'] = normalize_signal_strength(df['kst'] - df['signal_line'])
 
         # Generate raw trading signals based on crossovers
         # Need to handle NaNs carefully in comparison
@@ -308,11 +312,13 @@ class KSTStrategy(BaseStrategy):
             max_sma = max(self.params['sma_periods']) if self.params['sma_periods'] else 0
             min_lookback = max_roc + max_sma + self.params['signal_period'] + 2
 
-            data = self.price_repo.get_historical_prices(
+            data = self._fetch_prices_with_warmup(
                 tickers_list,
-                lookback=min_lookback if latest_only else None,
-                from_date=start_date,
-                to_date=end_date,
+                warmup_bars=min_lookback + 10,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=max(252, min_lookback + 60),
+                latest_only=latest_only,
             )
             if data.empty:
                 self.logger.warning(f"No historical price data returned for {tickers_list}.")
@@ -350,13 +356,14 @@ class KSTStrategy(BaseStrategy):
                 return pd.DataFrame(index=empty_index)
 
             signals = pd.concat(signals_list, keys=processed_keys, names=['ticker', 'date']).sort_index()
-            if latest_only:
-                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
+            signals = self._slice_to_requested_dates(
+                signals, start_date=start_date, end_date=end_date, latest_only=latest_only
+            )
 
             expected_cols = [
                 'open', 'close', 'high', 'low', 'kst', 'signal_line', 'signal',
                 'signal_strength', 'position', 'rm_strategy_return',
-                'rm_cumulative_return', 'rm_action', 'daily_return', 'strategy_return',
+                'rm_cumulative_return', 'rm_action', 'mtm_return', 'daily_return', 'strategy_return',
             ]
             for col in expected_cols:
                 if col not in signals.columns:

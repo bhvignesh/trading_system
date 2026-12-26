@@ -4,7 +4,11 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 from numba import njit, prange
@@ -166,9 +170,10 @@ class IchimokuCloudStrategy(BaseStrategy):
         senkou_b = (senkou_b_high + senkou_b_low) / 2
         df['senkou_span_b'] = senkou_b.shift(self.displacement)
         
-        # Calculate Chikou Span (Lagging Span)
-        df['chikou_span'] = df['close'].shift(-self.displacement)
-        
+        # Note: Do NOT expose future-shifted chikou_span (close.shift(-displacement))
+        # because dropna() would truncate the latest 20-35 trading days and leak
+        # future closes into downstream ML extractors (#22).
+
         # Store previous values for crossover detection
         df['prev_tenkan'] = df['tenkan_sen'].shift(1)
         df['prev_kijun'] = df['kijun_sen'].shift(1)
@@ -216,6 +221,18 @@ class IchimokuCloudStrategy(BaseStrategy):
             else:
                 df.loc[cloud_breakout_down, 'signal'] = 0
         
+        # Scale-invariant [0, 1] conviction from normalized cloud/TK separation
+        cloud_mid = 0.5 * (cloud_top + cloud_bottom)
+        cloud_width = (cloud_top - cloud_bottom).abs()
+        raw_strength = np.where(
+            df['signal'] != 0,
+            (df['close'] - cloud_mid).abs() / (cloud_width + df['close'] * 0.01 + 1e-9),
+            0.0,
+        )
+        df['signal_strength'] = normalize_signal_strength(
+            pd.Series(raw_strength, index=df.index)
+        )
+
         return df
     
     def generate_signals(self, ticker: Union[str, List[str]],
@@ -255,45 +272,38 @@ class IchimokuCloudStrategy(BaseStrategy):
         self.tenkan_period = int(self.params['tenkan_period'])
         self.kijun_period = int(self.params['kijun_period'])
         self.senkou_b_period = int(self.params['senkou_b_period'])
-        extra_periods = self.displacement + max(self.tenkan_period, self.kijun_period, self.senkou_b_period)
-        
-        # If a start_date is provided, adjust it backwards to supply extra data for rolling calculations
-        if start_date:
-            start_dt = pd.to_datetime(start_date)
-            adjusted_start_date = (start_dt - pd.Timedelta(days=extra_periods)).strftime('%Y-%m-%d')
-        else:
-            adjusted_start_date = None
-        
-        # Retrieve historical price data; when start_date is not provided, use a lookback period (e.g., 252 trading days)
-        lookback = None if start_date else (252 + extra_periods)
-        price_data = self.price_repo.get_historical_prices(
+        extra_periods = self.displacement + max(
+            self.tenkan_period, self.kijun_period, self.senkou_b_period
+        )
+
+        price_data = self._fetch_prices_with_warmup(
             ticker,
-            lookback=lookback,
-            from_date=adjusted_start_date,
-            to_date=end_date
+            warmup_bars=extra_periods,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=252 + extra_periods,
+            latest_only=latest_only,
         )
         if price_data.empty:
             self.logger.warning("No price data available for tickers: %s", ticker)
-            return pd.DataFrame()
-        
-        # Determine whether the data is for multiple tickers (MultiIndex) or single ticker
+            return pd.DataFrame(index=empty_index)
+
         multi_ticker = isinstance(price_data.index, pd.MultiIndex)
-        
-        # Compute indicators and signals
+
         if multi_ticker:
-            # Ensure index levels are named correctly
             if price_data.index.names != ['ticker', 'date']:
                 price_data.index.names = ['ticker', 'date']
-            # Apply computation per group
             price_data = price_data.groupby(level='ticker').apply(self._compute_indicators)
         else:
-            # Single ticker: direct computation
             price_data = self._compute_indicators(price_data)
-        
-        # Drop rows with NA values that may result from rolling calculations
-        price_data = price_data.dropna()
-        
-        # Apply risk management adjustments (stop loss, take profit, slippage, transaction cost)
+
+        # Drop warmup rows strictly on causal indicator columns (never tail-truncating!)
+        price_data = price_data.dropna(
+            subset=['tenkan_sen', 'kijun_sen', 'senkou_span_a', 'senkou_span_b']
+        )
+        if price_data.empty:
+            return pd.DataFrame(index=empty_index)
+
         rm = self.build_risk_manager(
             stop_loss_pct=self.params.get("stop_loss_pct", 0.05),
             take_profit_pct=self.params.get("take_profit_pct", 0.10),
@@ -302,12 +312,7 @@ class IchimokuCloudStrategy(BaseStrategy):
             transaction_cost_pct=self.params.get("transaction_cost_pct", 0.001)
         )
         result = rm.apply(price_data, initial_position=initial_position)
-        
-        # If latest_only flag is set, return only the most recent signal row for each ticker
-        if latest_only:
-            if multi_ticker:
-                result = result.groupby(level='ticker').tail(1)
-            else:
-                result = result.tail(1)
-        
-        return result
+
+        return self._slice_to_requested_dates(
+            result, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )

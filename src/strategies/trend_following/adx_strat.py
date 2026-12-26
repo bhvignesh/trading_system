@@ -8,7 +8,11 @@ import logging
 
 from src.data import DataRetrievalError, PriceRepository
 from src.database.config import DatabaseConfig
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 
 # Initialize module logger
@@ -317,11 +321,9 @@ class ADXStrategy(BaseStrategy):
                 df_out.loc[short_signal_mask, 'signal'] = -1
             # If long_only, short signals remain 0
 
-            # --- Calculate Signal Strength ---
-            # Strength = (DI+ - DI-) * ADX / 100
-            # Represents directional bias scaled by trend strength
-            df_out['signal_strength'] = (pdi_curr - mdi_curr) * adx_curr / 100.0
-            df_out['signal_strength'] = df_out['signal_strength'].fillna(0.0) # Fill NaNs
+            # Non-negative [0, 1] signal strength (fixes signed ADX -15..+20 #30)
+            raw_strength = (pdi_curr - mdi_curr).abs() * adx_curr / 100.0
+            df_out['signal_strength'] = normalize_signal_strength(raw_strength.fillna(0.0))
 
             # Note: NaNs will exist at the start due to lookback periods.
             # RiskManager and PerformanceEvaluator should handle these.
@@ -364,11 +366,13 @@ class ADXStrategy(BaseStrategy):
             if not tickers_list:
                 return pd.DataFrame(index=empty_index)
 
-            data = self.price_repo.get_historical_prices(
-                tickers=tickers_list,
-                from_date=start_date,
-                to_date=end_date,
-                lookback=self.min_records,
+            data = self._fetch_prices_with_warmup(
+                tickers_list,
+                warmup_bars=self.min_records,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=max(252, self.min_records + 60),
+                latest_only=latest_only,
             )
             if data.empty:
                 raise DataRetrievalError(f"No data returned for ticker(s): {tickers_list}")
@@ -396,14 +400,17 @@ class ADXStrategy(BaseStrategy):
                 else:
                     df_processed['strategy_return'] = 0.0
 
-                all_results.append(df_processed.iloc[[-1]] if latest_only else df_processed)
+                all_results.append(df_processed)
                 processed_keys.append(ticker_name)
 
             if not all_results:
                 logger.warning("No tickers had sufficient data or processing failed.")
                 return pd.DataFrame(index=empty_index)
 
-            return pd.concat(all_results, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            combined = pd.concat(all_results, keys=processed_keys, names=['ticker', 'date']).sort_index()
+            return self._slice_to_requested_dates(
+                combined, start_date=start_date, end_date=end_date, latest_only=latest_only
+            )
 
         except DataRetrievalError as dre:
             logger.error(f"Data retrieval error in ADXStrategy: {dre}")

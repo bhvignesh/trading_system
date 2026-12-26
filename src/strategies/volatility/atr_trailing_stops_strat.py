@@ -6,7 +6,11 @@ from typing import Dict, Optional, Union, List
 import numba # For performance optimization
 
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 # Assuming RiskManager is in this path based on the original import
 from src.strategies.risk_management import RiskManager
@@ -295,10 +299,14 @@ class ATRTrailingStops(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(index=empty_index)
 
-        if start_date or end_date:
-            price_data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
-        else:
-            price_data = self.price_repo.get_historical_prices(tickers_list, lookback=default_lookback_total)
+        price_data = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=min_records_needed,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=default_lookback_total,
+            latest_only=latest_only,
+        )
 
         if price_data.empty:
             self.logger.warning("Price data is empty for provided tickers.")
@@ -394,10 +402,11 @@ class ATRTrailingStops(BaseStrategy):
             df_signals.loc[long_entry_mask, 'signal'] = 1
             df_signals.loc[short_entry_mask, 'signal'] = -1
 
-            # Strategy-driven exit signals (signal=0)
+            # Strategy-driven exit signals (signal=0) — do NOT clobber same-bar reversals (#23)
             long_exit_mask = ~df_signals['in_long'] & prev_in_long
             short_exit_mask = ~df_signals['in_short'] & prev_in_short
-            df_signals.loc[long_exit_mask | short_exit_mask, 'signal'] = 0
+            pure_exit_mask = (long_exit_mask | short_exit_mask) & ~long_entry_mask & ~short_entry_mask
+            df_signals.loc[pure_exit_mask, 'signal'] = 0
 
             # Compute signal strength
             atr_multiplied = (df_signals['atr'] * self.params['atr_multiplier'])
@@ -415,9 +424,10 @@ class ATRTrailingStops(BaseStrategy):
             df_signals.loc[mask_short_signal, 'signal_strength'] = \
                 (df_signals.loc[mask_short_signal, 'trailing_stop_short'] - df_signals.loc[mask_short_signal, 'close']) / divisor_short[mask_short_signal]
 
-            # Fix for chained assignment warning and fill NaNs that arose from division
-            df_signals['signal_strength'] = df_signals['signal_strength'].fillna(0.0)
-            df_signals['signal_strength'] = df_signals['signal_strength'].clip(lower=0.0) # Strength is non-negative
+            # Normalize signal strength onto [0, 1]
+            df_signals['signal_strength'] = normalize_signal_strength(
+                df_signals['signal_strength'].fillna(0.0).clip(lower=0.0)
+            )
 
 
             if self.params['long_only']:
@@ -454,27 +464,21 @@ class ATRTrailingStops(BaseStrategy):
              final_signals = final_signals.set_index(['ticker', 'date']).sort_index()
 
 
-        if latest_only:
-            if not final_signals.empty:
-                # .tail(1) per group is robust for getting the last row
-                final_signals = final_signals.groupby(level='ticker', group_keys=False).tail(1)
-            else:
-                self.logger.info("Final signals DataFrame is empty before 'latest_only' filter.")
-                return pd.DataFrame()
-
-        if final_signals.empty:
-             self.logger.info("Final signals DataFrame is empty after 'latest_only' filter or initially.")
-             return pd.DataFrame()
-
         rm = self.build_risk_manager(
             stop_loss_pct=self.params['stop_loss_pct'],
             take_profit_pct=self.params['take_profit_pct'],
+            trailing_stop_pct=self.params['trailing_stop_pct'],
             slippage_pct=self.params['slippage_pct'],
             transaction_cost_pct=self.params['transaction_cost_pct']
         )
         final_signals_with_rm = rm.apply(final_signals, initial_position=initial_position)
 
-        return final_signals_with_rm
+        return self._slice_to_requested_dates(
+            final_signals_with_rm,
+            start_date=start_date,
+            end_date=end_date,
+            latest_only=latest_only,
+        )
 
     def _calculate_atr(self, price_data: pd.DataFrame, period: int = 14) -> pd.Series:
         """

@@ -22,9 +22,9 @@ def _seed_price_db(tmp_path):
     dates = pd.bdate_range("2025-01-01", periods=160)
     rows = []
     for idx, (tk, vol) in enumerate([("LIQ_A.NS", 500_000), ("LIQ_B.NS", 400_000), ("THIN.NS", 10)]):
-        # Smooth upward trend with gentle wave so SMA generates clear signals
+        # Upward trend with mid-period pullback and breakout so SMA(5/20) genuinely crosses up
         prices = (100.0 + idx * 50.0) * np.exp(
-            np.linspace(0.0, 0.25, len(dates)) + 0.03 * np.sin(np.linspace(0, 8, len(dates)))
+            np.linspace(0.0, 0.25, len(dates)) + 0.07 * np.sin(np.linspace(0, 7.5, len(dates)))
         )
         for dt, px in zip(dates, prices):
             rows.append(
@@ -90,13 +90,18 @@ def test_equal_weight_benchmark_and_daily_signals_to_allocator_end_to_end(tmp_pa
         )
         assert liquid == ["LIQ_A.NS", "LIQ_B.NS"]
 
-        # 3. Seed validated params in strategy_params
+        # 3. Seed validated params in strategy_params (uncapped trend hold so active position reaches allocator)
         params_repo = StrategyParamsRepository(engine)
         params_repo.save_params(
             strategy_name="sma_crossover",
             scope_type="global",
             scope_value="*",
-            params={"short_window": 5, "long_window": 20, "long_only": True},
+            params={
+                "short_window": 5,
+                "long_window": 20,
+                "long_only": True,
+                "take_profit_pct": None,
+            },
             train_start="2020-01-01",
             train_end="2024-12-31",
             val_score=1.25,
@@ -146,6 +151,7 @@ def test_equal_weight_benchmark_and_daily_signals_to_allocator_end_to_end(tmp_pa
         close_prices=latest_closes,
     )
     assert not orders.empty
+    assert (orders["action"] == "BUY").all()
     assert (orders["target_weight"] <= 0.10 + 1e-9).all()
 
 

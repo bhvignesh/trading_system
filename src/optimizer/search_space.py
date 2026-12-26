@@ -13,9 +13,9 @@ enhanced_market_pressure_strat_search_space = {
     'volume_weighted': hp.choice('volume_weighted', [True, False]),  # Whether to weight by volume
     'use_multiple_dists': hp.choice('use_multiple_dists', [True]),  # Use multiple distributions
     
-    # Trend detection parameters for divergence
-    'price_trend_days': hp.quniform('price_trend_days', 3, 15, 1),  # Days to compute price trend
-    'pressure_trend_days': hp.quniform('pressure_trend_days', 3, 15, 1),  # Days to compute pressure trend
+    # Trend detection parameters for divergence (matches EnhancedMarketPressureStrategy keys #33)
+    'price_trend_window': hp.quniform('price_trend_window', 3, 15, 1),
+    'pressure_trend_window': hp.quniform('pressure_trend_window', 3, 15, 1),
     'bull_div_threshold': hp.uniform('bull_div_threshold', 0.005, 0.03),  # Threshold for bullish divergence
     'bear_div_threshold': hp.uniform('bear_div_threshold', 0.005, 0.03),  # Threshold for bearish divergence
     
@@ -122,15 +122,14 @@ prophet_momentum_strat_search_space = {
 }
 
 cup_and_handle_strat_search_space = {
-    # Cup Detection Parameters
-    'min_cup_duration': hp.quniform('min_cup_duration', 20, 60, 1), # Approx 1-3 months
-    'max_cup_duration': hp.quniform('max_cup_duration', 60, 200, 5), # Approx 3-10 months # Ensure min_cup_duration < max_cup_duration in your objective function if needed
-    'cup_depth_threshold': hp.uniform('cup_depth_threshold', 0.15, 0.50), # Max relative depth (D/R)
-    'peak_similarity_threshold': hp.uniform('peak_similarity_threshold', 0.05, 0.25), # Max relative diff between cup peaks |Pl-Pr|/R
-    
-    # Handle Detection Parameters
-    'min_handle_duration': hp.quniform('min_handle_duration', 3, 15, 1), # Approx 3 days to 3 weeks
-    'max_handle_duration': hp.quniform('max_handle_duration', 15, 50, 2), # Approx 3 weeks to 2.5 months # Ensure min_handle_duration < max_handle_duration in your objective function if needed
+    # Non-overlapping bounds prevent ValueError when min == max (#33)
+    'min_cup_duration': hp.quniform('min_cup_duration', 20, 55, 1),
+    'max_cup_duration': hp.quniform('max_cup_duration', 60, 200, 5),
+    'cup_depth_threshold': hp.uniform('cup_depth_threshold', 0.15, 0.50),
+    'peak_similarity_threshold': hp.uniform('peak_similarity_threshold', 0.05, 0.25),
+
+    'min_handle_duration': hp.quniform('min_handle_duration', 3, 13, 1),
+    'max_handle_duration': hp.quniform('max_handle_duration', 15, 50, 2),
     'handle_depth_threshold': hp.uniform('handle_depth_threshold', 0.25, 0.65 ),# Max handle depth relative to cup depth (Dh/D)
     
     # Pattern Recognition Parameters
@@ -438,9 +437,9 @@ relative_vigor_index_strat_search_space = {
     ])}
 
 sma_crossover_strat_search_space = {
-    # SMA Parameters
-    'short_window': hp.quniform('short_window', 5, 30, 1),  # Short-term SMA window
-    'long_window': hp.quniform('long_window', 30, 200, 5),  # Long-term SMA window
+    # Strictly non-overlapping bounds prevent ValueError at short_window == long_window == 30 (#33)
+    'short_window': hp.quniform('short_window', 5, 25, 1),
+    'long_window': hp.quniform('long_window', 30, 200, 5),
     
     # Risk Management Parameters
     'stop_loss_pct': hp.uniform('stop_loss_pct', 0.04, 0.1),  # Stop loss percentage
@@ -531,10 +530,9 @@ choppiness_index_strat_search_space = {
 }   
 
 donchian_channel_strat_search_space = {
-    # Channel parameters
-    'lookback_period': hp.quniform('lookback_period', 15, 60, 1),  # Overall lookback period
-    'entry_lookback': hp.quniform('entry_lookback', 15, 60, 1),    # Entry channel lookback
-    'exit_lookback': hp.quniform('exit_lookback', 5, 30, 1),       # Exit channel lookback (typically shorter)
+    # Channel parameters (entry_lookback & exit_lookback directly govern channels)
+    'entry_lookback': hp.quniform('entry_lookback', 15, 60, 1),
+    'exit_lookback': hp.quniform('exit_lookback', 5, 30, 1),
     
     # ATR filter parameters
     'use_atr_filter': hp.choice('use_atr_filter', [True, False]),  # Whether to use ATR filter
@@ -669,9 +667,9 @@ keltner_channel_strat_search_space = {
     # Trading direction
     'long_only': hp.choice('long_only', [True, False]),  # True for long-only, False for long-short
     
-    # Risk management parameters
-    'stop_loss': hp.uniform('stop_loss', 0.02, 0.08),  # Stop loss percentage
-    'take_profit': hp.uniform('take_profit', 0.04, 0.15),  # Take profit percentage
+    # Standardized *_pct risk management parameters (#33)
+    'stop_loss_pct': hp.uniform('stop_loss_pct', 0.02, 0.08),
+    'take_profit_pct': hp.uniform('take_profit_pct', 0.04, 0.15),
     'trailing_stop_pct': hp.choice('trailing_stop_pct', [
         0.0, # Explicitly include 0 (disabled)
         hp.uniform('trailing_stop_pct_val', 0.04, 0.08) # Enable TSL within a range if chosen

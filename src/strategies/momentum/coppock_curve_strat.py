@@ -7,7 +7,11 @@ from typing import Dict, Optional, Union, List
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 
 logger = logging.getLogger(__name__)
@@ -280,18 +284,10 @@ class CoppockCurveStrategy(BaseStrategy):
         df.loc[buy_mask, 'signal'] = 1
         df.loc[sell_mask, 'signal'] = -1
 
-        # 3. Calculate Signal Strength
-        # Use divergence from a short-term MA of CC (e.g., 21-day)
-        ref_ma = df['cc'].rolling(21, min_periods=1).mean().shift() # Shift to avoid lookahead bias
-        strength_raw = (df['cc'] - ref_ma) / ref_ma.abs().replace(0, 1e-6) # Avoid division by zero
-
-        if self.normalize_strength:
-            rolling_min = strength_raw.rolling(self.strength_window, min_periods=1).min()
-            rolling_max = strength_raw.rolling(self.strength_window, min_periods=1).max()
-            range_ = (rolling_max - rolling_min).replace(0, 1e-6) # Avoid division by zero
-            df['signal_strength'] = 2 * ((strength_raw - rolling_min) / range_) - 1
-        else:
-            df['signal_strength'] = strength_raw
+        # 3. Calculate non-negative [0, 1] signal strength (#30)
+        ref_ma = df['cc'].rolling(21, min_periods=1).mean().shift()
+        strength_raw = (df['cc'] - ref_ma) / ref_ma.abs().replace(0, 1e-6)
+        df['signal_strength'] = normalize_signal_strength(strength_raw)
 
         # Apply long-only constraint if specified AFTER potential sell signals are generated
         if self.long_only:
@@ -416,7 +412,7 @@ class CoppockCurveStrategy(BaseStrategy):
             final_cols = [
                 'open', 'high', 'low', 'close', 'cc', 'signal', 'signal_strength',
                 'position', 'daily_return', 'strategy_return',
-                'rm_strategy_return', 'rm_cumulative_return', 'rm_action',
+                'rm_strategy_return', 'rm_cumulative_return', 'rm_action', 'mtm_return',
             ]
             for col in final_cols:
                 if col not in signals.columns:

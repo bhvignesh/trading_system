@@ -7,7 +7,11 @@ from typing import Dict, Optional, Tuple, Union, List
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 
 
@@ -137,9 +141,9 @@ class SupertrendStrategy(BaseStrategy):
             return pd.DataFrame(index=empty_index)
 
         signals = pd.concat(groups, keys=keys, names=['ticker', 'date']).sort_index()
-        if latest_only:
-            signals = signals.groupby(level='ticker', group_keys=False).tail(1)
-        return signals
+        return self._slice_to_requested_dates(
+            signals, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
 
     def _get_price_data(
         self,
@@ -165,13 +169,15 @@ class SupertrendStrategy(BaseStrategy):
             pd.DataFrame: DataFrame containing historical OHLC data (and 'ticker' column for multi-ticker).
         """
         lookback = int(self.params['lookback'])
-        min_records = max(lookback * 3, 252)  # Minimum records for indicator stability.
+        min_records = max(lookback * 3, 252)
         try:
-            return self.price_repo.get_historical_prices(
-                tickers=ticker,
-                from_date=start_date,
-                to_date=end_date,
-                lookback=min_records if latest_only else None
+            return self._fetch_prices_with_warmup(
+                ticker,
+                warmup_bars=lookback * 3 + 10,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=min_records,
+                latest_only=latest_only,
             )
         except DataRetrievalError as e:
             self.logger.error("Data retrieval failed: %s", e)
@@ -330,12 +336,17 @@ class SupertrendStrategy(BaseStrategy):
         cross_above = (data['close'].shift(1) < data['supertrend'].shift(1)) & (data['close'] > data['supertrend'])
         cross_below = (data['close'].shift(1) > data['supertrend'].shift(1)) & (data['close'] < data['supertrend'])
         data['signal'] = np.select([cross_above, cross_below], [1, -1], default=0)
-        # Calculate signal strength based on the normalized distance.
-        data['signal_strength'] = ((data['close'] - data['supertrend']).abs() / data['close']) * data['signal']
-        # In long only mode, clip negative signals and re-calculate signal strength.
         if self.long_only:
             data['signal'] = data['signal'].clip(lower=0)
-            data['signal_strength'] = ((data['close'] - data['supertrend']).abs() / data['close']) * data['signal']
+        # Non-negative [0, 1] normalized signal strength (fixes 0..0.09 tiny scale #30)
+        raw_dist = np.where(
+            data['signal'] != 0,
+            (data['close'] - data['supertrend']).abs() / (data['close'].abs() + 1e-9),
+            0.0,
+        )
+        data['signal_strength'] = normalize_signal_strength(
+            pd.Series(raw_dist, index=data.index)
+        )
         return data[['open', 'high', 'low', 'close', 'supertrend', 'signal', 'signal_strength']]
 
     def _apply_risk_management(self, signals: pd.DataFrame, initial_position: int) -> pd.DataFrame:

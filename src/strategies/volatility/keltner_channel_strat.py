@@ -1,7 +1,11 @@
 # trading_system/src/strategies/volatility/keltner_channel.py
 
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager
 from src.database.config import DatabaseConfig
 import pandas as pd
@@ -79,26 +83,45 @@ class KeltnerChannelStrategy(BaseStrategy):
         Raises:
             ValueError: If any parameter (except risk percentages) is non-positive.
         """
+        # Support both standard *_pct keys and legacy stop_loss/take_profit keys (#33)
         self.params.setdefault('kc_span', 20)
         self.params.setdefault('atr_span', 10)
         self.params.setdefault('multiplier', 2.0)
-        self.params.setdefault('stop_loss', 0.05)
-        self.params.setdefault('take_profit', 0.10)
-        self.params.setdefault('slippage', 0.001)
+        if 'stop_loss_pct' in self.params:
+            self.params['stop_loss'] = self.params['stop_loss_pct']
+        else:
+            self.params.setdefault('stop_loss', 0.05)
+            self.params['stop_loss_pct'] = self.params['stop_loss']
+        if 'take_profit_pct' in self.params:
+            self.params['take_profit'] = self.params['take_profit_pct']
+        else:
+            self.params.setdefault('take_profit', 0.10)
+            self.params['take_profit_pct'] = self.params['take_profit']
+        if 'slippage_pct' in self.params:
+            self.params['slippage'] = self.params['slippage_pct']
+        else:
+            self.params.setdefault('slippage', 0.001)
+            self.params['slippage_pct'] = self.params['slippage']
+        if 'transaction_cost_pct' in self.params:
+            self.params['transaction_cost'] = self.params['transaction_cost_pct']
+        else:
+            self.params.setdefault('transaction_cost', 0.001)
+            self.params['transaction_cost_pct'] = self.params['transaction_cost']
         self.params.setdefault('trailing_stop_pct', 0.0)
-        self.params.setdefault('transaction_cost', 0.001)
         self.params.setdefault('long_only', True)
 
         self.params['kc_span'] = int(self.params['kc_span'])
         self.params['atr_span'] = int(self.params['atr_span'])
 
-        # Ensure non-risk numeric parameters are positive
+        non_positive_exempt = {
+            'stop_loss', 'stop_loss_pct', 'take_profit', 'take_profit_pct',
+            'trailing_stop_pct', 'slippage', 'slippage_pct',
+            'transaction_cost', 'transaction_cost_pct', 'long_only',
+            'stop_loss_atr', 'take_profit_atr', 'trailing_stop_atr',
+            'max_holding_days', 'exit_on_zero_signal', 'reenter_on_same_signal',
+        }
         for k, v in self.params.items():
-            if (
-                k not in ['stop_loss', 'take_profit', 'trailing_stop_pct', 'long_only']
-                and not isinstance(v, bool)
-                and v <= 0
-            ):
+            if k not in non_positive_exempt and v is not None and not isinstance(v, bool) and v <= 0:
                 raise ValueError(f"Parameter {k} must be positive")
         if self.params['stop_loss'] < 0 or self.params['take_profit'] < 0:
             raise ValueError("Risk parameters cannot be negative")
@@ -270,9 +293,11 @@ class KeltnerChannelStrategy(BaseStrategy):
             # Remove temporary columns.
             df.drop(columns=['prev_close', 'tr'], inplace=True)
             
-            # For long-only strategies, override sell signals.
+            # For long-only strategies, override sell signals and normalize strength onto [0, 1]
             if self.params.get('long_only', True):
                 df.loc[sell_cond, 'signal'] = 0
+                df.loc[sell_cond, 'signal_strength'] = 0.0
+            df['signal_strength'] = normalize_signal_strength(df['signal_strength'])
                 
             return df
         else:
@@ -301,35 +326,22 @@ class KeltnerChannelStrategy(BaseStrategy):
             df.drop(columns=['prev_close', 'tr'], inplace=True)
             if self.params.get('long_only', True):
                 df.loc[sell_cond, 'signal'] = 0
+                df.loc[sell_cond, 'signal_strength'] = 0.0
+            df['signal_strength'] = normalize_signal_strength(df['signal_strength'])
                 
             return df
 
     def _format_output(self, prices: pd.DataFrame, signals: pd.DataFrame,
                        risk_managed: pd.DataFrame) -> pd.DataFrame:
-        """
-        Merge and format the outputs from price data, technical indicator computations, and risk management.
-        
-        The consolidated DataFrame includes:
-          - Price references (open, high, low, close).
-          - Keltner Channel indicators (kc_middle, kc_upper, kc_lower) and raw signals with normalized signal strength.
-          - Risk-managed trade metrics (position, return, cumulative_return, exit_type).
-        
-        Any missing data is forward-filled and then dropped to produce a continuous output suitable
-        for backtesting and further performance analysis.
-        
-        Args:
-            prices (pd.DataFrame): Original historical price data.
-            signals (pd.DataFrame): DataFrame with computed technical indicators and raw signals.
-            risk_managed (pd.DataFrame): DataFrame with risk-managed trading metrics.
-            
-        Returns:
-            pd.DataFrame: Final consolidated DataFrame.
-        """
+        rm_cols = [c for c in ['position', 'return', 'cumulative_return', 'exit_type', 'mtm_return'] if c in risk_managed.columns]
         combined = pd.concat([
             prices[['open', 'high', 'low', 'close']],
             signals[['kc_middle', 'kc_upper', 'kc_lower', 'signal', 'signal_strength']],
-            risk_managed[['position', 'return', 'cumulative_return', 'exit_type']]
+            risk_managed[rm_cols]
         ], axis=1)
+        # Group-wise ffill prevents cross-ticker data bleed (#33)
+        if isinstance(combined.index, pd.MultiIndex) and 'ticker' in combined.index.names:
+            return combined.groupby(level='ticker').ffill().dropna()
         return combined.ffill().dropna()
 
     def _filter_results(self, df: pd.DataFrame, start_date: Optional[str],

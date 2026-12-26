@@ -2,7 +2,11 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Tuple, List, Union
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -108,10 +112,14 @@ class TriangleBreakout(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(index=empty_index)
 
-        if start_date or end_date:
-            price_data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
-        else:
-            price_data = self.price_repo.get_historical_prices(tickers_list, lookback=self.params['max_lookback'] + 50)
+        price_data = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=self.params['max_lookback'] + 15,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=self.params['max_lookback'] + 50,
+            latest_only=latest_only,
+        )
 
         if price_data.empty:
             self.logger.warning("No historical price data retrieved for ticker(s): %s.", tickers_list)
@@ -144,6 +152,7 @@ class TriangleBreakout(BaseStrategy):
             triangle_type_values = np.full(n_rows, None, dtype=object)
             in_pattern_values = np.zeros(n_rows, dtype=bool)
             signal_values = np.zeros(n_rows, dtype=np.int8)
+            raw_strength_values = np.zeros(n_rows, dtype=np.float64)
 
             result['avg_volume'] = (
                 df_single_ticker['volume']
@@ -192,16 +201,26 @@ class TriangleBreakout(BaseStrategy):
                 upper_vals = high_values[window_upper_idx]
                 lower_vals = low_values[window_lower_idx]
 
-                upper_slope, upper_intercept = _linear_regression_numba(upper_rel, upper_vals)
-                lower_slope, lower_intercept = _linear_regression_numba(lower_rel, lower_vals)
+                # Normalize prices by window anchor so slope thresholds are 100%
+                # invariant across INR 20 and INR 50,000 stocks (#39).
+                anchor_px = close_values[window_start]
+                if not np.isfinite(anchor_px) or anchor_px <= 0.0:
+                    continue
 
-                current_upper_line = upper_slope * x_predict + upper_intercept
-                current_lower_line = lower_slope * x_predict + lower_intercept
+                upper_slope_norm, upper_intercept_norm = _linear_regression_numba(
+                    upper_rel, upper_vals / anchor_px
+                )
+                lower_slope_norm, lower_intercept_norm = _linear_regression_numba(
+                    lower_rel, lower_vals / anchor_px
+                )
+
+                current_upper_line = (upper_slope_norm * x_predict + upper_intercept_norm) * anchor_px
+                current_lower_line = (lower_slope_norm * x_predict + lower_intercept_norm) * anchor_px
 
                 if not np.isfinite(current_upper_line) or not np.isfinite(current_lower_line):
                     continue
 
-                triangle_type = self._determine_triangle_type(upper_slope, lower_slope)
+                triangle_type = self._determine_triangle_type(upper_slope_norm, lower_slope_norm)
                 if not triangle_type or current_upper_line <= current_lower_line:
                     continue
 
@@ -226,9 +245,14 @@ class TriangleBreakout(BaseStrategy):
 
                 if breakout_up and volume_condition:
                     signal_values[i] = 1
+                    raw_strength_values[i] = (current_close - current_upper_line) / (pattern_height + 1e-9)
                     is_currently_in_pattern = False
                 elif breakout_down and volume_condition:
-                    signal_values[i] = 0 if long_only_flag else -1
+                    if not long_only_flag:
+                        signal_values[i] = -1
+                        raw_strength_values[i] = (current_lower_line - current_close) / (pattern_height + 1e-9)
+                    else:
+                        signal_values[i] = 0
                     is_currently_in_pattern = False
 
                 in_pattern_values[i] = is_currently_in_pattern
@@ -238,6 +262,9 @@ class TriangleBreakout(BaseStrategy):
             result['triangle_type'] = pd.Series(triangle_type_values, index=result.index, dtype=object)
             result['in_pattern'] = in_pattern_values
             result['signal'] = signal_values.astype(int)
+            result['signal_strength'] = normalize_signal_strength(
+                pd.Series(raw_strength_values, index=result.index)
+            )
 
             return result.dropna(subset=['close'])
 
@@ -266,10 +293,9 @@ class TriangleBreakout(BaseStrategy):
         )
         signals_with_rm = rm.apply(signals_df, initial_position=initial_position).sort_index()
 
-        if latest_only and not signals_with_rm.empty:
-            signals_with_rm = signals_with_rm.groupby(level='ticker', group_keys=False).tail(1)
-
-        return signals_with_rm
+        return self._slice_to_requested_dates(
+            signals_with_rm, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
 
     def _get_triangle_points(self, window_data: pd.DataFrame) -> Tuple[List[Tuple[int, float]], List[Tuple[int, float]]]:
         if len(window_data) < 3:
@@ -300,7 +326,8 @@ class TriangleBreakout(BaseStrategy):
         return _linear_regression_numba(x_arr, y_arr)
 
     def _determine_triangle_type(self, upper_slope: float, lower_slope: float) -> Optional[str]:
-        flat_tolerance = 0.01
+        # Scale-invariant normalized slope tolerance (~0.05% price change per bar)
+        flat_tolerance = 0.0005
         if upper_slope < -flat_tolerance and lower_slope > flat_tolerance:
             return 'symmetrical'
         if abs(upper_slope) <= flat_tolerance and lower_slope > flat_tolerance:

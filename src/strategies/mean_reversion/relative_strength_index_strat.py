@@ -182,8 +182,9 @@ class RSIStrategy(BaseStrategy):
                 self.logger.warning(f"No data retrieved between {adjusted_start_str_for_query} and {end_date_str} for {tickers_list}.")
                 return df_full_range
 
-            df = df_full_range[df_full_range.index.get_level_values(1) >= original_start_dt]
-            return df.sort_index()
+            # Keep the warmup bars intact for _calculate_rsi; _apply_risk_management
+            # slices back to [start_date, end_date] AFTER RSI and RM are computed (#32).
+            return df_full_range.sort_index()
         else:
             df = self.price_repo.get_historical_prices(tickers_list, lookback=rsi_period + (252 * 2))
             return df.sort_index()

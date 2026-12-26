@@ -35,14 +35,20 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 import numba  # Assumed to be available in the environment
 
 
 class DonchianChannelStrategy(BaseStrategy):
-    SIGNAL_SEMANTICS = "impulse"
+    # State semantics: Donchian maintains explicit entry & exit channels, so signal==0
+    # means the exit channel triggered and RiskManager should close the trade (#33).
+    SIGNAL_SEMANTICS = "state"
 
     def __init__(
         self,
@@ -148,11 +154,13 @@ class DonchianChannelStrategy(BaseStrategy):
             int(self.params['exit_lookback'])
         ) + 10
 
-        price_data = self.price_repo.get_historical_prices(
+        price_data = self._fetch_prices_with_warmup(
             tickers_list,
-            lookback=252,
-            from_date=start_date,
-            to_date=end_date,
+            warmup_bars=min_required,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=252,
+            latest_only=latest_only,
         )
         if price_data.empty:
             return pd.DataFrame(index=empty_index)
@@ -181,10 +189,9 @@ class DonchianChannelStrategy(BaseStrategy):
         )
         signals = risk_manager.apply(signals, initial_position=initial_position).sort_index()
 
-        if latest_only and not signals.empty:
-            signals = signals.groupby(level='ticker', group_keys=False).tail(1)
-
-        return signals
+        return self._slice_to_requested_dates(
+            signals, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
 
     def _generate_signals_for_df(self, price_data: pd.DataFrame, initial_position: int = 0) -> pd.DataFrame:
         """
@@ -259,16 +266,32 @@ class DonchianChannelStrategy(BaseStrategy):
         lower_exit_array = lower_exit.values
         atr_filter_array = atr_filter.values.astype(bool)  # Ensure boolean for Numba
 
-        # Compute positions and signals using Numba-accelerated loop
-        positions, signals = self._compute_signals_numba(
+        # Compute persistent channel state (positions) so exit-channel breaks emit signal=0 (#33)
+        positions, _ = self._compute_signals_numba(
             close_array, upper_entry_array, lower_entry_array,
             upper_exit_array, lower_exit_array, atr_filter_array, initial_position
         )
 
         result['position'] = positions
-        result['signal'] = signals
+        result['signal'] = positions
         if self.params['long_only']:
-            result['signal'] = result['signal'].clip(lower=0) 
+            result['signal'] = result['signal'].clip(lower=0)
+            result['position'] = result['position'].clip(lower=0)
+
+        # Scale-invariant [0, 1] breakout/trend strength relative to Donchian channel width (#30)
+        ch_width = (result['upper_channel'] - result['lower_channel']).abs().replace(0, np.nan)
+        raw_strength = np.where(
+            result['signal'] == 1,
+            (result['close'] - result['middle_channel']).clip(lower=0.0) / ch_width,
+            np.where(
+                result['signal'] == -1,
+                (result['middle_channel'] - result['close']).clip(lower=0.0) / ch_width,
+                0.0,
+            ),
+        )
+        result['signal_strength'] = normalize_signal_strength(
+            pd.Series(raw_strength, index=result.index)
+        )
         # Remove any rows with NaN values (due to rolling window calculations)
         return result.dropna()
 

@@ -4,7 +4,11 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -173,15 +177,16 @@ class CCIStrategy(BaseStrategy):
                 group_dt = group.droplevel('ticker')
                 signals = self._calculate_cci_signals(group_dt)
                 risk_managed = self.risk_manager.apply(signals, initial_position)
-                if latest_only and not risk_managed.empty:
-                    risk_managed = risk_managed.iloc[[-1]]
                 frames.append(risk_managed)
                 keys.append(t)
 
             if not frames:
                 return pd.DataFrame(index=empty_index)
 
-            return pd.concat(frames, keys=keys, names=['ticker', 'date']).sort_index()
+            combined = pd.concat(frames, keys=keys, names=['ticker', 'date']).sort_index()
+            return self._slice_to_requested_dates(
+                combined, start_date=start_date, end_date=end_date, latest_only=latest_only
+            )
 
         except Exception as e:
             self.logger.error(f"Signal generation failed: {e}")
@@ -205,20 +210,15 @@ class CCIStrategy(BaseStrategy):
             pd.DataFrame: Historical price data with a DateTime index for a single ticker or a MultiIndex 
                           (ticker, date) for multiple tickers.
         """
-        if latest_only:
-            return self.price_repo.get_historical_prices(
-                ticker,
-                lookback=3 * int(self.params['cci_period']),
-                data_source=self.params['data_source']
-            )
-        else:
-            return self.price_repo.get_historical_prices(
-                ticker,
-                lookback=int(self.params['lookback_period']),
-                data_source=self.params['data_source'],
-                from_date=start_date,
-                to_date=end_date
-            )
+        return self._fetch_prices_with_warmup(
+            ticker,
+            warmup_bars=int(self.params['cci_period']) * 2 + 5,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=int(self.params['lookback_period']),
+            latest_only=latest_only,
+            data_source=self.params['data_source'],
+        )
     
     def _validate_data(self, data: pd.DataFrame) -> bool:
         """
@@ -273,8 +273,9 @@ class CCIStrategy(BaseStrategy):
         # Calculate CCI (avoid division by zero by replacing 0 with 1e-6)
         cci = (tp - sma) / (0.015 * mad.replace(0, 1e-6))
         
-        # Prepare DataFrame with necessary columns
+        # Prepare DataFrame with necessary columns (preserve open for gap fills)
         signals = pd.DataFrame({
+            'open': data['open'] if 'open' in data.columns else data['close'],
             'close': data['close'],
             'high': data['high'],
             'low': data['low'],
@@ -292,10 +293,18 @@ class CCIStrategy(BaseStrategy):
         if self.params['long_only']:
             signals.loc[sell, 'signal'] = 0
         
-        # Compute signal strength as the difference between the current CCI and the threshold crossed
-        signals['signal_strength'] = signals['cci'] - np.where(
-            buy, int(self.params['cci_lower_band']),
-            np.where(sell, int(self.params['cci_upper_band']), np.nan)
+        # Non-negative [0, 1] signal strength (fixes unbounded/signed CCI -92..+286 #30)
+        raw_dist = np.where(
+            signals['signal'] == 1,
+            (signals['cci'] - float(self.params['cci_lower_band'])).clip(lower=0.0),
+            np.where(
+                signals['signal'] == -1,
+                (float(self.params['cci_upper_band']) - signals['cci']).clip(lower=0.0),
+                0.0,
+            ),
+        )
+        signals['signal_strength'] = normalize_signal_strength(
+            pd.Series(raw_dist, index=signals.index)
         )
         
         return signals

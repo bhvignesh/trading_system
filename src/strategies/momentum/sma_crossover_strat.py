@@ -7,7 +7,11 @@ from typing import Dict, Optional, Union, List
 
 from src.database.config import DatabaseConfig
 from src.data import DataRetrievalError, PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.strategies.risk_management import RiskManager # Ensure correct import path
 
 # Configure logger for this module
@@ -101,7 +105,7 @@ class SMAStrategy(BaseStrategy):
                 if all_signals.empty:
                     return pd.DataFrame(index=empty_index)
 
-                latest_signal_cols = ['signal', 'strength', 'close', 'short_sma', 'long_sma']
+                latest_signal_cols = ['signal', 'signal_strength', 'strength', 'close', 'short_sma', 'long_sma']
                 for col in latest_signal_cols:
                     if col not in all_signals.columns:
                         all_signals[col] = np.nan
@@ -109,17 +113,16 @@ class SMAStrategy(BaseStrategy):
 
             # --- Mode 2: Backtesting (Full Period - Vectorized + Uniform MultiIndex) ---
             logger.debug(f"Generating full backtest signals for {tickers_list} from {start_date} to {end_date}")
-            try:
-                buffer_days = int(lookback_required * 1.5) + 5
-                buffer_start_dt = pd.to_datetime(start_date) - pd.Timedelta(days=buffer_days)
-                fetch_start_date = buffer_start_dt.strftime('%Y-%m-%d')
-            except Exception as date_err:
-                logger.error(f"Error calculating buffer start date from {start_date}: {date_err}")
-                return pd.DataFrame(index=empty_index)
-
-            data = self.price_repo.get_historical_prices(tickers_list, from_date=fetch_start_date, to_date=end_date)
+            data = self._fetch_prices_with_warmup(
+                tickers_list,
+                warmup_bars=lookback_required,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=max(252, lookback_required + 60),
+                latest_only=False,
+            )
             if data.empty:
-                logger.warning(f"No data retrieved for backtest: {tickers_list} [{fetch_start_date}-{end_date}]")
+                logger.warning(f"No data retrieved for backtest: {tickers_list} [{start_date}-{end_date}]")
                 return pd.DataFrame(index=empty_index)
 
             required_cols = ['open', 'high', 'low', 'close']
@@ -173,11 +176,9 @@ class SMAStrategy(BaseStrategy):
                 signals_list, keys=processed_keys, names=['ticker', 'date']
             ).sort_index()
 
-            original_start_dt = pd.to_datetime(start_date)
-            original_end_dt = pd.to_datetime(end_date)
-            date_level_values = final_signals_unfiltered.index.get_level_values('date')
-            mask = (date_level_values >= original_start_dt) & (date_level_values <= original_end_dt)
-            final_signals = final_signals_unfiltered.loc[mask]
+            final_signals = self._slice_to_requested_dates(
+                final_signals_unfiltered, start_date=start_date, end_date=end_date, latest_only=False
+            )
 
             if final_signals.empty:
                 logger.warning(f"Final signals DataFrame is empty AFTER filtering for dates {start_date} to {end_date}.")
@@ -254,13 +255,17 @@ class SMAStrategy(BaseStrategy):
         df_calc.loc[crossed_above, 'signal'] = 1
         df_calc.loc[crossed_below, 'signal'] = -1
 
-        # Calculate strength
-        df_calc['strength'] = np.where(
-             np.abs(df_calc['close']) > 1e-9,
-            (df_calc['short_sma'] - df_calc['long_sma']) / df_calc['close'],
-             0.0
-        )
-        df_calc['strength'] = df_calc['strength'].fillna(0.0)
+        # Calculate normalized [0, 1] signal_strength (preserving 'strength' alias) (#30)
+        raw_strength = pd.Series(
+            np.where(
+                np.abs(df_calc['close']) > 1e-9,
+                (df_calc['short_sma'] - df_calc['long_sma']) / df_calc['close'],
+                0.0,
+            ),
+            index=df_calc.index,
+        ).fillna(0.0)
+        df_calc['signal_strength'] = normalize_signal_strength(raw_strength)
+        df_calc['strength'] = df_calc['signal_strength']
 
         # Apply long-only constraint
         if self.long_only:

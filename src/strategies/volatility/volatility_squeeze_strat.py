@@ -5,7 +5,11 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from typing import Dict, Optional, Union, List
 from src.data import PriceRepository
-from src.strategies.base_strat import BaseStrategy, normalize_tickers
+from src.strategies.base_strat import (
+    BaseStrategy,
+    normalize_signal_strength,
+    normalize_tickers,
+)
 from src.database.config import DatabaseConfig
 from src.strategies.risk_management import RiskManager
 
@@ -150,14 +154,6 @@ class VolatilitySqueezeStrategy(BaseStrategy):
         if not tickers_list:
             return pd.DataFrame(index=empty_index)
 
-        if start_date or end_date:
-            price_data = self.price_repo.get_historical_prices(tickers_list, from_date=start_date, to_date=end_date)
-        else:
-            price_data = self.price_repo.get_historical_prices(tickers_list, lookback=252)
-        if price_data.empty:
-            return pd.DataFrame(index=empty_index)
-
-        # Define technical indicator parameters.
         bb_period = int(self.params['bb_period'])
         bb_std_val = self.params['bb_std']
         kc_period = int(self.params['kc_period'])
@@ -165,8 +161,18 @@ class VolatilitySqueezeStrategy(BaseStrategy):
         kc_multiplier = self.params['kc_multiplier']
         momentum_period = int(self.params['momentum_period'])
 
-        # Require a minimum number of periods to ensure rolling calculations work.
         min_periods = max(bb_period, kc_period, kc_atr_period, momentum_period) + 10
+
+        price_data = self._fetch_prices_with_warmup(
+            tickers_list,
+            warmup_bars=min_periods,
+            start_date=start_date,
+            end_date=end_date,
+            default_lookback=252,
+            latest_only=latest_only,
+        )
+        if price_data.empty:
+            return pd.DataFrame(index=empty_index)
 
         def process_group(df: pd.DataFrame) -> pd.DataFrame:
             """
@@ -219,13 +225,16 @@ class VolatilitySqueezeStrategy(BaseStrategy):
             res.loc[squeeze_off & (momentum > 0), 'signal'] = 1
             res.loc[squeeze_off & (momentum < 0), 'signal'] = -1
 
-            # Normalize signal strength using the rolling standard deviation of momentum.
+            # Normalize signal strength onto [0, 1]
             res['signal_strength'] = 0.0
             rolling_mom_std = momentum.rolling(window=20).std() + 1e-6
-            res.loc[res['signal'] != 0, 'signal_strength'] = np.abs(momentum[res['signal'] != 0]) / rolling_mom_std[res['signal'] != 0]
-
+            res.loc[res['signal'] != 0, 'signal_strength'] = (
+                np.abs(momentum[res['signal'] != 0]) / rolling_mom_std[res['signal'] != 0]
+            )
             if self.params['long_only']:
+                res.loc[res['signal'] == -1, 'signal_strength'] = 0.0
                 res.loc[res['signal'] == -1, 'signal'] = 0
+            res['signal_strength'] = normalize_signal_strength(res['signal_strength'])
 
             # Drop rows with NaN values due to rolling calculations.
             res = res.dropna(subset=['bb_middle', 'kc_middle', 'momentum'])
@@ -239,15 +248,15 @@ class VolatilitySqueezeStrategy(BaseStrategy):
                 transaction_cost_pct=self.params['transaction_cost_pct']
             )
             risk_df = risk_manager.apply(res.copy(), initial_position=initial_position)
-            # Rename columns from the RiskManager to match conventions.
+            # Keep canonical 'position' and 'mtm_return' columns intact (#23)
             risk_df = risk_df.rename(columns={
                 'return': 'rm_strategy_return',
                 'cumulative_return': 'rm_cumulative_return',
-                'position': 'rm_position',
-                'exit_type': 'rm_action'
+                'exit_type': 'rm_action',
             })
-            # Merge risk-managed columns with the technical indicators.
-            res = res.join(risk_df[['rm_strategy_return', 'rm_cumulative_return', 'rm_position', 'rm_action']])
+            res = res.join(
+                risk_df[['position', 'mtm_return', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action']]
+            )
             return res
 
         results = []
@@ -255,15 +264,16 @@ class VolatilitySqueezeStrategy(BaseStrategy):
         for tick, group in price_data.groupby(level='ticker', sort=False):
             grp_res = process_group(group.droplevel('ticker'))
             if not grp_res.empty:
-                if latest_only:
-                    grp_res = grp_res.iloc[[-1]]
                 results.append(grp_res)
                 keys.append(tick)
 
         if not results:
             return pd.DataFrame(index=empty_index)
 
-        return pd.concat(results, keys=keys, names=['ticker', 'date']).sort_index()
+        combined = pd.concat(results, keys=keys, names=['ticker', 'date']).sort_index()
+        return self._slice_to_requested_dates(
+            combined, start_date=start_date, end_date=end_date, latest_only=latest_only
+        )
 
     def _calculate_atr(self, price_data: pd.DataFrame, period: int = 14) -> pd.Series:
         """

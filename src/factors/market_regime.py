@@ -134,3 +134,35 @@ def compute_market_regime(
         },
         index=closes.index,
     )
+
+
+def compute_vol_managed_multiplier(
+    portfolio_returns: pd.Series,
+    *,
+    target_vol: float = 0.14,
+    vol_window: int = 20,
+    min_exposure: float = 0.25,
+    max_exposure: float = 1.00,
+    annualization_factor: int = 252,
+) -> pd.Series:
+    """Moreira & Muir (2017) strictly causal volatility-managed exposure throttle.
+
+    Scales gross portfolio exposure inversely to trailing ``vol_window`` realized
+    annualized volatility (lagged by 1 bar so close-``t`` realized vol governs
+    day-``t+1`` sizing, zero lookahead) and caps at ``max_exposure`` (never levers
+    above 1.0x by default).
+    """
+    if portfolio_returns is None or portfolio_returns.empty:
+        return pd.Series(dtype=float)
+
+    realized_vol = (
+        portfolio_returns.astype(float)
+        .rolling(vol_window, min_periods=max(5, vol_window // 2))
+        .std(ddof=1)
+        .shift(1)
+        * np.sqrt(float(annualization_factor))
+    )
+    mult = (float(target_vol) / realized_vol.replace(0.0, np.nan)).clip(
+        lower=float(min_exposure), upper=float(max_exposure)
+    )
+    return mult.fillna(float(max_exposure)).astype(float)

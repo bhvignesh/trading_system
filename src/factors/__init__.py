@@ -9,6 +9,7 @@ from src.factors.cross_sectional import (
 from src.factors.market_regime import (
     RegimeConfig,
     compute_market_regime,
+    compute_vol_managed_multiplier,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "CrossSectionalFactorEngine",
     "RegimeConfig",
     "compute_market_regime",
+    "compute_vol_managed_multiplier",
 ]

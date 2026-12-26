@@ -11,6 +11,16 @@ and output clean, continuous scores normalized to ``[-1.0, +1.0]``:
   - ``reversal_5d_sector_neutral``: Sector-demeaned 5-day contrarian reversal.
   - ``low_volatility_bab``: Low realized & downside volatility rank (Frazzini & Pedersen).
   - ``overnight_drift``: 20-day cumulative overnight log-return (Lou, Polk & Skouras).
+  - ``upside_downside_vol``: Log ratio of 126d upside vs. downside semivolatility
+    (Ang, Chen & Xing 2006) — rewards positive volatility asymmetry over crash vol.
+  - ``amihud_liquidity_trend``: Sector-neutral improving rupee liquidity
+    ``-log(Amihud_20d / Amihud_120d)`` (Amihud 2002) — captures institutional sponsorship.
+  - ``peer_industry_momentum``: Leave-one-out peer-industry 126d return
+    (Moskowitz & Grinblatt 1999) — pure cross-asset sector theme rotation (zero self-return).
+  - ``low_downside_beta``: Sector-neutral negative crash-day beta ``-beta^-`` computed
+    strictly on market down-days (Ang, Chen & Xing 2006).
+  - ``pca_idiosyncratic_momentum``: Strictly causal multi-factor Dual-PCA residual
+    information ratio removing top-K rolling statistical eigenfactors (Blitz, Huij & Martens 2011).
   - ``fundamental_quality_value``: Lag-safe (+60-day SEBI filing lag) composite of
     Gross Profitability, Cash-Flow Accruals Quality, Split/FX-Safe FCF/Assets +
     FX-guarded FCF Yield, and Non-Financial Low Leverage, coalescing yfinance `.NS`
@@ -43,8 +53,81 @@ CROSS_SECTIONAL_FACTORS: Tuple[str, ...] = (
     "reversal_5d_sector_neutral",
     "low_volatility_bab",
     "overnight_drift",
+    "upside_downside_vol",
+    "amihud_liquidity_trend",
+    "peer_industry_momentum",
+    "low_downside_beta",
+    "pca_idiosyncratic_momentum",
     "fundamental_quality_value",
 )
+
+
+def _compute_pca_idiosyncratic_momentum(
+    rets: pd.DataFrame,
+    lookback: int = 126,
+    skip_recent: int = 10,
+    n_components: int = 5,
+    rebalance_step: int = 5,
+) -> pd.DataFrame:
+    """Strictly causal rolling Dual-PCA idiosyncratic residual momentum.
+
+    Uses the ``(T x T)`` Gram matrix ``G = Z_dm @ Z_dm.T`` eigendecomposition
+    (mathematically identical to SVD top-K factor extraction, ~50x faster when
+    ``T << N``) on trailing ``lookback`` daily returns up to close ``t``:
+      1. Estimates top-K common statistical factor realizations ``U_k`` from
+         demeaned, volatility-standardized returns (removing market + sector/style factors).
+      2. Projects raw vol-standardized returns onto ``U_k`` so idiosyncratic
+         residuals retain each stock's true alpha drift.
+      3. Scores each stock by its residual information ratio ``mean(e) / std(e)``
+         skipping the last ``skip_recent`` bars to avoid microstructure noise.
+    """
+    arr = rets.to_numpy(dtype=float)
+    n_t, n_s = arr.shape
+    scores = np.full((n_t, n_s), np.nan, dtype=float)
+    min_obs = max(30, int(lookback * 0.80))
+
+    for t in range(lookback, n_t, max(1, int(rebalance_step))):
+        win = arr[t - lookback : t + 1]
+        valid_cols = np.sum(np.isfinite(win), axis=0) >= min_obs
+        n_valid = int(np.sum(valid_cols))
+        if n_valid < 6:
+            continue
+
+        w_sub = win[:, valid_cols]
+        col_stds = np.nanstd(w_sub, axis=0)
+        good_std = np.isfinite(col_stds) & (col_stds > 1e-6)
+        idx_cols = np.where(valid_cols)[0][good_std]
+        if len(idx_cols) < 6:
+            continue
+
+        w_clean = np.where(np.isfinite(win[:, idx_cols]), win[:, idx_cols], 0.0)
+        sd = col_stds[good_std]
+        z_mat = w_clean / sd
+        z_dm = z_mat - np.mean(z_mat, axis=0, keepdims=True)
+
+        try:
+            gram = z_dm @ z_dm.T
+            eigvals, eigvecs = np.linalg.eigh(gram)
+        except np.linalg.LinAlgError:
+            continue
+
+        k = min(int(n_components), max(1, len(idx_cols) // 3), len(eigvals) - 1)
+        if k < 1:
+            continue
+
+        u_k = eigvecs[:, -k:]
+        betas = u_k.T @ z_mat
+        resid = z_mat - u_k @ betas
+
+        eval_resid = resid[:-skip_recent] if (skip_recent > 0 and resid.shape[0] > skip_recent + 5) else resid
+        r_mean = np.mean(eval_resid, axis=0)
+        r_std = np.std(eval_resid, axis=0)
+        ir = r_mean / np.where(r_std > 1e-6, r_std, np.nan)
+
+        end_fill = min(n_t, t + max(1, int(rebalance_step)))
+        scores[t:end_fill, idx_cols] = ir
+
+    return pd.DataFrame(scores, index=rets.index, columns=rets.columns)
 
 
 def _rank_normalize_wide(
@@ -186,6 +269,83 @@ class CrossSectionalFactorEngine:
             ov_log = np.log(ratio)
             ov_20d = ov_log.rolling(20, min_periods=15).sum()
             results["overnight_drift"] = _rank_normalize_wide(ov_20d, groups=tiers)
+
+        # 7. Upside vs. Downside Semivolatility Asymmetry (Ang, Chen & Xing 2006)
+        if "upside_downside_vol" in requested:
+            up_sq = pd.DataFrame(
+                np.where(rets > 0.0, rets ** 2, 0.0), index=rets.index, columns=rets.columns
+            )
+            dn_sq = pd.DataFrame(
+                np.where(rets < 0.0, rets ** 2, 0.0), index=rets.index, columns=rets.columns
+            )
+            up_vol = np.sqrt(up_sq.rolling(126, min_periods=63).mean())
+            dn_vol = np.sqrt(dn_sq.rolling(126, min_periods=63).mean())
+            ud_log = np.log((up_vol + 1e-6) / (dn_vol + 1e-6))
+            results["upside_downside_vol"] = _rank_normalize_wide(ud_log, groups=tiers)
+
+        # 8. Amihud Liquidity Improvement Trend (Amihud 2002)
+        if "amihud_liquidity_trend" in requested:
+            volume = panels.get("volume")
+            if volume is not None and not volume.empty:
+                turnover = (close * volume.astype(float).clip(lower=0.0)).replace(0.0, np.nan)
+                amihud_daily = rets.abs() / turnover
+                amihud_20 = amihud_daily.rolling(20, min_periods=12).mean()
+                amihud_120 = amihud_daily.rolling(120, min_periods=60).mean()
+                liq_imp = -np.log((amihud_20 + 1e-12) / (amihud_120 + 1e-12))
+                results["amihud_liquidity_trend"] = _rank_normalize_wide(
+                    liq_imp, groups=sectors if sectors else tiers
+                )
+
+        # 9. Leave-One-Out Peer Industry Momentum (Moskowitz & Grinblatt 1999)
+        if "peer_industry_momentum" in requested:
+            ret_126 = close.pct_change(126, fill_method=None)
+            ind_mom = pd.DataFrame(np.nan, index=close.index, columns=close.columns)
+            if sectors:
+                sec_series = pd.Series({c: sectors.get(str(c), "Unknown") for c in close.columns})
+                for sec, grp_idx in sec_series.groupby(sec_series).groups.items():
+                    grp_cols = list(grp_idx)
+                    if sec == "Unknown" or len(grp_cols) < 3:
+                        continue
+                    sub = ret_126[grp_cols]
+                    row_sum = sub.sum(axis=1)
+                    row_cnt = sub.notna().sum(axis=1)
+                    for c in grp_cols:
+                        loo_cnt = row_cnt - sub[c].notna().astype(int)
+                        loo_sum = row_sum - sub[c].fillna(0.0)
+                        ind_mom[c] = np.where(
+                            loo_cnt >= 2, loo_sum / loo_cnt.replace(0, np.nan), np.nan
+                        )
+            else:
+                # Fallback to leave-one-out universe momentum when sector map is absent
+                row_sum = ret_126.sum(axis=1)
+                row_cnt = ret_126.notna().sum(axis=1)
+                for c in close.columns:
+                    loo_cnt = row_cnt - ret_126[c].notna().astype(int)
+                    loo_sum = row_sum - ret_126[c].fillna(0.0)
+                    ind_mom[c] = np.where(
+                        loo_cnt >= 2, loo_sum / loo_cnt.replace(0, np.nan), np.nan
+                    )
+            results["peer_industry_momentum"] = _rank_normalize_wide(ind_mom, groups=tiers)
+
+        # 10. Low Downside Beta (-beta^- computed strictly on market down days)
+        if "low_downside_beta" in requested:
+            mkt_ret = rets.mean(axis=1, skipna=True)
+            down_mkt = mkt_ret < 0.0
+            mkt_dn = mkt_ret.where(down_mkt)
+            r_dn = rets.where(down_mkt, np.nan)
+            mkt_dn_var = mkt_dn.rolling(126, min_periods=30).var(ddof=1).replace(0.0, np.nan)
+            cov_dn = r_dn.rolling(126, min_periods=30).cov(mkt_dn)
+            downside_beta = cov_dn.div(mkt_dn_var, axis=0).clip(-3.0, 4.0)
+            results["low_downside_beta"] = _rank_normalize_wide(
+                -downside_beta, groups=sectors if sectors else tiers
+            )
+
+        # 11. Multi-Factor Dual-PCA Idiosyncratic Momentum (Blitz, Huij & Martens 2011)
+        if "pca_idiosyncratic_momentum" in requested:
+            pca_raw = _compute_pca_idiosyncratic_momentum(
+                rets, lookback=126, skip_recent=10, n_components=5, rebalance_step=5
+            )
+            results["pca_idiosyncratic_momentum"] = _rank_normalize_wide(pca_raw, groups=tiers)
 
         return results
 

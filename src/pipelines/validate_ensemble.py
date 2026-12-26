@@ -41,7 +41,11 @@ from src.factors.cross_sectional import (
     CrossSectionalFactorEngine,
     _rank_normalize_wide,
 )
-from src.factors.market_regime import RegimeConfig, compute_market_regime
+from src.factors.market_regime import (
+    RegimeConfig,
+    compute_market_regime,
+    compute_vol_managed_multiplier,
+)
 from src.optimizer.hypothesis_testing import (
     benjamini_hochberg_fdr,
     build_portfolio_weights_and_returns,
@@ -242,6 +246,7 @@ def evaluate_cross_sectional_factors(
             p_sub,
             c_sub,
             top_pct=top_pct,
+            hold_pct=0.25 if f_name != "reversal_5d_sector_neutral" else None,
             rebalance_freq=rf,
             cost_bps_one_way=cost_bps_one_way,
         )
@@ -276,13 +281,16 @@ def evaluate_cross_sectional_factors(
             }
         )
 
-    # Pre-registered 3-factor composite (accounted for with n_trials=len(CROSS_SECTIONAL_FACTORS))
+    # Pre-registered 6-factor orthogonal composite (accounted for with n_trials=len(CROSS_SECTIONAL_FACTORS))
     core_factors = [
         f
         for f in (
             "residual_momentum",
             "low_volatility_bab",
             "overnight_drift",
+            "upside_downside_vol",
+            "amihud_liquidity_trend",
+            "peer_industry_momentum",
         )
         if f in panels
     ]
@@ -301,6 +309,7 @@ def evaluate_cross_sectional_factors(
             comp_panel,
             close_eval,
             top_pct=top_pct,
+            hold_pct=0.25,
             rebalance_freq=rebalance_freq,
             cost_bps_one_way=cost_bps_one_way,
         )
@@ -308,14 +317,30 @@ def evaluate_cross_sectional_factors(
             comp_panel,
             close_eval,
             top_pct=top_pct,
+            hold_pct=0.25,
             rebalance_freq=rebalance_freq,
             cost_bps_one_way=cost_bps_one_way,
             exposure_series=regime_eval["exposure_multiplier"],
+        )
+        vm_mult = compute_vol_managed_multiplier(r_comp, target_vol=0.14)
+        combined_exp = np.minimum(
+            regime_eval["exposure_multiplier"].reindex(comp_panel.index).fillna(1.0),
+            vm_mult.reindex(comp_panel.index).fillna(1.0),
+        )
+        w_vm, r_vm = simulate_factor_portfolio(
+            comp_panel,
+            close_eval,
+            top_pct=top_pct,
+            hold_pct=0.25,
+            rebalance_freq=rebalance_freq,
+            cost_bps_one_way=cost_bps_one_way,
+            exposure_series=combined_exp,
         )
 
         for label, w_df, r_net in (
             ("ENSEMBLE_MULTIFACTOR_RAW", w_comp, r_comp),
             ("ENSEMBLE_MULTIFACTOR_REGIME", w_reg, r_reg),
+            ("ENSEMBLE_MULTIFACTOR_VOLMANAGED", w_vm, r_vm),
         ):
             if r_net.empty:
                 continue

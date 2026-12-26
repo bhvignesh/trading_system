@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      - name: Static syntax & undefined-name check (ruff)
+        run: uv run ruff check src/ tests/ main.py
+
+      - name: Type check core packages (mypy)
+        run: uv run mypy src/data src/allocator src/factors src/config
+
+      - name: Run test suite with coverage
+        run: uv run pytest -q --cov=src --cov-report=term-missing

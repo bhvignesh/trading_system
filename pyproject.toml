@@ -1,11 +1,16 @@
 [project]
 name = "trading-system"
 version = "0.1.0"
-description = ""
+description = "Quantitative trading research, strategy backtesting, factor modeling, and portfolio allocation engine"
 readme = "README.md"
 authors = [{ name = "Vignesh Pai B H" }]
 requires-python = ">=3.11,<3.14"
 dependencies = [
+    "pandas>=2.2.0,<3.0",
+    "numpy>=2.0.0,<3.0",
+    "tqdm>=4.66.0,<5.0",
+    "scikit-learn>=1.5.0,<2.0",
+    "statsmodels>=0.14.0,<1.0",
     "yfinance>=0.2.51,<0.3",
     "beautifulsoup4>=4.12.3,<5.0",
     "requests>=2.32.3,<3.0",
@@ -28,6 +33,9 @@ dependencies = [
 [dependency-groups]
 dev = [
     "ipykernel>=6.29.5,<7.0",
+    "ruff>=0.8.0,<1.0",
+    "mypy>=1.13.0,<2.0",
+    "pytest-cov>=6.0.0,<7.0",
 ]
 
 [tool.uv]
@@ -35,3 +43,17 @@ package = false
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false

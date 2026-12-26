@@ -26,6 +26,7 @@ import pandas as pd
 from src.config.logging_config import configure_logging
 from src.config.settings import (
     DEFAULT_ARTIFACTS_DIR,
+    INDIA_RISK_FREE_RATE_ANNUAL,
     OOS_END,
     OOS_START,
     TRAIN_START,
@@ -33,7 +34,7 @@ from src.config.settings import (
     VAL_START,
 )
 from src.data import PriceRepository, QueryExecutor, StrategyParamsRepository, TTLCache
-from src.data.returns import compute_safe_returns
+from src.data.returns import compute_buy_and_hold_returns, compute_safe_returns
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
 from src.factors.cross_sectional import (
@@ -71,16 +72,22 @@ def simulate_factor_portfolio(
     rebalance_freq: int = 5,
     cost_bps_one_way: float = 15.0,
     exposure_series: Optional[pd.Series] = None,
+    credit_cash_rf: bool = True,
+    rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
+    annualization_factor: int = 252,
 ) -> Tuple[pd.DataFrame, pd.Series]:
     """Simulate a realistic long-only top-quantile factor portfolio with weight drift.
 
     Strictly zero lookahead & realistic turnover:
       - Factor rank computed at close ``t`` sets target weights applied at close ``t``
-        to earn ``t -> t+1`` returns (1-bar lag).
+        to earn ``t -> t+1`` returns (1-bar lag), including charging the initial
+        ``t = 0`` portfolio initiation cost on the first invested bar (#71).
       - Between rebalance dates, portfolio weights drift naturally with realized
         asset returns (``w_post = w_pre * (1 + r) / (1 + r_p)``) with ZERO phantom
         rebalancing; on rebalance dates (or regime multiplier shifts), turnover is
         measured against drifted pre-trade weights and charged ``cost_bps_one_way``.
+      - When ``credit_cash_rf=True`` (default, #46), uninvested cash earns daily
+        T-bill yield ``(1 - gross_invested) * rf_daily``.
     """
     common_idx = factor_panel.index.intersection(close_wide.index)
     common_cols = factor_panel.columns.intersection(close_wide.columns)
@@ -108,6 +115,11 @@ def simulate_factor_portfolio(
         exp_vals = np.ones(n_rows, dtype=float)
 
     cost_rate = max(0.0, float(cost_bps_one_way)) / 10_000.0
+    rf_daily = (
+        float((1.0 + rf_annual) ** (1.0 / annualization_factor) - 1.0)
+        if (credit_cash_rf and rf_annual != 0.0)
+        else 0.0
+    )
 
     # Simulate day-by-day with realistic weight drift between rebalances.
     # Weights decided at close t-1 are held over day t (earning ret_vals[t]).
@@ -116,13 +128,16 @@ def simulate_factor_portfolio(
     current_w = np.zeros(n_cols, dtype=float)
     held_mask = np.zeros(n_cols, dtype=bool)
     prev_exp = exp_vals[0]
+    pending_init_cost = 0.0
 
     for t in range(n_rows):
         if t > 0:
-            # Step 1: Earn day-t return on current_w (decided at close t-1)
+            # Step 1: Earn day-t return on current_w (decided at close t-1) + idle cash Rf
             held_weights[t] = current_w
             r_t = ret_vals[t]
-            gross_r = float(np.dot(current_w, r_t))
+            gross_invested = min(1.0, float(np.sum(np.abs(current_w))))
+            cash_yield = max(0.0, 1.0 - gross_invested) * rf_daily
+            gross_r = float(np.dot(current_w, r_t)) + cash_yield
             # Step 2: Drift weights by realized returns to get pre-rebalance close-t weights
             denom = max(1e-9, 1.0 + gross_r)
             drifted_w = current_w * (1.0 + r_t) / denom
@@ -169,8 +184,15 @@ def simulate_factor_portfolio(
         else:
             current_w = drifted_w
 
-        if t > 0:
-            net_rets[t] = gross_r - tx_cost
+        if t == 0:
+            # Carry initial t=0 buy-in cost onto first return bar so it is never dropped (#71)
+            pending_init_cost = tx_cost
+        else:
+            if pending_init_cost > 0.0:
+                net_rets[t] = (1.0 - pending_init_cost) * (1.0 + gross_r) - 1.0 - tx_cost
+                pending_init_cost = 0.0
+            else:
+                net_rets[t] = gross_r - tx_cost
 
     held_df = pd.DataFrame(held_weights[1:], index=common_idx[1:], columns=common_cols)
     net_series = pd.Series(net_rets[1:], index=common_idx[1:], dtype=float)
@@ -218,7 +240,7 @@ def evaluate_cross_sectional_factors(
     eval_end = pd.to_datetime(end_date)
     close_eval = close_wide.loc[eval_start:eval_end]
     rets_eval = compute_safe_returns(close_eval)
-    bnh_eval = rets_eval.mean(axis=1, skipna=True).dropna()
+    bnh_eval = compute_buy_and_hold_returns(close_eval)
     regime_eval = regime_df.loc[eval_start:eval_end]
 
     factor_returns: Dict[str, pd.Series] = {}
@@ -417,7 +439,7 @@ def audit_technical_ensemble_and_neff(
             all_tickers, from_date=start_date, to_date=end_date
         )
         close_wide = CrossSectionalFactorEngine._pivot_ohlcv(prices)["close"]
-        bnh_rets = compute_safe_returns(close_wide).mean(axis=1, skipna=True).dropna()
+        bnh_rets = compute_buy_and_hold_returns(close_wide)
 
         tier_tickers = {
             tier: resolve_scope_tickers(engine, "market_cap", tier)

@@ -131,7 +131,7 @@ class PerformanceEvaluator:
 
         metrics["harmonic_mean"] = PerformanceEvaluator.harmonic_mean(metrics)
         metrics["composite_risk_adjusted"] = PerformanceEvaluator.composite_risk_adjusted(metrics)
-        metrics["active_days"] = float((returns.abs() > 1e-12).sum())
+        metrics["active_days"] = float((excess_returns.abs() > 1e-12).sum())
 
         for k, v in metrics.items():
             if not np.isfinite(v):
@@ -146,7 +146,7 @@ class PerformanceEvaluator:
         allocation_rule: str = "equal_weight_active",
         max_weight: Optional[float] = None,
         rebalance_cost_bps: float = 15.0,
-        credit_cash_rf: bool = False,
+        credit_cash_rf: bool = True,
         rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
         annualization_factor: int = 252,
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.DataFrame, pd.DataFrame]:
@@ -321,7 +321,7 @@ class PerformanceEvaluator:
         max_weight: Optional[float] = None,
         rebalance_cost_bps: float = 15.0,
         rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
-        credit_cash_rf: bool = False,
+        credit_cash_rf: bool = True,
     ) -> MetricsDict:
         """Calculate performance metrics for a single- or multi-asset portfolio."""
         if not signals_dict:
@@ -349,6 +349,7 @@ class PerformanceEvaluator:
                 annualization_factor=annualization_factor,
                 ticker_name=ticker,
                 rf_annual=rf_annual,
+                credit_cash_rf=credit_cash_rf,
             )
             metrics_single["signal_accuracy"] = PerformanceEvaluator._single_signal_accuracy(
                 df_single
@@ -435,11 +436,15 @@ class PerformanceEvaluator:
         annualization_factor: int = 252,
         ticker_name: Optional[str] = None,
         rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
+        credit_cash_rf: bool = True,
     ) -> MetricsDict:
         """Calculate performance metrics for a single asset strategy simulation.
 
         Uses ``mtm_return`` directly when provided by ``RiskManager``; otherwise
-        falls back to gap-safe close-to-close ``position.shift(1) * ret``.
+        falls back to gap-safe close-to-close ``position.shift(1) * ret``. When
+        ``credit_cash_rf=True`` (default, #46), flat/uninvested cash days earn
+        ``rf_daily`` so cash earns T-bill yield rather than suffering phantom
+        negative excess returns.
         """
         if df.empty or "position" not in df.columns or "close" not in df.columns:
             logger.warning("Invalid input data for single-asset performance calculation")
@@ -449,17 +454,34 @@ class PerformanceEvaluator:
                 if k != "signal_accuracy"
             }
 
+        pos_series = df["position"].fillna(0.0)
+        pos_prev = pos_series.shift(1).fillna(0.0)
+        rf_daily = (
+            float((1.0 + rf_annual) ** (1.0 / annualization_factor) - 1.0)
+            if (credit_cash_rf and rf_annual != 0.0)
+            else 0.0
+        )
+
         if "mtm_return" in df.columns:
             strategy_returns = pd.to_numeric(df["mtm_return"], errors="coerce").fillna(0.0)
+            if rf_daily != 0.0:
+                if "target_position" in df.columns:
+                    tgt_prev = df["target_position"].shift(1).fillna(0.0)
+                    is_flat = (pos_prev == 0.0) & (tgt_prev == 0.0) & (strategy_returns.abs() <= 1e-12)
+                else:
+                    is_flat = (pos_prev == 0.0) & (pos_series == 0.0) & (strategy_returns.abs() <= 1e-12)
+                strategy_returns = strategy_returns.where(~is_flat, rf_daily)
         else:
             daily_ret = compute_safe_returns(df["close"])
-            strategy_returns = (daily_ret * df["position"].shift(1)).fillna(0.0)
+            strategy_returns = (daily_ret * pos_prev).fillna(0.0)
+            if rf_daily != 0.0:
+                is_flat = pos_prev == 0.0
+                strategy_returns = strategy_returns.where(~is_flat, rf_daily)
 
         metrics = PerformanceEvaluator._calculate_metrics_from_returns(
             strategy_returns, annualization_factor, rf_annual=rf_annual
         )
-        pos_series = df["position"].fillna(0.0)
-        trade_entries = (pos_series != pos_series.shift(1).fillna(0.0)) & (pos_series != 0.0)
+        trade_entries = (pos_series != pos_prev) & (pos_series != 0.0)
         metrics["num_trades"] = float(trade_entries.sum())
 
         if mlflow.active_run():

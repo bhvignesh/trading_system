@@ -34,7 +34,7 @@ from src.data import (
     StrategyParamsRepository,
     TTLCache,
 )
-from src.data.returns import compute_safe_returns
+from src.data.returns import compute_buy_and_hold_returns
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
 from src.optimizer.hypothesis_testing import (
@@ -80,7 +80,7 @@ def _compute_benchmark_daily_returns(
         close_wide = prices["close"].unstack(level=0).sort_index()
     else:
         close_wide = prices[["close"]].sort_index()
-    return compute_safe_returns(close_wide).mean(axis=1, skipna=True).dropna()
+    return compute_buy_and_hold_returns(close_wide)
 
 
 def run_significance_audit(

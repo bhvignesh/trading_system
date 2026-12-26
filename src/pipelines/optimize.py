@@ -39,7 +39,7 @@ from src.config.settings import (
     VAL_START,
 )
 from src.data import PriceRepository, QueryExecutor, StrategyParamsRepository
-from src.data.returns import compute_safe_returns
+from src.data.returns import compute_buy_and_hold_returns
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
 from src.optimizer.performance_evaluator import PerformanceEvaluator
@@ -345,7 +345,7 @@ def compute_equal_weight_benchmark(
     else:
         close_wide = prices[["close"]].sort_index()
 
-    daily_rets = compute_safe_returns(close_wide).mean(axis=1, skipna=True).dropna()
+    daily_rets = compute_buy_and_hold_returns(close_wide)
     if daily_rets.empty:
         return None
 

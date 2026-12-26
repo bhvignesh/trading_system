@@ -254,9 +254,12 @@ class CrossSectionalFactorEngine:
             results["reversal_5d_sector_neutral"] = _rank_normalize_wide(-rel_5d)
 
         # 5. Low-Volatility / Betting Against Beta (Frazzini & Pedersen 2014)
+        # Uses true downside semideviation sqrt(mean(min(r, 0)^2)) rather than std of
+        # clipped returns (#70), preserving NaNs for missing bars.
         if "low_volatility_bab" in requested:
             vol60 = rets.rolling(60, min_periods=40).std(ddof=1)
-            down_vol60 = rets.clip(upper=0.0).rolling(60, min_periods=40).std(ddof=1)
+            dn_sq60 = rets.clip(upper=0.0).pow(2)
+            down_vol60 = np.sqrt(dn_sq60.rolling(60, min_periods=40).mean())
             r_vol = _rank_normalize_wide(-vol60, groups=tiers)
             r_dvol = _rank_normalize_wide(-down_vol60, groups=tiers)
             results["low_volatility_bab"] = _rank_normalize_wide(
@@ -271,13 +274,10 @@ class CrossSectionalFactorEngine:
             results["overnight_drift"] = _rank_normalize_wide(ov_20d, groups=tiers)
 
         # 7. Upside vs. Downside Semivolatility Asymmetry (Ang, Chen & Xing 2006)
+        # Uses clip().pow(2) so NaN returns remain NaN instead of diluting rolling means (#92).
         if "upside_downside_vol" in requested:
-            up_sq = pd.DataFrame(
-                np.where(rets > 0.0, rets ** 2, 0.0), index=rets.index, columns=rets.columns
-            )
-            dn_sq = pd.DataFrame(
-                np.where(rets < 0.0, rets ** 2, 0.0), index=rets.index, columns=rets.columns
-            )
+            up_sq = rets.clip(lower=0.0).pow(2)
+            dn_sq = rets.clip(upper=0.0).pow(2)
             up_vol = np.sqrt(up_sq.rolling(126, min_periods=63).mean())
             dn_vol = np.sqrt(dn_sq.rolling(126, min_periods=63).mean())
             ud_log = np.log((up_vol + 1e-6) / (dn_vol + 1e-6))
@@ -573,9 +573,21 @@ class CrossSectionalFactorEngine:
         factor_panels: Dict[str, pd.DataFrame],
         *,
         factor_weights: Optional[Dict[str, float]] = None,
-        top_quantile_threshold: float = 0.20,
+        top_pct: float = 0.10,
+        top_quantile_threshold: Optional[float] = None,
     ) -> pd.DataFrame:
-        """Convert latest date of factor panels into ``SignalStrengthAllocator`` long format."""
+        """Convert latest date of factor panels into ``SignalStrengthAllocator`` long format.
+
+        Rank-normalized scores live uniformly on ``[-1, +1]``, so selecting the
+        top/bottom ``top_pct`` quantile requires ``|score| >= 1 - 2 * top_pct``
+        (e.g., ``top_pct=0.10`` -> ``0.80``, matching ``simulate_factor_portfolio``; #56).
+        Passing ``top_quantile_threshold`` overrides the raw score cutoff explicitly.
+        """
+        score_cutoff = (
+            float(top_quantile_threshold)
+            if top_quantile_threshold is not None
+            else float(1.0 - 2.0 * np.clip(top_pct, 0.01, 0.49))
+        )
         rows: List[Dict] = []
         for f_name, panel in factor_panels.items():
             if panel is None or panel.empty:
@@ -592,9 +604,9 @@ class CrossSectionalFactorEngine:
             )
             for tk, score in last_series.items():
                 s = float(np.clip(score, -1.0, 1.0))
-                if s >= top_quantile_threshold:
+                if s >= score_cutoff:
                     sig = 1
-                elif s <= -top_quantile_threshold:
+                elif s <= -score_cutoff:
                     sig = -1
                 else:
                     sig = 0

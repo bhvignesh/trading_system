@@ -452,7 +452,7 @@ def generate_daily_signals(
 
                 f_weights_map = {f: float(factor_weight) for f in panels}
                 factor_df = f_engine.latest_signals_frame(
-                    panels, factor_weights=f_weights_map, top_quantile_threshold=0.20
+                    panels, factor_weights=f_weights_map, top_pct=0.10
                 )
                 if not factor_df.empty:
                     all_frames.append(factor_df)
@@ -610,8 +610,15 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
             price_repo = PriceRepository(QueryExecutor(engine), cache=shared_cache)
             vols_map, latest_closes = compute_trailing_volatility_and_close(price_repo, tickers)
             closes_map.update(latest_closes)
+            # Compute market regime on the broad global universe rather than a narrow
+            # --market-cap-tier slice (#92).
+            regime_tickers = (
+                resolve_scope_tickers(engine, "global", "*")
+                if args.market_cap_tier
+                else tickers
+            ) or tickers
             regime_state = (
-                compute_latest_market_regime(price_repo, tickers)
+                compute_latest_market_regime(price_repo, regime_tickers)
                 if not args.no_regime_throttle
                 else {"regime": "DISABLED", "exposure_multiplier": 1.0}
             )

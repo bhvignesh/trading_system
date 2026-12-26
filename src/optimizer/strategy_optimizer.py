@@ -200,6 +200,8 @@ class StrategyOptimizer:
         strategy_instance: Any,
         fold_start: pd.Timestamp,
         fold_end: pd.Timestamp,
+        *,
+        raise_on_error: bool = False,
     ) -> Dict[str, pd.DataFrame]:
         try:
             df_signals_raw = strategy_instance.generate_signals(
@@ -284,6 +286,8 @@ class StrategyOptimizer:
                 f"Error generating signals batch for fold {fold_start.date()}-{fold_end.date()}: {e}"
             )
             logger.error(traceback.format_exc())
+            if raise_on_error:
+                raise
             return {}
 
     def close(self) -> None:
@@ -355,7 +359,9 @@ class StrategyOptimizer:
 
         try:
             strategy_instance = self._create_strategy(params)
-            signals_dict = self._generate_signals_batch(strategy_instance, fold_start, fold_end)
+            signals_dict = self._generate_signals_batch(
+                strategy_instance, fold_start, fold_end, raise_on_error=True
+            )
 
             if not signals_dict:
                 zero_portfolio_metrics = {
@@ -638,8 +644,8 @@ class StrategyOptimizer:
             is_no_effective_trade = (
                 (
                     np.isclose(avg_portfolio_metrics.get("annualized_volatility", 0.0), 0.0, atol=1e-7)
-                    and np.isclose(avg_portfolio_metrics.get("cumulative_return", 0.0), 0.0, atol=1e-7)
                     and np.isclose(avg_portfolio_metrics.get("max_drawdown", 0.0), 0.0, atol=1e-7)
+                    and avg_portfolio_metrics.get("active_days", 0.0) <= 0.0
                 )
                 or (
                     self.min_trades > 0

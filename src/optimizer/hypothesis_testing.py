@@ -493,6 +493,7 @@ def evaluate_ensemble_significance(
     block_size: int = 5,
     n_bootstrap: int = 2000,
     annualization_factor: int = 252,
+    min_annualize_days: int = 60,
 ) -> Dict[str, float]:
     """Evaluate a single blended portfolio return stream against its benchmark."""
     aligned = pd.concat(
@@ -505,13 +506,16 @@ def evaluate_ensemble_significance(
     r_bnh = aligned["bnh"]
     n = len(r_ens)
     rf_d = _daily_rf(rf_annual, annualization_factor)
+    min_ann = max(1, int(min_annualize_days))
 
     cum_ens = float((1.0 + r_ens).prod() - 1.0)
-    ann_ens = (
-        float((1.0 + cum_ens) ** (annualization_factor / n) - 1.0)
-        if (1.0 + cum_ens) > 0
-        else -1.0
-    )
+    if (1.0 + cum_ens) <= 0:
+        ann_ens = -1.0
+    elif n < min_ann:
+        # GIPS-compliant short-window guard (#92): avoid geometric extrapolation on < 60d slices
+        ann_ens = cum_ens
+    else:
+        ann_ens = float((1.0 + cum_ens) ** (annualization_factor / n) - 1.0)
     vol_ens = float(r_ens.std(ddof=1) * np.sqrt(annualization_factor))
     down_rms = float(
         np.sqrt(np.mean(np.minimum(r_ens.to_numpy(dtype=float) - rf_d, 0.0) ** 2))
@@ -523,11 +527,12 @@ def evaluate_ensemble_significance(
     calmar = float(ann_ens / abs(max_dd)) if abs(max_dd) > 1e-12 else 0.0
 
     cum_bnh = float((1.0 + r_bnh).prod() - 1.0)
-    ann_bnh = (
-        float((1.0 + cum_bnh) ** (annualization_factor / n) - 1.0)
-        if (1.0 + cum_bnh) > 0
-        else -1.0
-    )
+    if (1.0 + cum_bnh) <= 0:
+        ann_bnh = -1.0
+    elif n < min_ann:
+        ann_bnh = cum_bnh
+    else:
+        ann_bnh = float((1.0 + cum_bnh) ** (annualization_factor / n) - 1.0)
     wealth_bnh = (1.0 + r_bnh).cumprod()
     bnh_max_dd = float((wealth_bnh / wealth_bnh.cummax() - 1.0).min())
 

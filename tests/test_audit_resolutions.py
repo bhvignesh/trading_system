@@ -201,7 +201,7 @@ def test_issue_20_and_21_risk_manager_gap_short_and_portfolio_cap():
             index=dates[:3],
         )
     weights_df, _, port_rets, _, _ = PerformanceEvaluator.build_portfolio_series(
-        sig_map, max_weight=0.10, rebalance_cost_bps=0.0
+        sig_map, max_weight=0.10, rebalance_cost_bps=0.0, credit_cash_rf=False
     )
     assert float(weights_df.abs().max().max()) <= 0.10 + 1e-9
     # Day 1 return with 10% weight on +10% stock == +1.0% (NOT +10%!)

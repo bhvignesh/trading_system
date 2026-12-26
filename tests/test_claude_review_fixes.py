@@ -294,7 +294,7 @@ def test_issue_43_portfolio_captures_same_day_stop_loss_without_survival_lookahe
     assert np.isclose(out_b.loc[dates[1], "mtm_return"], -0.05, atol=1e-9)
 
     _, _, port_rets, _, _ = PerformanceEvaluator.build_portfolio_series(
-        {"A.NS": out_a, "B.NS": out_b}, rebalance_cost_bps=0.0
+        {"A.NS": out_a, "B.NS": out_b}, rebalance_cost_bps=0.0, credit_cash_rf=False
     )
     # Day 1 portfolio return MUST be 0.5*(+0.10) + 0.5*(-0.05) = +0.025 (NOT +0.10!)
     assert np.isclose(port_rets.loc[dates[1]], 0.025, atol=1e-9)
@@ -372,22 +372,8 @@ def test_issue_55_walk_forward_cv_rejects_partial_fold_failure_and_supports_seed
         seed=1337,
     ) as opt:
         assert opt.seed == 1337
-        # Simulate fold 0 ok, fold 1 error
-        with patch.object(
-            opt,
-            "_evaluate_fold",
-            side_effect=[
-                {
-                    "status": "ok",
-                    "fold": 0,
-                    "portfolio_metrics": {"composite_risk_adjusted": 1.5},
-                    "portfolio_returns": pd.Series(dtype=float),
-                    "ticker_metrics": {},
-                },
-                {"status": "error", "fold": 1, "error": "boom"},
-            ],
-        ):
-            pf, tk = opt.walk_forward_cv({"x": 1})
+        # Real raising strategy on fold 2 must NOT be swallowed into status='ok' (#55)
+        pf, tk = opt.walk_forward_cv({"x": 1})
         assert pf is None and tk is None
 
 

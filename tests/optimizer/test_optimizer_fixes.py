@@ -96,9 +96,9 @@ def test_portfolio_metrics_uses_risk_managed_position_and_drops_day_zero():
     )
     df_b = df_a.copy()
 
-    # Zero-cost mode reproduces exact theoretical 1.1 * 1.1 - 1 = 0.21
+    # Zero-cost, no-cash-yield mode reproduces exact theoretical 1.1 * 1.1 - 1 = 0.21
     metrics = PortfolioEvaluator.compute_portfolio_metrics(
-        {"A.NS": df_a, "B.NS": df_b}, rebalance_cost_bps=0.0
+        {"A.NS": df_a, "B.NS": df_b}, rebalance_cost_bps=0.0, credit_cash_rf=False
     )
     assert np.isclose(metrics["cumulative_return"], 0.21, rtol=1e-6)
     # Only 3 valid return days (days 1, 2, 3), 2 positive -> win_rate = 2/3 (day 0 not diluted in)
@@ -106,7 +106,9 @@ def test_portfolio_metrics_uses_risk_managed_position_and_drops_day_zero():
     assert metrics["max_drawdown"] == 0.0
 
     # Default realistic 15 bps turnover cost strictly reduces net return below 0.21
-    net_metrics = PortfolioEvaluator.compute_portfolio_metrics({"A.NS": df_a, "B.NS": df_b})
+    net_metrics = PortfolioEvaluator.compute_portfolio_metrics(
+        {"A.NS": df_a, "B.NS": df_b}, credit_cash_rf=False
+    )
     assert 0.20 < net_metrics["cumulative_return"] < 0.21
 
 

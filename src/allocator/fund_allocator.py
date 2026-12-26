@@ -10,7 +10,7 @@ TRIM / SELL / COVER / REVERSE_LONG / REVERSE_SHORT actions.
 """
 
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -172,7 +172,41 @@ class SignalStrengthAllocator:
             return pd.Series(dtype=float)
 
         ordered = raw_weights.reindex(raw_weights.abs().sort_values(ascending=False).index)
-        selected = ordered.iloc[: cfg.max_positions].copy()
+        # Sector-aware candidate selection BEFORE truncating to max_positions (#73):
+        # prevents a single overcrowded sector from consuming all slots and leaving
+        # massive idle cash once max_sector_weight caps that sector.
+        if sectors and cfg.max_sector_weight < cfg.max_gross_exposure - 1e-9:
+            per_slot_ref = min(
+                cfg.max_position_weight,
+                cfg.max_gross_exposure / max(1, cfg.max_positions),
+            )
+            pass1_per_sector = max(
+                1, int(np.ceil(cfg.max_sector_weight / max(1e-9, per_slot_ref)))
+            )
+            picked: List[str] = []
+            skipped: List[str] = []
+            sec_counts: Dict[str, int] = {}
+            for tk in ordered.index:
+                if len(picked) >= cfg.max_positions:
+                    break
+                sec = sectors.get(str(tk), "Unknown")
+                if sec_counts.get(sec, 0) < pass1_per_sector:
+                    picked.append(tk)
+                    sec_counts[sec] = sec_counts.get(sec, 0) + 1
+                else:
+                    skipped.append(tk)
+            # Backfill remaining slots only for sectors that haven't saturated max_sector_weight
+            if len(picked) < cfg.max_positions and skipped:
+                for tk in skipped:
+                    if len(picked) >= cfg.max_positions:
+                        break
+                    sec = sectors.get(str(tk), "Unknown")
+                    if sec_counts.get(sec, 0) * cfg.max_position_weight < cfg.max_sector_weight - 1e-9:
+                        picked.append(tk)
+                        sec_counts[sec] = sec_counts.get(sec, 0) + 1
+            selected = ordered.loc[picked].copy()
+        else:
+            selected = ordered.iloc[: cfg.max_positions].copy()
         signs = np.sign(selected)
         mags = selected.abs()
 

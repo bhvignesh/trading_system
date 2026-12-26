@@ -248,11 +248,9 @@ class TriangleBreakout(BaseStrategy):
                     raw_strength_values[i] = (current_close - current_upper_line) / (pattern_height + 1e-9)
                     is_currently_in_pattern = False
                 elif breakout_down and volume_condition:
-                    if not long_only_flag:
-                        signal_values[i] = -1
-                        raw_strength_values[i] = (current_lower_line - current_close) / (pattern_height + 1e-9)
-                    else:
-                        signal_values[i] = 0
+                    # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
+                    signal_values[i] = -1
+                    raw_strength_values[i] = (current_lower_line - current_close) / (pattern_height + 1e-9)
                     is_currently_in_pattern = False
 
                 in_pattern_values[i] = is_currently_in_pattern

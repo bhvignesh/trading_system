@@ -399,7 +399,7 @@ class ChoppinessIndexStrategy(BaseStrategy):
         """
         required_cols = [
             'close', 'high', 'low', 'signal', 'signal_strength',
-            'position', 'return', 'cumulative_return', 'exit_type', 'mtm_return',
+            'position', 'target_position', 'return', 'cumulative_return', 'exit_type', 'mtm_return',
         ]
         if df.empty:
             return pd.DataFrame(columns=required_cols)
@@ -410,6 +410,7 @@ class ChoppinessIndexStrategy(BaseStrategy):
 
         df['signal_strength'] = df['signal_strength'].fillna(0.0)
         df['position'] = df['position'].fillna(0).astype(int)
+        df['target_position'] = df['target_position'].fillna(df['position']).astype(int)
         df['return'] = df['return'].fillna(0.0)
         df['mtm_return'] = df['mtm_return'].fillna(0.0)
         df['cumulative_return'] = df['cumulative_return'].ffill().fillna(0.0)

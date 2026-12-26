@@ -202,8 +202,8 @@ class MACDStrategy(BaseStrategy):
         # Core signal column named 'signal'
         df['signal'] = 0
         df.loc[cross_up, 'signal'] = 1
-        if not self.long_only:
-            df.loc[cross_down, 'signal'] = -1
+        # Preserve -1 bearish crossover exits; RiskManager(long_only=...) prevents shorting (#62)
+        df.loc[cross_down, 'signal'] = -1
 
         # Scale-invariant [0, 1] signal strength (fixes rupee-scaled MACD histogram #30)
         df['signal_strength'] = normalize_signal_strength(df['histogram'].abs())
@@ -366,8 +366,9 @@ class MACDStrategy(BaseStrategy):
         # 5. Ensure all expected columns are present in the final output
         expected_final_cols = [
             'open', 'high', 'low', 'close', 'volume', 'macd', 'signal_line',
-            'histogram', 'signal', 'signal_strength', 'position', 'daily_return',
-            'strategy_return', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action', 'mtm_return',
+            'histogram', 'signal', 'signal_strength', 'position', 'target_position',
+            'daily_return', 'strategy_return', 'rm_strategy_return',
+            'rm_cumulative_return', 'rm_action', 'mtm_return',
         ]
         missing_final = [col for col in expected_final_cols if col not in final_df.columns]
         if missing_final:

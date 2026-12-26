@@ -289,9 +289,7 @@ class CCIStrategy(BaseStrategy):
         sell = (prev_cci > int(self.params['cci_upper_band'])) & (signals['cci'] < int(self.params['cci_upper_band']))
         signals['signal'] = np.select([buy, sell], [1, -1], default=0)
         
-        # In long-only mode, replace sell signals with 0 (exit)
-        if self.params['long_only']:
-            signals.loc[sell, 'signal'] = 0
+        # Preserve -1 exit events; RiskManager(long_only=...) closes longs without opening shorts (#62)
         
         # Non-negative [0, 1] signal strength (fixes unbounded/signed CCI -92..+286 #30)
         raw_dist = np.where(

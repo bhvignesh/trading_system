@@ -430,12 +430,7 @@ class ATRTrailingStops(BaseStrategy):
             )
 
 
-            if self.params['long_only']:
-                short_signal_indices = df_signals['signal'] == -1
-                df_signals.loc[short_signal_indices, 'signal_strength'] = 0.0
-                df_signals.loc[short_signal_indices, 'signal'] = 0
-
-
+            # Keep -1 exit events intact so RiskManager(long_only=...) exits open longs without shorting (#62)
             df_signals.drop(columns=['in_long', 'in_short'], inplace=True)
             df_signals['ticker'] = ticker
             signal_dfs.append(df_signals)

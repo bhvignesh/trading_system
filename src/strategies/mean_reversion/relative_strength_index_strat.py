@@ -281,11 +281,9 @@ class RSIStrategy(BaseStrategy):
         final_signals.loc[buy_condition] = 1
         final_signal_strength.loc[buy_condition] = buy_strength_raw[buy_condition]
 
-        # Apply sell signals (conditionally based on long_only)
-        if not is_long_only:
-            final_signals.loc[sell_condition] = -1
-            final_signal_strength.loc[sell_condition] = sell_strength_raw[sell_condition]
-        # If is_long_only is True, sell signals are implicitly ignored (signal and strength remain 0).
+        # Always emit -1 overbought exit events; RiskManager(long_only=...) blocks short entries (#62)
+        final_signals.loc[sell_condition] = -1
+        final_signal_strength.loc[sell_condition] = sell_strength_raw[sell_condition]
             
         # Fill NaNs that might occur at the beginning due to rsi.shift(1)
         final_signals = final_signals.fillna(0)

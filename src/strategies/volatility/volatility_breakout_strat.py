@@ -219,9 +219,7 @@ class VolatilityBreakout(BaseStrategy):
         result.loc[result['close'] > result['upper_band'], 'signal'] = 1
         result.loc[result['close'] < result['lower_band'], 'signal'] = -1
 
-        # Apply long-only constraint before normalizing strength onto [0, 1] (#30)
-        if self.params['long_only']:
-            result.loc[result['signal'] == -1, 'signal'] = 0
+        # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
 
         raw_str = pd.Series(0.0, index=result.index, dtype=float)
         raw_str.loc[result['signal'] == 1] = (

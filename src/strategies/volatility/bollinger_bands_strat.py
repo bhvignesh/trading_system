@@ -186,8 +186,7 @@ class BollingerBandsStrategy(BaseStrategy):
 
         # Build the signals DataFrame that holds indicators and prices.
         signals_df = prices[['open', 'close', 'high', 'low', 'sma', 'upper_bb', 'lower_bb', 'percent_b']].copy()
-        if self.long_only:
-            signals[signals == -1] = 0
+        # Preserve -1 exit events; RiskManager(long_only=...) enforces long-only positions (#62)
         signals_df['signal'] = signals
         # Non-negative [0, 1] strength based on band excursion magnitude
         excursion = np.where(

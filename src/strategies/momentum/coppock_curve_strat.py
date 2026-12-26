@@ -289,9 +289,7 @@ class CoppockCurveStrategy(BaseStrategy):
         strength_raw = (df['cc'] - ref_ma) / ref_ma.abs().replace(0, 1e-6)
         df['signal_strength'] = normalize_signal_strength(strength_raw)
 
-        # Apply long-only constraint if specified AFTER potential sell signals are generated
-        if self.long_only:
-            df.loc[df['signal'] == -1, 'signal'] = 0 # Clip sell signals to 0 (exit long)
+        # Preserve -1 exit events; RiskManager(long_only=...) closes longs without opening shorts (#62)
 
         # Keep only necessary columns for the next step (RiskManager) + indicator value
         return df[['open', 'close', 'high', 'low', 'cc', 'signal', 'signal_strength']].copy()
@@ -411,7 +409,7 @@ class CoppockCurveStrategy(BaseStrategy):
 
             final_cols = [
                 'open', 'high', 'low', 'close', 'cc', 'signal', 'signal_strength',
-                'position', 'daily_return', 'strategy_return',
+                'position', 'target_position', 'daily_return', 'strategy_return',
                 'rm_strategy_return', 'rm_cumulative_return', 'rm_action', 'mtm_return',
             ]
             for col in final_cols:

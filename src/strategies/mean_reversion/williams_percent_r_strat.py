@@ -143,8 +143,7 @@ class WilliamsRStrategy(BaseStrategy):
         processed_data.loc[buy_cond, 'signal'] = 1
         processed_data.loc[sell_cond, 'signal'] = -1
 
-        if self.long_only:
-            processed_data['signal'] = processed_data['signal'].clip(lower=0)
+        # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
 
         # Normalize Williams %R excursion onto [0, 1] (fixes 0..25 raw scale #30)
         processed_data['signal_strength'] = 0.0

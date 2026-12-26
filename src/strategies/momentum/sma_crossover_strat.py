@@ -267,9 +267,7 @@ class SMAStrategy(BaseStrategy):
         df_calc['signal_strength'] = normalize_signal_strength(raw_strength)
         df_calc['strength'] = df_calc['signal_strength']
 
-        # Apply long-only constraint
-        if self.long_only:
-            df_calc['signal'] = df_calc['signal'].clip(lower=0)
+        # Preserve -1 bearish crossover exits; RiskManager(long_only=...) blocks short entries (#62)
 
         # Drop temporary columns before returning
         df_calc = df_calc.drop(columns=['prev_short', 'prev_long'], errors='ignore')

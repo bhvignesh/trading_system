@@ -317,9 +317,8 @@ class ADXStrategy(BaseStrategy):
 
             # Assign signals
             df_out.loc[long_signal_mask, 'signal'] = 1
-            if not self.long_only:
-                df_out.loc[short_signal_mask, 'signal'] = -1
-            # If long_only, short signals remain 0
+            # Always emit -1 bearish exit events; RiskManager(long_only=...) blocks short entries (#62)
+            df_out.loc[short_signal_mask, 'signal'] = -1
 
             # Non-negative [0, 1] signal strength (fixes signed ADX -15..+20 #30)
             raw_strength = (pdi_curr - mdi_curr).abs() * adx_curr / 100.0

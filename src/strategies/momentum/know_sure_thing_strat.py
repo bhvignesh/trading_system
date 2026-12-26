@@ -258,9 +258,7 @@ class KSTStrategy(BaseStrategy):
         df.loc[cross_above, 'signal'] = 1
         df.loc[cross_below, 'signal'] = -1
 
-        # Apply long_only rule: change sell triggers (-1) to exit triggers (0)
-        if self.long_only:
-            df.loc[df['signal'] == -1, 'signal'] = 0
+        # Preserve -1 exit events; RiskManager(long_only=...) closes longs without opening shorts (#62)
 
         # Select and return the relevant columns
         # Drop rows where essential indicators are NaN (usually at the beginning)

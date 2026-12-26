@@ -310,10 +310,7 @@ class RVIStrategy(BaseStrategy):
             default=0
         )
 
-        # Apply long-only constraint if specified
-        if self.params.get('long_only', True):
-            df.loc[df['signal'] == -1, 'signal'] = 0
-            self.logger.debug("Applied long_only constraint, sell signals set to 0.")
+        # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
 
         # --- Calculate Signal Strength ---
         window = self.params['signal_strength_window']

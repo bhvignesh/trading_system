@@ -104,6 +104,7 @@ class RiskManager:
         exit_on_zero_signal: bool = True,
         execution_lag: int = 1,
         fill_price: str = "next_open",
+        long_only: bool = False,
     ):
         """
         Initialize the RiskManager.
@@ -165,6 +166,7 @@ class RiskManager:
         self.exit_on_zero_signal = bool(exit_on_zero_signal)
         self.execution_lag = int(execution_lag)
         self.fill_price = str(fill_price)
+        self.long_only = bool(long_only)
 
         self.slippage_pct = float(slippage_pct)
         self.transaction_cost_pct = float(transaction_cost_pct)
@@ -209,14 +211,19 @@ class RiskManager:
         stopped_dir: int,
         raw_sig: int,
         exit_on_zero: bool,
+        long_only: bool = False,
     ) -> int:
         """Intended position for the next session given EOD state and bar-t signal."""
         next_stopped = 0 if (stopped_dir != 0 and raw_sig != stopped_dir) else stopped_dir
         if pos != 0:
             if (exit_on_zero and raw_sig == 0) or raw_sig == -pos:
-                return raw_sig if raw_sig == -pos else 0
+                if raw_sig == -pos and not (long_only and raw_sig < 0):
+                    return raw_sig
+                return 0
             return pos
         if raw_sig != 0 and raw_sig != next_stopped:
+            if long_only and raw_sig < 0:
+                return 0
             return raw_sig
         return 0
 
@@ -270,6 +277,7 @@ class RiskManager:
         exit_on_zero = self.exit_on_zero_signal
         exec_lag = self.execution_lag
         fill_at_open = self.fill_price == "next_open"
+        long_only = self.long_only
 
         pos = int(np.sign(initial_position)) if initial_position != 0 else 0
         entry_px = np.nan
@@ -415,7 +423,9 @@ class RiskManager:
                 target_positions[i] = (
                     pos
                     if exec_lag == 0
-                    else self._compute_target_position(pos, stopped_dir, raw_sig_i, exit_on_zero)
+                    else self._compute_target_position(
+                        pos, stopped_dir, raw_sig_i, exit_on_zero, long_only
+                    )
                 )
                 cum_returns[i] = cum_mult - 1.0
                 mtm_returns[i] = 0.0
@@ -435,7 +445,9 @@ class RiskManager:
                 target_positions[i] = (
                     pos
                     if exec_lag == 0
-                    else self._compute_target_position(pos, stopped_dir, raw_sig_i, exit_on_zero)
+                    else self._compute_target_position(
+                        pos, stopped_dir, raw_sig_i, exit_on_zero, long_only
+                    )
                 )
                 cum_returns[i] = cum_mult - 1.0
                 mtm_returns[i] = 0.0
@@ -485,7 +497,7 @@ class RiskManager:
                     trade_eq_prev = 1.0
                     bars_held = 0
 
-                    if sig == -prev_pos:
+                    if sig == -prev_pos and not (long_only and sig < 0):
                         (
                             pos,
                             entry_px,
@@ -599,7 +611,11 @@ class RiskManager:
 
                         if exited_by_barrier and not reenter_same:
                             stopped_dir = prev_pos
-                        elif exit_reason == "signal_exit" and sig == -prev_pos:
+                        elif (
+                            exit_reason == "signal_exit"
+                            and sig == -prev_pos
+                            and not (long_only and sig < 0)
+                        ):
                             # Clean direct reversal into opposite side at bar close
                             pos = sig
                             entry_px = c * (1.0 + pos * entry_cost)
@@ -628,6 +644,7 @@ class RiskManager:
                 and not entered_via_reversal
                 and sig != 0
                 and sig != stopped_dir
+                and not (long_only and sig < 0)
             ):
                 if use_open_fill:
                     (
@@ -661,7 +678,9 @@ class RiskManager:
             target_positions[i] = (
                 pos
                 if exec_lag == 0
-                else self._compute_target_position(pos, stopped_dir, raw_sig_i, exit_on_zero)
+                else self._compute_target_position(
+                    pos, stopped_dir, raw_sig_i, exit_on_zero, long_only
+                )
             )
             mtm_returns[i] = bar_mtm_ret if np.isfinite(bar_mtm_ret) else 0.0
             cum_returns[i] = cum_mult - 1.0

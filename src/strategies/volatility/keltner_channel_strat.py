@@ -293,10 +293,7 @@ class KeltnerChannelStrategy(BaseStrategy):
             # Remove temporary columns.
             df.drop(columns=['prev_close', 'tr'], inplace=True)
             
-            # For long-only strategies, override sell signals and normalize strength onto [0, 1]
-            if self.params.get('long_only', True):
-                df.loc[sell_cond, 'signal'] = 0
-                df.loc[sell_cond, 'signal_strength'] = 0.0
+            # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
             df['signal_strength'] = normalize_signal_strength(df['signal_strength'])
                 
             return df
@@ -324,16 +321,17 @@ class KeltnerChannelStrategy(BaseStrategy):
                                              np.where(df['close'] > df['kc_upper'], short_strength, 0))
                                               
             df.drop(columns=['prev_close', 'tr'], inplace=True)
-            if self.params.get('long_only', True):
-                df.loc[sell_cond, 'signal'] = 0
-                df.loc[sell_cond, 'signal_strength'] = 0.0
+            # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
             df['signal_strength'] = normalize_signal_strength(df['signal_strength'])
                 
             return df
 
     def _format_output(self, prices: pd.DataFrame, signals: pd.DataFrame,
                        risk_managed: pd.DataFrame) -> pd.DataFrame:
-        rm_cols = [c for c in ['position', 'return', 'cumulative_return', 'exit_type', 'mtm_return'] if c in risk_managed.columns]
+        rm_cols = [
+            c for c in ['position', 'target_position', 'return', 'cumulative_return', 'exit_type', 'mtm_return']
+            if c in risk_managed.columns
+        ]
         combined = pd.concat([
             prices[['open', 'high', 'low', 'close']],
             signals[['kc_middle', 'kc_upper', 'kc_lower', 'signal', 'signal_strength']],

@@ -96,6 +96,11 @@ class BaseStrategy(ABC):
 
         rm_kwargs = dict(kwargs)
         rm_kwargs.setdefault("exit_on_zero_signal", self.exit_on_zero_signal)
+        if "long_only" not in rm_kwargs:
+            if "long_only" in self.params:
+                rm_kwargs["long_only"] = bool(self.params["long_only"])
+            elif hasattr(self, "long_only"):
+                rm_kwargs["long_only"] = bool(getattr(self, "long_only"))
         for opt_key in (
             "stop_loss_atr",
             "take_profit_atr",

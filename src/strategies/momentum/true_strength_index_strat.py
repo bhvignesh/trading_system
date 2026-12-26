@@ -223,7 +223,7 @@ class TSIStrategy(BaseStrategy):
                 'open', 'high', 'low', 'close',
                 'tsi', 'signal_line', 'signal_strength', 'strength',
                 'signal',
-                'position', 'return', 'cumulative_return', 'exit_type', 'mtm_return',
+                'position', 'target_position', 'return', 'cumulative_return', 'exit_type', 'mtm_return',
             ]
             for col in output_cols:
                 if col not in final_df.columns:
@@ -274,9 +274,7 @@ class TSIStrategy(BaseStrategy):
         df.loc[tsi_cross_above, 'signal'] = 1
         df.loc[tsi_cross_below, 'signal'] = -1
 
-        # Apply Long-Only Rule
-        if self.long_only:
-            df.loc[df['signal'] == -1, 'signal'] = 0 # Override sell signals to hold/exit
+        # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
 
         # Select and return columns required by RiskManager + indicators
         required_cols = ['open', 'high', 'low', 'close', 'signal',

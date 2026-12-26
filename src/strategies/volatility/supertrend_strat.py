@@ -336,8 +336,7 @@ class SupertrendStrategy(BaseStrategy):
         cross_above = (data['close'].shift(1) < data['supertrend'].shift(1)) & (data['close'] > data['supertrend'])
         cross_below = (data['close'].shift(1) > data['supertrend'].shift(1)) & (data['close'] < data['supertrend'])
         data['signal'] = np.select([cross_above, cross_below], [1, -1], default=0)
-        if self.long_only:
-            data['signal'] = data['signal'].clip(lower=0)
+        # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
         # Non-negative [0, 1] normalized signal strength (fixes 0..0.09 tiny scale #30)
         raw_dist = np.where(
             data['signal'] != 0,

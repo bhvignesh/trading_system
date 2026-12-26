@@ -249,9 +249,7 @@ class AwesomeOscillatorStrategy(BaseStrategy):
         df['signal'] = 0
         df.loc[buy_mask, 'signal'] = 1
         df.loc[sell_mask, 'signal'] = -1
-        # Enforce long-only mode before computing [0, 1] normalized signal strength (#30)
-        if self.long_only:
-            df.loc[sell_mask, 'signal'] = 0
+        # Preserve -1 bearish exit events; RiskManager(long_only=...) blocks short entries (#62)
         raw_str = np.where(df['signal'] != 0, df['normalized_strength'], 0.0)
         df['signal_strength'] = normalize_signal_strength(pd.Series(raw_str, index=df.index))
         return df[['open', 'close', 'high', 'low', 'ao', 'signal', 'signal_strength']]

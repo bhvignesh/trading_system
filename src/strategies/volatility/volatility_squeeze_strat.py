@@ -231,9 +231,7 @@ class VolatilitySqueezeStrategy(BaseStrategy):
             res.loc[res['signal'] != 0, 'signal_strength'] = (
                 np.abs(momentum[res['signal'] != 0]) / rolling_mom_std[res['signal'] != 0]
             )
-            if self.params['long_only']:
-                res.loc[res['signal'] == -1, 'signal_strength'] = 0.0
-                res.loc[res['signal'] == -1, 'signal'] = 0
+            # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
             res['signal_strength'] = normalize_signal_strength(res['signal_strength'])
 
             # Drop rows with NaN values due to rolling calculations.
@@ -255,7 +253,7 @@ class VolatilitySqueezeStrategy(BaseStrategy):
                 'exit_type': 'rm_action',
             })
             res = res.join(
-                risk_df[['position', 'mtm_return', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action']]
+                risk_df[['position', 'target_position', 'mtm_return', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action']]
             )
             return res
 

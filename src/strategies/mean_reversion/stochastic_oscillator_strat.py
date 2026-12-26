@@ -272,10 +272,7 @@ class StochasticStrategy(BaseStrategy):
             max_level = np.maximum(k[sell_mask], d[sell_mask])
             strengths[sell_mask] = np.clip((max_level - self.overbought) / (100 - self.overbought), 0, 1)
 
-        # For long-only strategies, override any sell (-1) signal to 0 and zero its strength.
-        if self.params.get('long_only', True):
-            strengths[signals == -1] = 0.0
-            signals[signals == -1] = 0
+        # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
 
         return signals, strengths
 

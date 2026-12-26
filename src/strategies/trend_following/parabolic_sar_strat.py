@@ -230,13 +230,8 @@ class ParabolicSARStrategy(BaseStrategy):
 
         # Sell signal: trend flips from 1 to -1 (diff = -2) AND passes ATR filter
         sell_condition = (trend_change == -2) & atr_filter
-        if self.params['long_only']:
-            # For long_only, a "sell" signal event (trend reversal downwards) means exit current long.
-            # The signal '0' will instruct RiskManager to exit.
-            # If already neutral, signal remains 0.
-            pass # Signal remains 0 for sell_condition if long_only=True
-        else: # Allow short selling
-            result.loc[sell_condition, 'signal'] = -1
+        # Preserve -1 exit events; RiskManager(long_only=...) exits open longs without shorting (#62)
+        result.loc[sell_condition, 'signal'] = -1
         
         # Ensure initial signal is 0 if trend_change is NaN
         result['signal'] = result['signal'].fillna(0)

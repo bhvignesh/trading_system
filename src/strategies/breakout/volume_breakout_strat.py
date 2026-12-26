@@ -133,8 +133,8 @@ class VolumeBreakoutStrategy(BaseStrategy):
             sell_conditions &= result['price_change'].abs() > threshold
 
         result.loc[buy_conditions, 'signal'] = 1
-        if not params['long_only']:
-            result.loc[sell_conditions, 'signal'] = -1
+        # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
+        result.loc[sell_conditions, 'signal'] = -1
 
         if params['use_atr_filter']:
             raw_str = result['price_change'].abs().div(result['price_volatility'] + 1e-9)
@@ -174,7 +174,10 @@ class VolumeBreakoutStrategy(BaseStrategy):
         processed_multi = self._merge_risk_manager_output(processed, result.index)
 
         final_df = result.copy()
-        cols_from_rm = ['position', 'rm_strategy_return', 'rm_cumulative_return', 'rm_action', 'mtm_return']
+        cols_from_rm = [
+            'position', 'target_position', 'rm_strategy_return',
+            'rm_cumulative_return', 'rm_action', 'mtm_return',
+        ]
         for col in cols_from_rm:
             if col in processed_multi.columns:
                 final_df[col] = processed_multi[col]

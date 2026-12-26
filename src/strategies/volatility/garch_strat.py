@@ -193,15 +193,14 @@ def _generate_signal_for_ticker_static(
         # It's safer to return pd.DataFrame() and let downstream handle it if empty after this stage.
         return pd.DataFrame() 
 
-    if params['long_only']:
-        result_df['signal'] = result_df['signal'].clip(lower=0)
-    
     risk_manager = RiskManager(
         stop_loss_pct=params.get('stop_loss_pct', 0.05),
         take_profit_pct=params.get('take_profit_pct', 0.10),
         trailing_stop_pct=params.get('trailing_stop_pct', 0.00),
         slippage_pct=params.get('slippage_pct', 0.001),
-        transaction_cost_pct=params.get('transaction_cost_pct', 0.001)
+        transaction_cost_pct=params.get('transaction_cost_pct', 0.001),
+        long_only=bool(params.get('long_only', True)),
+        exit_on_zero_signal=False,
     )
     result_with_rm = risk_manager.apply(result_df.copy(), initial_position=initial_position)
     

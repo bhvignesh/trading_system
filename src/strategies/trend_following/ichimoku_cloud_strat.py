@@ -196,30 +196,21 @@ class IchimokuCloudStrategy(BaseStrategy):
             tk_cross_up = (df['tenkan_sen'] > df['kijun_sen']) & (df['prev_tenkan'] <= df['prev_kijun'])
             tk_cross_down = (df['tenkan_sen'] < df['kijun_sen']) & (df['prev_tenkan'] >= df['prev_kijun'])
             df.loc[tk_cross_up, 'signal'] = 1
-            if not self.params.get('long_only', True):
-                df.loc[tk_cross_down, 'signal'] = -1
-            else:
-                df.loc[tk_cross_down, 'signal'] = 0
+            df.loc[tk_cross_down, 'signal'] = -1
         
         # Generate Price-Kijun Cross signals
         if self.params.get('use_price_cross', False):
             price_cross_up = (df['close'] > df['kijun_sen']) & (df['prev_close'] <= df['prev_kijun'])
             price_cross_down = (df['close'] < df['kijun_sen']) & (df['prev_close'] >= df['prev_kijun'])
             df.loc[price_cross_up, 'signal'] = 1
-            if not self.params.get('long_only', True):
-                df.loc[price_cross_down, 'signal'] = -1
-            else:
-                df.loc[price_cross_down, 'signal'] = 0
+            df.loc[price_cross_down, 'signal'] = -1
         
         # Generate Cloud Breakout signals
         if self.params.get('use_cloud_breakouts', True):
             cloud_breakout_up = (df['close'] > cloud_top) & (df['prev_close'] <= df['prev_cloud_top'])
             cloud_breakout_down = (df['close'] < cloud_bottom) & (df['prev_close'] >= df['prev_cloud_bottom'])
             df.loc[cloud_breakout_up, 'signal'] = 1
-            if not self.params.get('long_only', True):
-                df.loc[cloud_breakout_down, 'signal'] = -1
-            else:
-                df.loc[cloud_breakout_down, 'signal'] = 0
+            df.loc[cloud_breakout_down, 'signal'] = -1
         
         # Scale-invariant [0, 1] conviction from normalized cloud/TK separation
         cloud_mid = 0.5 * (cloud_top + cloud_bottom)

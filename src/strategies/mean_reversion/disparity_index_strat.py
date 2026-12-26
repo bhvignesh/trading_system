@@ -239,8 +239,7 @@ class DisparityIndexStrategy(BaseStrategy):
             # -1 for a sell (when DI turns negative following consecutive positives), 0 otherwise.
             signals_local = np.where(negative_mask & (di_local > 0), 1,
                                      np.where(positive_mask & (di_local < 0), -1, 0))
-            if self.long_only:
-                signals_local[signals_local == -1] = 0
+            # Preserve -1 exit events; RiskManager(long_only=...) blocks short entries (#62)
             # Non-negative [0, 1] normalized signal strength (#30)
             raw_str = np.where(
                 signals_local == 1,

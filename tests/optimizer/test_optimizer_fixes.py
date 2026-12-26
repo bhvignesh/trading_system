@@ -63,14 +63,21 @@ def test_sortino_uses_mar_zero_rms_downside_deviation_in_both_evaluators():
     expected_downside = np.sqrt(np.mean(np.minimum(expected_rets, 0.0) ** 2))
     expected_sortino = (expected_rets.mean() / expected_downside) * np.sqrt(252)
 
-    ticker_metrics = TickerEvaluator.compute_metrics(df)
-    portfolio_single = PortfolioEvaluator.compute_single_asset_metrics(df)
+    ticker_metrics = TickerEvaluator.compute_metrics(df, rf_annual=0.0)
+    portfolio_single = PortfolioEvaluator.compute_single_asset_metrics(df, rf_annual=0.0)
     # Note: single_asset_metrics includes day 0 as 0.0; check _calculate_metrics_from_returns directly too
-    direct_metrics = PortfolioEvaluator._calculate_metrics_from_returns(pd.Series(expected_rets))
+    direct_metrics = PortfolioEvaluator._calculate_metrics_from_returns(
+        pd.Series(expected_rets), rf_annual=0.0
+    )
 
     assert np.isclose(ticker_metrics["sortino_ratio"], expected_sortino, rtol=1e-5)
     assert np.isclose(direct_metrics["sortino_ratio"], expected_sortino, rtol=1e-5)
     assert portfolio_single["sortino_ratio"] > 0.0
+
+    # Default India 6.5% Rf strictly lowers Sharpe and Sortino relative to rf_annual=0.0
+    default_direct = PortfolioEvaluator._calculate_metrics_from_returns(pd.Series(expected_rets))
+    assert default_direct["sharpe_ratio"] < direct_metrics["sharpe_ratio"]
+    assert default_direct["sortino_ratio"] < direct_metrics["sortino_ratio"]
 
 
 def test_portfolio_metrics_uses_risk_managed_position_and_drops_day_zero():

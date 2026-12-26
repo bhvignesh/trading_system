@@ -80,6 +80,7 @@ class StrategyOptimizer:
         artifacts_dir: Optional[Union[str, Path]] = None,
         purge_days: int = 5,
         scope_tag: Optional[str] = None,
+        seed: int = 42,
     ):
         if not tickers:
             raise ValueError("Tickers list cannot be empty.")
@@ -100,6 +101,7 @@ class StrategyOptimizer:
 
         self.run_name = run_name
         self.scope_tag = _sanitize_filename_token(scope_tag)
+        self.seed = int(seed)
         self.initial_position = initial_position
         self.cv_folds = max(1, int(cv_folds))
         self.purge_days = max(0, int(purge_days))
@@ -452,8 +454,14 @@ class StrategyOptimizer:
             [r for r in fold_results if r.get("status") == "ok"],
             key=lambda r: r.get("fold", 0),
         )
+        failed_results = [r for r in fold_results if r.get("status") != "ok"]
 
-        if not valid_results:
+        if failed_results or len(valid_results) < n_folds:
+            failed_folds = [r.get("fold") for r in failed_results]
+            logger.warning(
+                f"Walk-forward CV rejecting params: {len(failed_results)}/{n_folds} "
+                f"fold(s) failed ({failed_folds}). Refusing to average partial folds."
+            )
             self._evaluation_cache[params_key] = (None, None)
             return None, None
 
@@ -704,6 +712,7 @@ class StrategyOptimizer:
             mlflow.log_param("cv_folds", self.cv_folds)
             mlflow.log_param("purge_days", self.purge_days)
             mlflow.log_param("max_evals", self.max_evals)
+            mlflow.log_param("seed", self.seed)
             mlflow.log_param("optimization_metric", self.optimization_metric)
             mlflow.log_param("risk_thresholds", json.dumps(self.risk_thresholds))
             try:
@@ -720,7 +729,7 @@ class StrategyOptimizer:
                     max_evals=self.max_evals,
                     trials=trials,
                     show_progressbar=True,
-                    rstate=np.random.default_rng(42),
+                    rstate=np.random.default_rng(self.seed),
                 )
                 best_params = space_eval(self.search_space, best_hyperparams_raw)
             except Exception as e:

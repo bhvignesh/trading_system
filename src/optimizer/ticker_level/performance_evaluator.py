@@ -15,6 +15,8 @@ import pandas as pd
 from typing import Dict, List, Optional, Tuple, Union
 import mlflow
 
+from src.config.settings import INDIA_RISK_FREE_RATE_ANNUAL
+
 # Configure module-level logger
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -30,7 +32,12 @@ class PerformanceEvaluator:
     """
     
     @staticmethod
-    def compute_metrics(df: pd.DataFrame, annualization_factor: int = 252) -> Dict[str, float]:
+    def compute_metrics(
+        df: pd.DataFrame,
+        annualization_factor: int = 252,
+        rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
+        min_annualize_days: int = 60,
+    ) -> Dict[str, float]:
         """
         Calculate comprehensive performance metrics for a trading strategy.
         
@@ -76,21 +83,31 @@ class PerformanceEvaluator:
         n_periods = len(strategy_returns)
         base = 1 + cum_return
         if n_periods > 0:
-            ann_return = -1.0 if base < 0 else float((base ** (annualization_factor / n_periods)) - 1)
+            if base <= 0:
+                ann_return = -1.0
+            elif n_periods < max(1, int(min_annualize_days)):
+                ann_return = cum_return
+            else:
+                ann_return = float((base ** (annualization_factor / n_periods)) - 1)
         else:
             ann_return = 0.0
 
-        # Calculate risk metrics
-        mean_ret = float(strategy_returns.mean())
+        rf_daily = (
+            float((1.0 + rf_annual) ** (1.0 / annualization_factor) - 1.0)
+            if rf_annual != 0.0
+            else 0.0
+        )
+        excess_returns = strategy_returns - rf_daily
+
+        # Calculate risk metrics relative to risk-free hurdle (MAR = rf_daily)
+        mean_excess = float(excess_returns.mean())
         std_ret = float(strategy_returns.std())
-        
-        # Sharpe Ratio (assuming 0 risk-free rate for simplicity)
-        sharpe = (mean_ret / std_ret * np.sqrt(annualization_factor)) if std_ret > 1e-9 else 0.0
-        
-        # Sortino Ratio (Downside Deviation below MAR = 0 across all periods)
-        downside_diff = np.minimum(strategy_returns.to_numpy(dtype=float), 0.0)
+
+        sharpe = (mean_excess / std_ret * np.sqrt(annualization_factor)) if std_ret > 1e-9 else 0.0
+
+        downside_diff = np.minimum(excess_returns.to_numpy(dtype=float), 0.0)
         downside_std = float(np.sqrt(np.mean(downside_diff ** 2)))
-        sortino = (mean_ret / downside_std * np.sqrt(annualization_factor)) if downside_std > 1e-9 else 0.0
+        sortino = (mean_excess / downside_std * np.sqrt(annualization_factor)) if downside_std > 1e-9 else 0.0
 
         # Drawdown analysis using vectorized operations
         cum_returns = (1 + strategy_returns).cumprod()

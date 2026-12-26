@@ -17,6 +17,7 @@ import mlflow
 import numpy as np
 import pandas as pd
 
+from src.config.settings import INDIA_RISK_FREE_RATE_ANNUAL
 from src.data.returns import compute_safe_returns
 
 logger = logging.getLogger(__name__)
@@ -31,8 +32,17 @@ class PerformanceEvaluator:
     def _calculate_metrics_from_returns(
         returns: pd.Series,
         annualization_factor: int = 252,
+        rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
+        min_annualize_days: int = 60,
     ) -> MetricsDict:
-        """Calculate standard performance metrics from a daily return series."""
+        """Calculate standard performance metrics from a daily return series.
+
+        Uses India's 91-day T-bill risk-free benchmark (``rf_annual=0.065`` by
+        default) as both the Sharpe excess-return hurdle and the Sortino/Omega
+        minimum acceptable return (MAR). Guards against geometric annualization
+        explosion on short windows (< ``min_annualize_days``) by returning the
+        unannualized cumulative return (GIPS-compliant).
+        """
         if returns.empty:
             logger.warning("Input return series is empty. Returning zero metrics.")
             return {
@@ -49,22 +59,31 @@ class PerformanceEvaluator:
             if base <= 0:
                 annualized_return = -1.0
                 logger.warning("Cumulative return <= -100%. Annualized return capped at -100%.")
+            elif n_periods < max(1, int(min_annualize_days)):
+                annualized_return = cumulative_return
             else:
                 annualized_return = float((base ** (annualization_factor / n_periods)) - 1.0)
         else:
             annualized_return = 0.0
 
-        mean_ret = float(returns.mean())
+        rf_daily = (
+            float((1.0 + rf_annual) ** (1.0 / annualization_factor) - 1.0)
+            if rf_annual != 0.0
+            else 0.0
+        )
+        excess_returns = returns - rf_daily
+
+        mean_excess = float(excess_returns.mean())
         std_ret = float(returns.std())
 
         sharpe_ratio = (
-            (mean_ret / std_ret * np.sqrt(annualization_factor)) if std_ret > 1e-9 else 0.0
+            (mean_excess / std_ret * np.sqrt(annualization_factor)) if std_ret > 1e-9 else 0.0
         )
 
-        downside_diff = np.minimum(returns.to_numpy(dtype=float), 0.0)
+        downside_diff = np.minimum(excess_returns.to_numpy(dtype=float), 0.0)
         downside_std = float(np.sqrt(np.mean(downside_diff ** 2)))
         sortino_ratio = (
-            (mean_ret / downside_std * np.sqrt(annualization_factor))
+            (mean_excess / downside_std * np.sqrt(annualization_factor))
             if downside_std > 1e-9
             else 0.0
         )
@@ -84,8 +103,8 @@ class PerformanceEvaluator:
             (annualized_return / abs(max_drawdown)) if max_drawdown < -1e-9 else 0.0
         )
 
-        gain = float(returns[returns > 0].sum())
-        loss = float(abs(returns[returns < 0].sum()))
+        gain = float(excess_returns[excess_returns > 0].sum())
+        loss = float(abs(excess_returns[excess_returns < 0].sum()))
         omega_ratio = (gain / loss) if loss > 1e-9 else (10.0 if gain > 1e-9 else 1.0)
 
         win_rate = float((returns > 1e-9).mean())
@@ -127,12 +146,18 @@ class PerformanceEvaluator:
         allocation_rule: str = "equal_weight_active",
         max_weight: Optional[float] = None,
         rebalance_cost_bps: float = 15.0,
+        credit_cash_rf: bool = False,
+        rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
+        annualization_factor: int = 252,
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.DataFrame, pd.DataFrame]:
         """Construct aligned portfolio weights, asset returns, and net portfolio returns.
 
         When ``mtm_return`` (emitted by ``RiskManager``) is available, consumes those
         actual net-of-cost barrier/gap returns directly instead of reconstructing
-        costless gross ``close.pct_change() * position.shift(1)`` returns.
+        costless gross ``close.pct_change() * position.shift(1)`` returns. When
+        ``target_position`` is also present (from next-open ``execution_lag >= 1``),
+        portfolio weights on bar ``t`` are sized strictly from ``target_position[t-1]``
+        (zero intraday survival lookahead).
 
         Also enforces a per-position concentration cap (default ``0.10`` when the
         universe has >= 10 tickers) and charges incremental rebalancing turnover cost.
@@ -149,6 +174,7 @@ class PerformanceEvaluator:
         processed_dfs: Dict[str, pd.DataFrame] = {}
         valid_tickers: List[str] = []
         has_mtm_all = True
+        has_target_all = True
 
         for ticker, df in signals_dict.items():
             if (
@@ -169,6 +195,10 @@ class PerformanceEvaluator:
                 frame_data["mtm_return"] = df["mtm_return"]
             else:
                 has_mtm_all = False
+            if "target_position" in df.columns:
+                frame_data["target_position"] = df["target_position"]
+            else:
+                has_target_all = False
             processed_dfs[ticker] = pd.DataFrame(frame_data, index=df.index)
             valid_tickers.append(ticker)
 
@@ -204,33 +234,79 @@ class PerformanceEvaluator:
         weights_curr = raw_w_curr.clip(lower=-effective_cap, upper=effective_cap)
 
         cost_rate = max(0.0, float(rebalance_cost_bps)) / 10_000.0
+        rf_daily = (
+            float((1.0 + rf_annual) ** (1.0 / annualization_factor) - 1.0)
+            if (credit_cash_rf and rf_annual != 0.0)
+            else 0.0
+        )
 
         if has_mtm_all:
             mtm_df = combined_df.xs("mtm_return", level=1, axis=1).fillna(0.0)
-            # For positions held entering day t (exposure_prev != 0), mtm_return already
-            # carries the signed return + actual barrier/gap exit price + exit cost.
-            # For fresh entries on day t (exposure_prev == 0 & exposure_curr != 0),
-            # mtm_return carries the entry slippage/fee drag (-entry_cost).
             abs_w_prev = weights_prev.abs()
             abs_w_curr = weights_curr.abs()
-            entering_mask = (exposure_prev == 0) & (exposure_curr != 0)
-            eff_abs_w = abs_w_prev.where(~entering_mask, abs_w_curr)
+
+            if has_target_all:
+                target_df = combined_df.xs("target_position", level=1, axis=1).fillna(0.0)
+                open_target_df = target_df.shift(1).fillna(0.0)
+                active_target_count = (open_target_df != 0).sum(axis=1)
+                raw_w_target = open_target_df.div(
+                    active_target_count.replace(0, np.nan), axis=0
+                ).fillna(0.0)
+                weights_target = raw_w_target.clip(lower=-effective_cap, upper=effective_cap)
+                abs_w_target = weights_target.abs()
+
+                # Priority strictly causal from t-1:
+                # 1) open_target_df != 0 -> continuing holds, fresh entries at open[t],
+                #    AND same-day intraday stops on fresh entries (no survival lookahead!)
+                # 2) exposure_prev != 0 -> overnight exit at open[t]
+                # 3) exposure_curr != 0 -> explicit execution_lag=0 close entry cost
+                eff_abs_w = abs_w_target.where(
+                    open_target_df != 0,
+                    abs_w_prev.where(
+                        exposure_prev != 0,
+                        abs_w_curr.where(exposure_curr != 0, 0.0),
+                    ),
+                )
+                continuing_mask = (open_target_df != 0) & (
+                    open_target_df.shift(1).fillna(0.0) != 0
+                )
+                rebal_delta = (
+                    abs_w_target.diff().abs().where(continuing_mask, 0.0).sum(axis=1).fillna(0.0)
+                )
+                returned_weights = weights_target.where(open_target_df != 0, weights_prev)
+            else:
+                entering_mask = (exposure_prev == 0) & (exposure_curr != 0)
+                eff_abs_w = abs_w_prev.where(~entering_mask, abs_w_curr)
+                continuing_mask = (exposure_prev != 0) & (
+                    exposure_prev.shift(1).fillna(0.0) != 0
+                )
+                rebal_delta = (
+                    abs_w_prev.diff().abs().where(continuing_mask, 0.0).sum(axis=1).fillna(0.0)
+                )
+                returned_weights = weights_prev
 
             gross_mtm = (eff_abs_w * mtm_df).sum(axis=1)
-            # Charge portfolio rebalancing cost ONLY on partial weight resizing of
-            # continuing positions (full entries/exits already paid costs in mtm_return).
-            continuing_mask = (exposure_prev != 0) & (exposure_prev.shift(1).fillna(0.0) != 0)
-            rebal_delta = abs_w_prev.diff().abs().where(continuing_mask, 0.0).sum(axis=1).fillna(0.0)
-            portfolio_returns = (gross_mtm - rebal_delta * cost_rate).iloc[1:]
+            cash_yield = (
+                (1.0 - eff_abs_w.sum(axis=1).clip(lower=0.0, upper=1.0)) * rf_daily
+                if rf_daily != 0.0
+                else 0.0
+            )
+            portfolio_returns = (gross_mtm - rebal_delta * cost_rate + cash_yield).iloc[1:]
         else:
             weighted_returns = weights_prev * returns_df
             gross_ret = weighted_returns.sum(axis=1, min_count=1)
             turnover = weights_prev.diff().abs().sum(axis=1).fillna(0.0)
-            portfolio_returns = (gross_ret - turnover * cost_rate).dropna()
+            cash_yield = (
+                (1.0 - weights_prev.abs().sum(axis=1).clip(lower=0.0, upper=1.0)) * rf_daily
+                if rf_daily != 0.0
+                else 0.0
+            )
+            portfolio_returns = (gross_ret - turnover * cost_rate + cash_yield).dropna()
+            returned_weights = weights_prev
 
         common_idx = portfolio_returns.index
         return (
-            weights_prev.loc[common_idx],
+            returned_weights.loc[common_idx],
             returns_df.loc[common_idx],
             portfolio_returns,
             exposure_df,
@@ -244,6 +320,8 @@ class PerformanceEvaluator:
         annualization_factor: int = 252,
         max_weight: Optional[float] = None,
         rebalance_cost_bps: float = 15.0,
+        rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
+        credit_cash_rf: bool = False,
     ) -> MetricsDict:
         """Calculate performance metrics for a single- or multi-asset portfolio."""
         if not signals_dict:
@@ -270,6 +348,7 @@ class PerformanceEvaluator:
                 df_single,
                 annualization_factor=annualization_factor,
                 ticker_name=ticker,
+                rf_annual=rf_annual,
             )
             metrics_single["signal_accuracy"] = PerformanceEvaluator._single_signal_accuracy(
                 df_single
@@ -283,6 +362,9 @@ class PerformanceEvaluator:
                 allocation_rule=allocation_rule,
                 max_weight=max_weight,
                 rebalance_cost_bps=rebalance_cost_bps,
+                credit_cash_rf=credit_cash_rf,
+                rf_annual=rf_annual,
+                annualization_factor=annualization_factor,
             )
         )
 
@@ -294,7 +376,7 @@ class PerformanceEvaluator:
             }
 
         metrics = PerformanceEvaluator._calculate_metrics_from_returns(
-            portfolio_returns, annualization_factor
+            portfolio_returns, annualization_factor, rf_annual=rf_annual
         )
 
         filled_exp_curr = exposure_df.fillna(0.0)
@@ -352,6 +434,7 @@ class PerformanceEvaluator:
         df: pd.DataFrame,
         annualization_factor: int = 252,
         ticker_name: Optional[str] = None,
+        rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
     ) -> MetricsDict:
         """Calculate performance metrics for a single asset strategy simulation.
 
@@ -373,7 +456,7 @@ class PerformanceEvaluator:
             strategy_returns = (daily_ret * df["position"].shift(1)).fillna(0.0)
 
         metrics = PerformanceEvaluator._calculate_metrics_from_returns(
-            strategy_returns, annualization_factor
+            strategy_returns, annualization_factor, rf_annual=rf_annual
         )
         pos_series = df["position"].fillna(0.0)
         trade_entries = (pos_series != pos_series.shift(1).fillna(0.0)) & (pos_series != 0.0)

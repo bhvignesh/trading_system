@@ -180,6 +180,7 @@ def test_issue_20_and_21_risk_manager_gap_short_and_portfolio_cap():
         take_profit_pct=None,
         slippage_pct=0.0,
         transaction_cost_pct=0.0,
+        execution_lag=0,
     )
     res = rm.apply(df)
     assert res["exit_type"].iloc[1] == "stop_loss"
@@ -816,10 +817,15 @@ def test_issue_34_value_strategies_and_pairs_trading(tmp_path):
         assert pd.isna(scv["insider_ownership"].iloc[0])
         assert np.isclose(scv["insider_ownership"].iloc[-1], 0.35)
 
-        # 5. Piotroski: weekend 2024-03-31 Sunday aligns cleanly via backward merge_asof!
+        # 5. Piotroski: default SEBI 60-day filing lag maps 2024-03-31 -> 2024-05-30;
+        #    and raw filing_lag_days=0 aligns weekend 2024-03-31 Sunday cleanly via backward merge_asof!
         pio = PiotroskiFScoreStrategy(price_repo=pr, fundamentals_repo=fr).generate_signals("VAL.NS")
         assert len(pio) == 2
-        assert pd.Timestamp("2024-03-31") in set(pio["date"])
+        assert pd.Timestamp("2024-05-30") in set(pio["date"])
+        fr_raw = FundamentalsRepository(ex, filing_lag_days=0)
+        pio_raw = PiotroskiFScoreStrategy(price_repo=pr, fundamentals_repo=fr_raw).generate_signals("VAL.NS")
+        assert len(pio_raw) == 2
+        assert pd.Timestamp("2024-03-31") in set(pio_raw["date"])
     finally:
         engine.dispose()
 

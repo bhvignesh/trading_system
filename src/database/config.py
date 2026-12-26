@@ -1,8 +1,8 @@
 # trading_system/src/database/config.py
 
-from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Optional
+
+from src.config.settings import DEFAULT_DATA_DIR, DEFAULT_DB_PATH
 
 @dataclass
 class DatabaseConfig:
@@ -39,11 +39,10 @@ class DatabaseConfig:
         Raises:
             ValueError: If an unsupported database type is specified.
         """
-        base_path = Path(__file__).resolve().parent.parent.parent / "data"
-        base_path.mkdir(exist_ok=True)
+        DEFAULT_DATA_DIR.mkdir(exist_ok=True)
         
         if db_type.lower() == "sqlite":
-            database_path = base_path / "trading_system.db"
+            database_path = DEFAULT_DB_PATH
             return DatabaseConfig(
                 url=f"sqlite:///{database_path}",
                 pool_size=1,  # SQLite doesn't benefit from connection pooling

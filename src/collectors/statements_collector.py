@@ -1,95 +1,102 @@
 # trading_system/src/collectors/statements_collector.py
+
+from datetime import timedelta
 import logging
-import yfinance as yf
+from typing import Callable, Optional
+
 import pandas as pd
 from tenacity import retry, stop_after_attempt, wait_exponential
-from datetime import datetime, timedelta
-from src.collectors.base_collector import BaseCollector
-from typing import Callable
+import yfinance as yf
+
+from src.collectors.base_collector import BaseCollector, _utcnow_naive
 
 logger = logging.getLogger(__name__)
+
 
 class StatementsCollector(BaseCollector):
     """Collect financial statements using yfinance and store them in the database."""
 
-    def __init__(self, db_engine):
-        """
-        Initialize the StatementsCollector with a database engine.
-            
-        """
+    def __init__(self, db_engine, cooldown_days: int = 30):
         super().__init__(db_engine)
+        self.cooldown_days = max(0, int(cooldown_days))
         self.financial_statements = [
-            ('balance_sheet', lambda stock: stock.balance_sheet),
-            ('income_statement', lambda stock: stock.income_stmt),
-            ('cash_flow', lambda stock: stock.cash_flow)
+            ("balance_sheet", lambda stock: stock.balance_sheet),
+            ("income_statement", lambda stock: stock.income_stmt),
+            ("cash_flow", lambda stock: stock.cash_flow),
         ]
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=4, max=10))
-    def fetch_financial_statement(self, ticker: str, statement_type: str, fetch_function: Callable) -> None:
-        """
-        Fetch and process financial statements.
+    def _fetch_raw_statement(self, ticker: str, fetch_function: Callable) -> Optional[pd.DataFrame]:
+        """Fetch raw financial statement from Yahoo Finance with retry on network errors only."""
+        stock = yf.Ticker(ticker)
+        return fetch_function(stock)
 
-        Args:
-            ticker: Ticker symbol
-            statement_type: Type of statement (e.g., 'balance_sheet')
-            fetch_function: Function to fetch the statement from yfinance
+    def fetch_financial_statement(
+        self,
+        ticker: str,
+        statement_type: str,
+        fetch_function: Callable,
+        force: bool = False,
+    ) -> None:
+        """Fetch and persist new financial statement periods with fetch-freshness cooldown.
+
+        Uses ``MAX(updated_at)`` (when we last queried Yahoo) for the freshness cooldown
+        so annual statements with fiscal year-end ``YYYY-03-31`` are NOT re-fetched every
+        single day for 10.5 months. Uses ``MAX(date)`` strictly to deduplicate fiscal periods.
         """
         try:
             table_name = statement_type.lower()
-            latest_date = self._get_latest_date(table_name, ticker)
 
-            # Skip fetching if data is already up-to-date
-            if latest_date and (datetime.now() - latest_date < timedelta(days=40)):
-                logger.info(f"Skipping {ticker} {statement_type} - data is up to date.")
-                return
+            if not force and self.cooldown_days > 0:
+                last_updated = self._get_latest_updated_at(table_name, ticker)
+                if last_updated is not None and (
+                    _utcnow_naive() - last_updated < timedelta(days=self.cooldown_days)
+                ):
+                    logger.info(
+                        f"Skipping {ticker} {statement_type} - fetched within last {self.cooldown_days} days."
+                    )
+                    return
 
-            # Fetch financial data
-            stock = yf.Ticker(ticker)
-            data = fetch_function(stock)
+            latest_fiscal_date = self._get_latest_date(table_name, ticker)
+            data = self._fetch_raw_statement(ticker, fetch_function)
 
-            # Handle cases where no data is returned
             if data is None:
                 logger.warning(f"No data returned for {ticker} {statement_type}")
                 return
             if not isinstance(data, pd.DataFrame):
                 logger.warning(f"Unexpected data type {type(data)} for {statement_type}")
                 return
-            if data is None or data.empty:
+            if data.empty:
                 logger.warning(f"No {statement_type} data available for {ticker}.")
                 return
 
-            # Process the data
-            # 1. Transpose the DataFrame first
             data = data.T
-            # 2. Apply a function to each column to convert it to numeric, coercing errors to pd.NA
-            data = data.apply(lambda x: pd.to_numeric(x, errors='coerce'))
-            # 3. Explicitly infer the best possible data types (e.g., integer, float)
+            data = data.apply(lambda x: pd.to_numeric(x, errors="coerce"))
             data = data.infer_objects(copy=False)
-            
-            data['ticker'] = ticker
-            data = data.reset_index().rename(columns={'index': 'date'})
 
-            # Filter out old data if latest_date is available
-            if latest_date:
-                data = data[data['date'] > latest_date]
+            data["ticker"] = ticker
+            data = data.reset_index().rename(columns={"index": "date"})
+            data["date"] = pd.to_datetime(data["date"])
+            if getattr(data["date"].dt, "tz", None) is not None:
+                data["date"] = data["date"].dt.tz_localize(None)
+
+            # Deduplicate strictly against previously stored fiscal period dates.
+            if latest_fiscal_date is not None:
+                data = data[data["date"] > latest_fiscal_date]
 
             if not data.empty:
-                # Add metadata columns
-                data['updated_at'] = datetime.now()
-                data['data_source'] = 'yfinance'
+                data["updated_at"] = _utcnow_naive()
+                data["data_source"] = "yfinance"
 
                 data.columns = (
                     data.columns.str.strip()
                     .str.lower()
-                    .str.replace(' ', '_')
-                    .str.replace(r'[^\w_]', '', regex=True)
+                    .str.replace(" ", "_")
+                    .str.replace(r"[^\w_]", "", regex=True)
                 )
 
-                # Dynamically update database schema if needed
                 self._ensure_table_schema(table_name, data)
-
-                # Save to database
-                required_columns = ['date', 'ticker', 'updated_at']
+                required_columns = ["date", "ticker", "updated_at"]
                 self._save_to_database(data, table_name, required_columns)
 
         except Exception as e:
@@ -97,13 +104,10 @@ class StatementsCollector(BaseCollector):
             raise
 
     def refresh_data(self, ticker: str) -> None:
-        """Intentionally left empty - statements don't need refreshing"""
+        """Intentionally left empty - statements are appended by fiscal period."""
         pass
 
     def fetch_and_save(self, ticker: str) -> None:
-        """
-        Abstract method implementation. The main logic is handled in 
-        DataCollectionOrchestrator to loop through statement types.
-        """
-        # This method is not used by the orchestrator, but must exist to satisfy the abstract base class.
-        pass
+        """Fetch all configured statement types for ``ticker``."""
+        for statement_type, fetch_func in self.financial_statements:
+            self.fetch_financial_statement(ticker, statement_type, fetch_func)

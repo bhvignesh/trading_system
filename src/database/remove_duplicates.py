@@ -10,24 +10,32 @@ logger = logging.getLogger(__name__)
 
 
 def clean_duplicate_dates(db_config: DatabaseConfig) -> int:
-    """Remove duplicate (ticker, date) rows from daily_prices using SQLite rowid.
+    """Remove duplicate ``(ticker, date, data_source)`` rows from ``daily_prices``.
 
-    Returns:
-        Number of duplicate rows deleted.
+    Retains the newest row (``MAX(rowid)``) per ``(ticker, date, data_source)``
+    so the most recent split-adjusted refresh wins.
     """
     engine = create_db_engine(db_config)
     try:
         with engine.begin() as conn:
-            if not inspect(conn).has_table("daily_prices"):
+            inspector = inspect(conn)
+            if not inspector.has_table("daily_prices"):
                 logger.info("Table daily_prices does not exist; nothing to clean")
                 return 0
 
-            delete_query = text("""
+            cols = {c["name"] for c in inspector.get_columns("daily_prices")}
+            group_cols = (
+                "ticker, date, data_source"
+                if "data_source" in cols
+                else "ticker, date"
+            )
+
+            delete_query = text(f"""
                 DELETE FROM daily_prices
                 WHERE rowid NOT IN (
-                    SELECT MIN(rowid)
+                    SELECT MAX(rowid)
                     FROM daily_prices
-                    GROUP BY ticker, date
+                    GROUP BY {group_cols}
                 )
             """)
             result = conn.execute(delete_query)

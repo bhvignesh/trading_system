@@ -8,15 +8,16 @@ Fetches Nifty 100 (large_cap), Nifty Midcap 150 (mid_cap), and Nifty Smallcap 25
 going forward so future backtests avoid survivorship bias.
 """
 
+from datetime import date, datetime, timezone
 import io
 import logging
-from datetime import date, datetime
 from typing import Dict, List, Optional
 
 import pandas as pd
 import requests
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,20 @@ ON universe_membership(as_of_date, market_cap_tier, ticker)
 """
 
 
+def _clean_optional_str(series: pd.Series) -> pd.Series:
+    """Strip string values while preserving missing/stringified-NaN values as None."""
+
+    def _clean(v):
+        if pd.isna(v):
+            return None
+        s = str(v).strip()
+        if s == "" or s.lower() in {"nan", "none"}:
+            return None
+        return s
+
+    return series.map(_clean)
+
+
 class UniverseCollector:
     """Fetches and persists dated NSE Nifty 500 constituent snapshots."""
 
@@ -77,11 +92,23 @@ class UniverseCollector:
             conn.execute(text(UNIVERSE_TABLE_SQL))
             conn.execute(text(UNIVERSE_INDEX_SQL))
 
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=8),
+        retry=retry_if_exception_type(requests.RequestException),
+        reraise=True,
+    )
     def fetch_index_csv(self, url: str) -> pd.DataFrame:
-        """Download and parse an NSE index constituent CSV."""
+        """Download and parse an NSE index constituent CSV with HTML-bot detection."""
         response = requests.get(url, headers=DEFAULT_HEADERS, timeout=self.timeout)
         response.raise_for_status()
-        df = pd.read_csv(io.StringIO(response.text))
+        body = (response.text or "").lstrip()
+        lowered = body[:256].lower()
+        if not body or lowered.startswith("<!doctype html") or lowered.startswith("<html"):
+            raise ValueError(
+                f"Expected CSV from {url}, but received an HTML/empty response"
+            )
+        df = pd.read_csv(io.StringIO(body))
         df.columns = [c.strip() for c in df.columns]
         return df
 
@@ -92,18 +119,23 @@ class UniverseCollector:
         market_cap_tier: str,
         as_of_date: date,
     ) -> pd.DataFrame:
-        """Normalize NSE CSV columns, drop non-equity/dummy placeholders, add .NS suffix."""
+        """Normalize NSE CSV columns, drop non-equity/dummy/missing symbols, add .NS suffix."""
         if raw_df.empty or "Symbol" not in raw_df.columns:
             return pd.DataFrame()
 
         df = raw_df.copy()
-        df["Symbol"] = df["Symbol"].astype(str).str.strip()
+        df["Symbol"] = _clean_optional_str(df["Symbol"])
+        df = df[df["Symbol"].notna()]
+
         if "Series" in df.columns:
-            df["Series"] = df["Series"].astype(str).str.strip()
-            df = df[df["Series"].str.upper() == "EQ"]
+            df["Series"] = _clean_optional_str(df["Series"])
+            df = df[df["Series"].fillna("").str.upper() == "EQ"]
+
         df = df[~df["Symbol"].str.upper().str.startswith("DUMMY")]
-        df = df[df["Symbol"] != ""]
         df = df.drop_duplicates(subset=["Symbol"])
+
+        if df.empty:
+            return pd.DataFrame()
 
         return pd.DataFrame(
             {
@@ -111,14 +143,14 @@ class UniverseCollector:
                 "index_name": index_name,
                 "ticker": df["Symbol"] + ".NS",
                 "symbol": df["Symbol"],
-                "company_name": df["Company Name"].astype(str).str.strip()
+                "company_name": _clean_optional_str(df["Company Name"])
                 if "Company Name" in df.columns
                 else None,
-                "industry": df["Industry"].astype(str).str.strip()
+                "industry": _clean_optional_str(df["Industry"])
                 if "Industry" in df.columns
                 else None,
                 "market_cap_tier": market_cap_tier,
-                "isin": df["ISIN Code"].astype(str).str.strip()
+                "isin": _clean_optional_str(df["ISIN Code"])
                 if "ISIN Code" in df.columns
                 else None,
                 "series": df["Series"] if "Series" in df.columns else "EQ",
@@ -140,7 +172,7 @@ class UniverseCollector:
         if combined.empty:
             return combined
 
-        now_ts = datetime.now().isoformat(sep=" ")
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         upsert_sql = text("""
             INSERT OR REPLACE INTO universe_membership
             (as_of_date, index_name, ticker, symbol, company_name, industry,

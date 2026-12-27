@@ -73,10 +73,13 @@ def test_fetch_and_save_batch_groups_jobs_filters_overlap_and_throttles():
             period=None,
             group_by=None,
             auto_adjust=True,
+            actions=False,
             progress=False,
             threads=False,
             start=None,
         ):
+            assert auto_adjust is False
+            assert actions is True
             if period == "max":
                 assert tickers == ["NEW.NS"]
                 return _multi_ticker_df(["NEW.NS"], tz_dates_new)

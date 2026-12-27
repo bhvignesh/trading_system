@@ -37,11 +37,14 @@ from sqlalchemy import bindparam, inspect, text
 from sqlalchemy.engine import Engine
 
 from src.data.fundamental_utils import (
+    compute_split_only_close,
     detect_currency_mismatches,
     enrich_statement_columns,
     expand_wanted_columns,
     is_financial_sector,
+    reconcile_split_adjusted_shares,
 )
+from src.data._sql_utils import normalize_date_bounds
 from src.data.returns import compute_safe_returns
 
 logger = logging.getLogger(__name__)
@@ -356,6 +359,9 @@ class CrossSectionalFactorEngine:
         *,
         tiers: Optional[Dict[str, str]] = None,
         sectors: Optional[Dict[str, str]] = None,
+        raw_close_wide: Optional[pd.DataFrame] = None,
+        splits_df: Optional[pd.DataFrame] = None,
+        require_raw_close: bool = False,
     ) -> pd.DataFrame:
         """Compute lag-safe (+60d SEBI lag), FX- and split-safe cross-sectional Quality + Value.
 
@@ -374,24 +380,38 @@ class CrossSectionalFactorEngine:
             ``tiers`` otherwise).
         """
         if close_wide.empty:
+            if require_raw_close and (raw_close_wide is None or raw_close_wide.empty):
+                raise ValueError(
+                    "raw_close is required for split-only fundamental valuation"
+                )
             return pd.DataFrame()
 
         tickers = [str(c) for c in close_wide.columns]
         fx_mismatched: Set[str] = set()
         db_sectors: Dict[str, str] = {}
+        ref_shares: Dict[str, float] = {}
+        loaded_splits: Optional[pd.DataFrame] = None
+        loaded_raw_close: Optional[pd.DataFrame] = None
 
         with db_engine.connect() as conn:
             insp = inspect(conn)
             existing_tables = set(insp.get_table_names())
             required_tables = {"balance_sheet", "income_statement", "cash_flow"}
-            if not required_tables.issubset(existing_tables):
-                return pd.DataFrame(np.nan, index=close_wide.index, columns=close_wide.columns)
+            statements_available = required_tables.issubset(existing_tables)
 
             # Inspect company_info for USD/INR financialcurrency mismatch and sector metadata
             if "company_info" in existing_tables:
                 ci_cols = {c["name"] for c in insp.get_columns("company_info")}
                 wanted_ci = [
-                    c for c in ("currency", "financialcurrency", "sector", "updated_at") if c in ci_cols
+                    c
+                    for c in (
+                        "currency",
+                        "financialcurrency",
+                        "sector",
+                        "sharesoutstanding",
+                        "updated_at",
+                    )
+                    if c in ci_cols
                 ]
                 if wanted_ci:
                     cols_sql = ", ".join(["ticker"] + [f'"{c}"' for c in wanted_ci])
@@ -414,45 +434,194 @@ class CrossSectionalFactorEngine:
                         if "sector" in ci_df.columns:
                             for _, r in ci_df[["ticker", "sector"]].dropna().iterrows():
                                 db_sectors[str(r["ticker"])] = str(r["sector"])
+                        if "sharesoutstanding" in ci_df.columns:
+                            for _, r in ci_df[["ticker", "sharesoutstanding"]].dropna().iterrows():
+                                val = pd.to_numeric(r["sharesoutstanding"], errors="coerce")
+                                if pd.notna(val) and np.isfinite(val) and float(val) > 0:
+                                    ref_shares[str(r["ticker"])] = float(val)
 
-            bs_cols = {c["name"] for c in insp.get_columns("balance_sheet")}
-            inc_cols = {c["name"] for c in insp.get_columns("income_statement")}
-            cf_cols = {c["name"] for c in insp.get_columns("cash_flow")}
+            if splits_df is None and "corporate_actions" in existing_tables:
+                ca_cols = {c["name"] for c in insp.get_columns("corporate_actions")}
+                if {"ticker", "ex_date", "value"} <= ca_cols:
+                    has_action_type = "action_type" in ca_cols
+                    action_expr = (
+                        "action_type" if has_action_type else "'split' AS action_type"
+                    )
+                    action_filter = (
+                        " AND lower(action_type) LIKE '%split%'"
+                        if has_action_type
+                        else ""
+                    )
+                    ca_parts: List[pd.DataFrame] = []
+                    for i in range(0, len(tickers), 100):
+                        batch = tickers[i : i + 100]
+                        q = text(
+                            f"""
+                            SELECT ticker, ex_date, {action_expr}, value
+                            FROM corporate_actions
+                            WHERE ticker IN :tickers
+                              {action_filter}
+                            """
+                        ).bindparams(bindparam("tickers", expanding=True))
+                        res = conn.execute(q, {"tickers": batch})
+                        part = pd.DataFrame(
+                            res.fetchall(), columns=list(res.keys())
+                        )
+                        if not part.empty:
+                            ca_parts.append(part)
+                    if ca_parts:
+                        loaded_splits = pd.concat(ca_parts, ignore_index=True)
 
-            def _read_stmt(table: str, wanted: Set[str], available: set) -> pd.DataFrame:
-                present = sorted(c for c in wanted if c in available)
-                if not present:
-                    return pd.DataFrame(columns=["ticker", "date"])
-                cols_sql = ", ".join(["ticker", "date"] + [f'"{c}"' for c in present])
-                parts = []
-                for i in range(0, len(tickers), 100):
-                    batch = tickers[i : i + 100]
-                    q = text(
-                        f"SELECT {cols_sql} FROM {table} WHERE ticker IN :tickers"
-                    ).bindparams(bindparam("tickers", expanding=True))
-                    res = conn.execute(q, {"tickers": batch})
-                    parts.append(pd.DataFrame(res.fetchall(), columns=list(res.keys())))
-                df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["ticker", "date"])
-                if df.empty:
-                    return df
-                df["date"] = pd.to_datetime(df["date"])
-                for c in present:
-                    df[c] = pd.to_numeric(df[c], errors="coerce")
-                return df.drop_duplicates(subset=["ticker", "date"], keep="last")
+            if (
+                (raw_close_wide is None or raw_close_wide.empty)
+                and "daily_prices" in existing_tables
+            ):
+                price_cols = {c["name"] for c in insp.get_columns("daily_prices")}
+                if "raw_close" in price_cols:
+                    norm_from, norm_to = normalize_date_bounds(
+                        close_wide.index.min(), close_wide.index.max()
+                    )
+                    raw_parts: List[pd.DataFrame] = []
+                    for i in range(0, len(tickers), 100):
+                        batch = tickers[i : i + 100]
+                        where = "ticker IN :tickers AND raw_close IS NOT NULL"
+                        params: Dict[str, object] = {"tickers": batch}
+                        if norm_from is not None:
+                            where += " AND date >= :from_date"
+                            params["from_date"] = norm_from
+                        if norm_to is not None:
+                            to_op, to_val = norm_to
+                            where += f" AND date {to_op} :to_date"
+                            params["to_date"] = to_val
+                        q = text(
+                            f"""
+                            SELECT ticker, date, raw_close
+                            FROM daily_prices
+                            WHERE {where}
+                            """
+                        ).bindparams(bindparam("tickers", expanding=True))
+                        res = conn.execute(q, params)
+                        part = pd.DataFrame(
+                            res.fetchall(), columns=list(res.keys())
+                        )
+                        if not part.empty:
+                            raw_parts.append(part)
+                    if raw_parts:
+                        raw_long = pd.concat(raw_parts, ignore_index=True)
+                        raw_long["date"] = pd.to_datetime(
+                            raw_long["date"], errors="coerce"
+                        )
+                        raw_long["raw_close"] = pd.to_numeric(
+                            raw_long["raw_close"], errors="coerce"
+                        )
+                        raw_long = raw_long.dropna(subset=["date", "raw_close"])
+                        if not raw_long.empty:
+                            pivot = raw_long.pivot_table(
+                                index="date",
+                                columns="ticker",
+                                values="raw_close",
+                                aggfunc="last",
+                            ).sort_index()
+                            loaded_raw_close = pivot.reindex(
+                                index=close_wide.index,
+                                columns=close_wide.columns,
+                            )
 
-            bs_wanted = expand_wanted_columns(
-                ["total_assets", "total_debt", "long_term_debt", "short_term_debt", "ordinary_shares_number"]
+            if statements_available:
+                bs_cols = {c["name"] for c in insp.get_columns("balance_sheet")}
+                inc_cols = {c["name"] for c in insp.get_columns("income_statement")}
+                cf_cols = {c["name"] for c in insp.get_columns("cash_flow")}
+
+                def _read_stmt(
+                    table: str, wanted: Set[str], available: set
+                ) -> pd.DataFrame:
+                    present = sorted(c for c in wanted if c in available)
+                    if not present:
+                        return pd.DataFrame(columns=["ticker", "date"])
+                    cols_sql = ", ".join(
+                        ["ticker", "date"] + [f'"{c}"' for c in present]
+                    )
+                    parts = []
+                    for i in range(0, len(tickers), 100):
+                        batch = tickers[i : i + 100]
+                        q = text(
+                            f"SELECT {cols_sql} FROM {table} WHERE ticker IN :tickers"
+                        ).bindparams(bindparam("tickers", expanding=True))
+                        res = conn.execute(q, {"tickers": batch})
+                        parts.append(
+                            pd.DataFrame(res.fetchall(), columns=list(res.keys()))
+                        )
+                    df = (
+                        pd.concat(parts, ignore_index=True)
+                        if parts
+                        else pd.DataFrame(columns=["ticker", "date"])
+                    )
+                    if df.empty:
+                        return df
+                    df["date"] = pd.to_datetime(df["date"])
+                    for c in present:
+                        df[c] = pd.to_numeric(df[c], errors="coerce")
+                    return df.drop_duplicates(
+                        subset=["ticker", "date"], keep="last"
+                    )
+
+                bs_wanted = expand_wanted_columns(
+                    [
+                        "total_assets",
+                        "total_debt",
+                        "long_term_debt",
+                        "short_term_debt",
+                        "ordinary_shares_number",
+                    ]
+                )
+                inc_wanted = expand_wanted_columns(
+                    [
+                        "gross_profit",
+                        "net_income",
+                        "total_revenue",
+                        "operating_income",
+                        "ebitda",
+                    ]
+                ) | {"cost_of_revenue"}
+                cf_wanted = expand_wanted_columns(
+                    ["operating_cash_flow", "free_cash_flow"]
+                ) | {"capital_expenditure"}
+
+                bs = _read_stmt("balance_sheet", bs_wanted, bs_cols)
+                inc = _read_stmt("income_statement", inc_wanted, inc_cols)
+                cf = _read_stmt("cash_flow", cf_wanted, cf_cols)
+            else:
+                bs = pd.DataFrame(columns=["ticker", "date"])
+                inc = pd.DataFrame(columns=["ticker", "date"])
+                cf = pd.DataFrame(columns=["ticker", "date"])
+
+        effective_splits = splits_df if splits_df is not None else loaded_splits
+        if raw_close_wide is not None and not raw_close_wide.empty:
+            raw_prices = raw_close_wide.reindex(
+                index=close_wide.index, columns=close_wide.columns
             )
-            inc_wanted = expand_wanted_columns(
-                ["gross_profit", "net_income", "total_revenue", "operating_income", "ebitda"]
-            ) | {"cost_of_revenue"}
-            cf_wanted = expand_wanted_columns(
-                ["operating_cash_flow", "free_cash_flow"]
-            ) | {"capital_expenditure"}
+        elif loaded_raw_close is not None and not loaded_raw_close.empty:
+            raw_prices = loaded_raw_close
+        else:
+            raw_prices = None
 
-            bs = _read_stmt("balance_sheet", bs_wanted, bs_cols)
-            inc = _read_stmt("income_statement", inc_wanted, inc_cols)
-            cf = _read_stmt("cash_flow", cf_wanted, cf_cols)
+        if require_raw_close and (
+            raw_prices is None or raw_prices.dropna(how="all").empty
+        ):
+            raise ValueError(
+                "raw_close is required for split-only fundamental valuation; "
+                "refusing to fall back to dividend-adjusted close"
+            )
+        if raw_prices is not None and not raw_prices.dropna(how="all").empty:
+            valuation_close = compute_split_only_close(
+                raw_prices, effective_splits
+            )
+        else:
+            logger.warning(
+                "raw_close unavailable for fundamental_quality_value; "
+                "falling back to existing close series"
+            )
+            valuation_close = close_wide
 
         if bs.empty and inc.empty and cf.empty:
             return pd.DataFrame(np.nan, index=close_wide.index, columns=close_wide.columns)
@@ -471,6 +640,12 @@ class CrossSectionalFactorEngine:
 
         # Coalesce yfinance .NS column aliases and derive missing fields
         merged = enrich_statement_columns(merged)
+        if effective_splits is not None and not effective_splits.empty:
+            merged = reconcile_split_adjusted_shares(
+                merged,
+                effective_splits,
+                reference_shares=ref_shares or None,
+            )
 
         # Strict SEBI reporting filing lag (zero lookahead)
         merged["available_date"] = merged["date"] + pd.Timedelta(days=self.filing_lag_days)
@@ -532,7 +707,9 @@ class CrossSectionalFactorEngine:
             sub_scores.append(_rank_normalize_wide(fcf_assets, groups=rank_groups))
 
         # 3b. Price-based FCF Yield — guarded against USD/INR mismatch & split distortion
-        mkt_cap = (close_wide * shares).where((close_wide > 0) & (shares > 0))
+        mkt_cap = (valuation_close * shares).where(
+            (valuation_close > 0) & (shares > 0)
+        )
         fcf_yield = fcf / mkt_cap
         if fx_mismatched:
             mismatch_cols = [c for c in fcf_yield.columns if str(c) in fx_mismatched]

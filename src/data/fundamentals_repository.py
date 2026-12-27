@@ -9,7 +9,7 @@ import logging
 from typing import List, Optional, Union
 
 import pandas as pd
-from sqlalchemy import bindparam, text
+from sqlalchemy import bindparam, inspect, text
 
 from src.data._sql_utils import (
     normalize_tickers,
@@ -18,6 +18,7 @@ from src.data._sql_utils import (
 from src.data.cache import TTLCache
 from src.data.exceptions import DataRetrievalError
 from src.data.executor import QueryExecutor
+from src.data.fundamental_utils import reconcile_split_adjusted_shares
 
 VALID_STATEMENTS = frozenset({"balance_sheet", "income_statement", "cash_flow"})
 _FINANCIAL_METADATA_COLS = frozenset({"ticker", "date", "updated_at", "data_source"})
@@ -247,6 +248,7 @@ class FundamentalsRepository:
         if not df.empty:
             df = _coerce_numeric_columns(df)
             df["date"] = pd.to_datetime(df["date"])
+            df = self._reconcile_statement_splits(df, ticker_list)
             if lag_days > 0:
                 df["date"] = df["date"] + pd.Timedelta(days=lag_days)
             if is_multi:
@@ -262,3 +264,64 @@ class FundamentalsRepository:
             self.cache.set(cache_key, df.copy())
 
         return df
+
+    def _reconcile_statement_splits(
+        self,
+        df: pd.DataFrame,
+        tickers: List[str],
+    ) -> pd.DataFrame:
+        """Apply split-basis share/EPS reconciliation when actions are available."""
+        relevant = {
+            "ordinary_shares_number",
+            "share_issued",
+            "diluted_average_shares",
+            "basic_average_shares",
+            "diluted_eps",
+            "basic_eps",
+        }
+        if not any(col in df.columns for col in relevant):
+            return df
+        splits = self._get_split_actions(tickers)
+        if splits is None or splits.empty:
+            return df
+        return reconcile_split_adjusted_shares(df, splits)
+
+    def _get_split_actions(self, tickers: List[str]) -> Optional[pd.DataFrame]:
+        try:
+            with self.executor.engine.connect() as conn:
+                if not inspect(conn).has_table("corporate_actions"):
+                    return None
+                available = {
+                    c["name"] for c in inspect(conn).get_columns("corporate_actions")
+                }
+        except Exception:
+            return None
+        if not {"ticker", "ex_date", "value"}.issubset(available):
+            return None
+        has_action_type = "action_type" in available
+        action_expr = "action_type" if has_action_type else "'split' AS action_type"
+        action_filter = (
+            " AND lower(action_type) LIKE '%split%'" if has_action_type else ""
+        )
+
+        rows: List[pd.DataFrame] = []
+        unique_tickers = list(dict.fromkeys(tickers))
+        try:
+            for i in range(0, len(unique_tickers), 100):
+                batch = unique_tickers[i : i + 100]
+                query = text(
+                    f"""
+                    SELECT ticker, ex_date, {action_expr}, value
+                    FROM corporate_actions
+                    WHERE ticker IN :tickers
+                      {action_filter}
+                    """
+                ).bindparams(bindparam("tickers", expanding=True))
+                part = self.executor.execute(query, {"tickers": batch})
+                if not part.empty:
+                    rows.append(part)
+        except DataRetrievalError:
+            return None
+        if not rows:
+            return None
+        return pd.concat(rows, ignore_index=True)

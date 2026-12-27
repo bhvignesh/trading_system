@@ -5,7 +5,7 @@ import logging
 from typing import Any, Dict, List, Optional, Union
 
 import pandas as pd
-from sqlalchemy import bindparam, text
+from sqlalchemy import bindparam, inspect, text
 
 from src.data._sql_utils import (
     normalize_date_bounds,
@@ -17,6 +17,15 @@ from src.data.exceptions import DataRetrievalError
 from src.data.executor import QueryExecutor
 
 DEFAULT_PRICE_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
+ALLOWED_PRICE_COLUMNS = tuple(DEFAULT_PRICE_COLUMNS) + ("raw_close",)
+_CORPORATE_ACTION_COLUMNS = [
+    "ticker",
+    "ex_date",
+    "action_type",
+    "value",
+    "data_source",
+    "updated_at",
+]
 
 
 class PriceRepository:
@@ -112,6 +121,76 @@ class PriceRepository:
             self.cache.set(cache_key, df.copy())
 
         return df
+
+    def get_corporate_actions(
+        self,
+        tickers: Union[str, Iterable[str]],
+        action_type: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """Return stored dividend/split corporate actions for ``tickers``.
+
+        Returns an empty DataFrame with canonical columns when the
+        ``corporate_actions`` table has not yet been created.
+        """
+        is_multi, ticker_list = normalize_tickers(tickers)
+        if not ticker_list:
+            return pd.DataFrame(columns=_CORPORATE_ACTION_COLUMNS)
+
+        try:
+            with self.executor.engine.connect() as conn:
+                if not inspect(conn).has_table("corporate_actions"):
+                    return pd.DataFrame(columns=_CORPORATE_ACTION_COLUMNS)
+                available_cols = {
+                    c["name"] for c in inspect(conn).get_columns("corporate_actions")
+                }
+        except Exception:
+            return pd.DataFrame(columns=_CORPORATE_ACTION_COLUMNS)
+        required_cols = {"ticker", "ex_date", "action_type", "value"}
+        if not required_cols.issubset(available_cols):
+            return pd.DataFrame(columns=_CORPORATE_ACTION_COLUMNS)
+        selected = [
+            "ticker",
+            "ex_date",
+            "action_type",
+            "value",
+            "data_source" if "data_source" in available_cols else "NULL AS data_source",
+            "updated_at" if "updated_at" in available_cols else "NULL AS updated_at",
+        ]
+
+        unique_tickers = list(dict.fromkeys(ticker_list))
+        parts: List[pd.DataFrame] = []
+        batch_size = 100
+        try:
+            for i in range(0, len(unique_tickers), batch_size):
+                batch = unique_tickers[i : i + batch_size]
+                params: Dict[str, Any] = {"tickers": batch}
+                where = "ticker IN :tickers"
+                if action_type is not None:
+                    where += " AND action_type = :action_type"
+                    params["action_type"] = str(action_type)
+                query = text(
+                    f"""
+                    SELECT {", ".join(selected)}
+                    FROM corporate_actions
+                    WHERE {where}
+                    ORDER BY ticker, ex_date, action_type
+                    """
+                ).bindparams(bindparam("tickers", expanding=True))
+                part = self.executor.execute(query, params)
+                if not part.empty:
+                    parts.append(part)
+        except DataRetrievalError:
+            return pd.DataFrame(columns=_CORPORATE_ACTION_COLUMNS)
+
+        if not parts:
+            return pd.DataFrame(columns=_CORPORATE_ACTION_COLUMNS)
+
+        df = pd.concat(parts, ignore_index=True)
+        df["ex_date"] = pd.to_datetime(df["ex_date"], errors="coerce")
+        df["value"] = pd.to_numeric(df["value"], errors="coerce")
+        return df.sort_values(
+            ["ticker", "ex_date", "action_type"], kind="mergesort"
+        ).reset_index(drop=True)
 
     def _fetch_single_ticker_prices(
         self,

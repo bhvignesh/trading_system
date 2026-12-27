@@ -2,7 +2,8 @@
 
 from datetime import timedelta
 import logging
-from typing import Callable, Optional
+import math
+from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
 from sqlalchemy import inspect, text
@@ -63,7 +64,6 @@ class StatementsCollector(BaseCollector):
                     )
                     return
 
-            latest_fiscal_date = self._get_latest_date(table_name, ticker)
             data = self._fetch_raw_statement(ticker, fetch_function)
 
             if data is None:
@@ -87,12 +87,6 @@ class StatementsCollector(BaseCollector):
             data["date"] = pd.to_datetime(data["date"])
             if getattr(data["date"].dt, "tz", None) is not None:
                 data["date"] = data["date"].dt.tz_localize(None)
-
-            # When force=False, append only strictly newer fiscal periods;
-            # when force=True, upsert matching (ticker, date) periods to ingest restatements
-            # without ever deleting older years that Yahoo no longer returns (#52).
-            if not force and latest_fiscal_date is not None:
-                data = data[data["date"] > latest_fiscal_date]
 
             if not data.empty:
                 data["updated_at"] = _utcnow_naive()
@@ -144,7 +138,7 @@ class StatementsCollector(BaseCollector):
                                 chunksize=chunksize,
                             )
                 else:
-                    self._save_to_database(data, table_name, required_columns)
+                    self._merge_statement_rows(table_name, ticker, data)
 
             # Always advance last_checked after a clean fetch attempt (#81)
             self.update_last_checked(table_name, ticker)
@@ -152,6 +146,149 @@ class StatementsCollector(BaseCollector):
         except Exception as e:
             logger.error(f"Error processing {statement_type} for {ticker}: {e}")
             raise
+
+    @staticmethod
+    def _is_null_value(value: Any) -> bool:
+        if value is None:
+            return True
+        try:
+            result = pd.isna(value)
+        except (TypeError, ValueError):
+            return False
+        return bool(result) if isinstance(result, bool) else False
+
+    @classmethod
+    def _statement_values_equal(cls, left: Any, right: Any) -> bool:
+        left_null = cls._is_null_value(left)
+        right_null = cls._is_null_value(right)
+        if left_null or right_null:
+            return left_null and right_null
+        try:
+            lf = float(left)
+            rf = float(right)
+            if math.isnan(lf) or math.isnan(rf):
+                return math.isnan(lf) and math.isnan(rf)
+            return lf == rf
+        except (TypeError, ValueError):
+            return str(left) == str(right)
+
+    def _merge_statement_rows(
+        self,
+        table_name: str,
+        ticker: str,
+        fetched: pd.DataFrame,
+    ) -> None:
+        """Atomically merge changed periods while preserving non-null stored fields.
+
+        Fetched NULL values never erase stored non-null values. Unchanged periods
+        are not rewritten (so their ``updated_at`` stays intact), older years not
+        returned by Yahoo are preserved, and only changed periods are deleted and
+        reinserted inside one transaction.
+        """
+        fetched = fetched.drop_duplicates(subset=["date"], keep="last").copy()
+        fetched_cols = list(fetched.columns)
+        fetched_records = fetched.to_dict("records")
+
+        with self._db_connection() as conn:
+            result = conn.execute(
+                text(
+                    f"SELECT * FROM {table_name} "
+                    "WHERE ticker = :ticker "
+                    "AND (data_source = :data_source OR data_source IS NULL)"
+                ),
+                {"ticker": ticker, "data_source": "yfinance"},
+            )
+            existing_cols = list(result.keys())
+            existing = pd.DataFrame(result.fetchall(), columns=existing_cols)
+
+            existing_by_date: Dict[str, Dict[str, Any]] = {}
+            if not existing.empty:
+                date_keys = (
+                    pd.to_datetime(existing["date"], errors="coerce")
+                    .dt.strftime("%Y-%m-%d")
+                )
+                for d_key, (_, row) in zip(date_keys, existing.iterrows()):
+                    if pd.notna(d_key):
+                        existing_by_date[str(d_key)] = row.to_dict()
+
+            rows_to_insert: List[Dict[str, Any]] = []
+            changed_dates: List[str] = []
+            for rec in fetched_records:
+                d_key = pd.Timestamp(rec["date"]).strftime("%Y-%m-%d")
+                old = existing_by_date.get(d_key)
+                if old is None:
+                    new_row = {
+                        col: self._clean_db_value(rec.get(col))
+                        for col in fetched_cols
+                    }
+                    new_row["date"] = d_key
+                    rows_to_insert.append(new_row)
+                    continue
+
+                merged: Dict[str, Any] = {
+                    col: self._clean_db_value(old.get(col))
+                    for col in existing_cols
+                }
+                changed = False
+                for col in fetched_cols:
+                    if col in ("ticker", "date", "data_source", "updated_at"):
+                        continue
+                    new_val = rec.get(col)
+                    if self._is_null_value(new_val):
+                        if col not in existing_cols:
+                            merged[col] = None
+                        continue
+                    old_val = old.get(col)
+                    if not self._statement_values_equal(new_val, old_val):
+                        merged[col] = self._clean_db_value(new_val)
+                        changed = True
+                    elif col not in merged:
+                        merged[col] = self._clean_db_value(new_val)
+
+                if not changed:
+                    continue
+                merged["updated_at"] = self._clean_db_value(
+                    rec.get("updated_at", _utcnow_naive())
+                )
+                merged["data_source"] = "yfinance"
+                merged["ticker"] = ticker
+                merged["date"] = d_key
+                rows_to_insert.append(merged)
+                changed_dates.append(d_key)
+
+            if not rows_to_insert:
+                return
+
+            for d_key in changed_dates:
+                conn.execute(
+                    text(
+                        f"DELETE FROM {table_name} WHERE ticker = :ticker "
+                        "AND (data_source = :data_source OR data_source IS NULL) "
+                        "AND substr(CAST(date AS TEXT), 1, 10) = :d_key"
+                    ),
+                    {"ticker": ticker, "data_source": "yfinance", "d_key": d_key},
+                )
+            insert_df = pd.DataFrame(rows_to_insert).replace([pd.NA, pd.NaT], None)
+            chunksize = self._safe_chunksize(len(insert_df.columns))
+            insert_df.to_sql(
+                name=table_name,
+                con=conn,
+                if_exists="append",
+                index=False,
+                method="multi",
+                chunksize=chunksize,
+            )
+
+    @staticmethod
+    def _clean_db_value(value: Any) -> Any:
+        if value is None:
+            return None
+        try:
+            if bool(pd.isna(value)):
+                return None
+        except (TypeError, ValueError):
+            pass
+        return value
 
     def refresh_data(self, ticker: str) -> None:
         """Force-refresh available fiscal periods (ingesting restatements while keeping older years)."""

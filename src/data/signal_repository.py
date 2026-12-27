@@ -166,6 +166,7 @@ class SignalRepository:
         strategy_name: str,
         confidence: Optional[float] = 1.0,
         metadata: Optional[Dict] = None,
+        run_id: Optional[str] = None,
     ) -> None:
         """Persist generated signals to the ``signals`` table via idempotent upsert."""
         if signals_df.empty:
@@ -183,11 +184,13 @@ class SignalRepository:
         strengths_col = signals_df["signal_strength"].tolist()
 
         now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        meta_str = (
-            json.dumps(to_jsonable(metadata), sort_keys=True)
-            if metadata is not None
-            else None
-        )
+        if metadata is not None or run_id is not None:
+            metadata_payload = dict(metadata) if metadata else {}
+            if run_id is not None:
+                metadata_payload["run_id"] = str(run_id)
+            meta_str = json.dumps(to_jsonable(metadata_payload), sort_keys=True)
+        else:
+            meta_str = None
         conf_val = float(confidence) if confidence is not None else None
 
         records = [

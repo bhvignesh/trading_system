@@ -22,7 +22,7 @@ import argparse
 import json
 import logging
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -36,6 +36,7 @@ from src.collectors.universe_collector import UniverseCollector
 from src.config.logging_config import configure_logging
 from src.data import (
     FundamentalsRepository,
+    PipelineRunTracker,
     PriceRepository,
     QueryExecutor,
     SignalRepository,
@@ -48,7 +49,11 @@ from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
 from src.factors import CrossSectionalFactorEngine, RegimeConfig, compute_market_regime
 from src.optimizer.strategy_factory import instantiate_strategy
-from src.pipelines.optimize import FAST_STRATEGY_REGISTRY, resolve_scope_tickers
+from src.pipelines.optimize import (
+    FAST_STRATEGY_REGISTRY,
+    _get_current_code_sha,
+    resolve_scope_tickers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -397,7 +402,7 @@ def save_holdings_state(db_engine: Any, orders_df: pd.DataFrame) -> None:
             updated_at DATETIME NOT NULL
         )
     """)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with db_engine.begin() as conn:
         conn.execute(create_sql)
         conn.execute(text("DELETE FROM portfolio_holdings"))
@@ -490,259 +495,278 @@ def generate_daily_signals(
     owns_engine = engine is None
     db_engine = engine if engine is not None else create_db_engine(db_config)
     try:
-        shared_cache = cache if cache is not None else TTLCache(ttl_seconds=3600)
-        executor = QueryExecutor(db_engine)
-        price_repo = PriceRepository(executor, cache=shared_cache)
-        fundamentals_repo = FundamentalsRepository(executor, cache=shared_cache)
-        signal_repo = SignalRepository(executor)
-        params_repo = StrategyParamsRepository(db_engine)
+        with PipelineRunTracker(
+            db_engine,
+            "daily_signals",
+            code_sha=_get_current_code_sha(),
+        ) as run_tracker:
+            shared_cache = cache if cache is not None else TTLCache(ttl_seconds=3600)
+            executor = QueryExecutor(db_engine)
+            price_repo = PriceRepository(executor, cache=shared_cache)
+            fundamentals_repo = FundamentalsRepository(executor, cache=shared_cache)
+            signal_repo = SignalRepository(executor)
+            params_repo = StrategyParamsRepository(db_engine)
 
-        liquid_tickers = filter_liquid_tickers(
-            price_repo, tickers, min_median_turnover=min_median_turnover
-        )
-        if not liquid_tickers:
-            return pd.DataFrame(), {}, {}, {}
+            liquid_tickers = filter_liquid_tickers(
+                price_repo, tickers, min_median_turnover=min_median_turnover
+            )
+            if not liquid_tickers:
+                run_tracker.summary["reason"] = "no_liquid_tickers"
+                return pd.DataFrame(), {}, {}, {}
 
-        now = datetime.now()
-        from_date = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
-        to_date = now.strftime("%Y-%m-%d")
-        factor_lookback = max(lookback_days, 420)
-        factor_from = (now - timedelta(days=factor_lookback)).strftime("%Y-%m-%d")
+            now = datetime.now(timezone.utc)
+            from_date = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+            to_date = now.strftime("%Y-%m-%d")
+            factor_lookback = max(lookback_days, 420)
+            factor_from = (now - timedelta(days=factor_lookback)).strftime("%Y-%m-%d")
 
-        tiers_map, sectors_map = _load_ticker_metadata(
-            db_engine, liquid_tickers, strict_metadata=strict_metadata
-        )
+            tiers_map, sectors_map = _load_ticker_metadata(
+                db_engine, liquid_tickers, strict_metadata=strict_metadata
+            )
 
-        # Determine the freshest market date available across liquid tickers for staleness gating
-        latest_market_date: Optional[pd.Timestamp] = None
-        try:
-            with db_engine.connect() as conn:
-                max_dt_raw = conn.execute(
-                    text("SELECT MAX(date) FROM daily_prices WHERE data_source = 'yfinance'")
-                ).scalar()
-                if max_dt_raw is not None:
-                    latest_market_date = pd.to_datetime(max_dt_raw)
-        except Exception:
-            latest_market_date = None
+            # Determine the freshest market date available across liquid tickers for staleness gating
+            latest_market_date: Optional[pd.Timestamp] = None
+            try:
+                with db_engine.connect() as conn:
+                    max_dt_raw = conn.execute(
+                        text("SELECT MAX(date) FROM daily_prices WHERE data_source = 'yfinance'")
+                    ).scalar()
+                    if max_dt_raw is not None:
+                        latest_market_date = pd.to_datetime(max_dt_raw)
+            except Exception:
+                latest_market_date = None
+            if latest_market_date is not None:
+                run_tracker.set_data_as_of(str(latest_market_date.date()))
 
-        if (
-            latest_market_date is not None
-            and max_signal_age_days is not None
-            and max_signal_age_days >= 0
-        ):
-            db_age_days = int((pd.Timestamp(now.date()) - latest_market_date.normalize()).days)
-            if db_age_days > int(max_signal_age_days):
-                logger.warning(
-                    f"Price database appears stale: MAX(daily_prices.date) is "
-                    f"{latest_market_date.date()} ({db_age_days} days behind today "
-                    f"{now.date()}, threshold={max_signal_age_days}d). "
-                    f"Run with --update-prices before acting on live orders."
+            if (
+                latest_market_date is not None
+                and max_signal_age_days is not None
+                and max_signal_age_days >= 0
+            ):
+                db_age_days = int((pd.Timestamp(now.date()) - latest_market_date.normalize()).days)
+                if db_age_days > int(max_signal_age_days):
+                    logger.warning(
+                        f"Price database appears stale: MAX(daily_prices.date) is "
+                        f"{latest_market_date.date()} ({db_age_days} days behind today "
+                        f"{now.date()}, threshold={max_signal_age_days}d). "
+                        f"Run with --update-prices before acting on live orders."
+                    )
+
+            # Prefetch ONE maximal price panel and expose it through a read-only
+            # slicing view so all strategies/factors avoid redundant SQLite scans (#84).
+            max_warmup_days = max(730, int(lookback_days))
+            panel_start = (
+                min(pd.Timestamp(from_date), pd.Timestamp(factor_from))
+                - pd.Timedelta(days=max_warmup_days)
+            ).strftime("%Y-%m-%d")
+            panel_prices = price_repo.get_historical_prices(
+                liquid_tickers, from_date=panel_start, to_date=to_date
+            )
+            if not panel_prices.empty:
+                strategy_price_repo: Any = _PrefetchedPricePanel(
+                    panel_prices,
+                    price_repo,
+                    start_date=panel_start,
+                    end_date=to_date,
+                    prefetched_tickers=liquid_tickers,
                 )
-
-        # Prefetch ONE maximal price panel and expose it through a read-only
-        # slicing view so all strategies/factors avoid redundant SQLite scans (#84).
-        max_warmup_days = max(730, int(lookback_days))
-        panel_start = (
-            min(pd.Timestamp(from_date), pd.Timestamp(factor_from))
-            - pd.Timedelta(days=max_warmup_days)
-        ).strftime("%Y-%m-%d")
-        panel_prices = price_repo.get_historical_prices(
-            liquid_tickers, from_date=panel_start, to_date=to_date
-        )
-        if not panel_prices.empty:
-            strategy_price_repo: Any = _PrefetchedPricePanel(
-                panel_prices,
-                price_repo,
-                start_date=panel_start,
-                end_date=to_date,
-                prefetched_tickers=liquid_tickers,
-            )
-        else:
-            strategy_price_repo = price_repo
-
-        # Pull validated quality weights per strategy from strategy_params (fallback 0.0; #57)
-        # Prefer benchmark-excess composite; only legacy DBs with no populated excess column
-        # fall back to raw val_score. Once the column is populated, missing/non-positive rows
-        # contribute weight 0.0 (fail closed).
-        active_params_df = params_repo.list_active_params()
-        params_lookup = StrategyParamsRepository.build_lookup_index(active_params_df)
-        legacy_val_only = (
-            active_params_df.empty
-            or "val_excess_composite" not in active_params_df.columns
-            or bool(active_params_df["val_excess_composite"].isna().all())
-        )
-        if legacy_val_only and not active_params_df.empty:
-            logger.warning(
-                "strategy_params has no populated val_excess_composite values; "
-                "falling back to legacy val_score weights (#57)."
-            )
-        strategy_weights: Dict[str, float] = {}
-        for s_name in strategy_names:
-            sub = (
-                active_params_df[active_params_df["strategy_name"] == s_name]
-                if not active_params_df.empty
-                else pd.DataFrame()
-            )
-            if not sub.empty:
-                if legacy_val_only:
-                    vals = pd.to_numeric(
-                        sub["val_score"] if "val_score" in sub.columns else pd.Series(dtype=float),
-                        errors="coerce",
-                    ).dropna()
-                    strategy_weights[s_name] = (
-                        max(0.0, float(vals.mean())) if not vals.empty else 0.0
-                    )
-                else:
-                    vals = pd.to_numeric(
-                        sub["val_excess_composite"], errors="coerce"
-                    ).fillna(0.0).clip(lower=0.0)
-                    strategy_weights[s_name] = (
-                        float(vals.mean()) if len(vals) else 0.0
-                    )
             else:
-                strategy_weights[s_name] = 0.0
+                strategy_price_repo = price_repo
 
-        all_frames: List[pd.DataFrame] = []
-        closes_map: Dict[str, float] = {}
-
-        for s_name in strategy_names:
-            if s_name not in FAST_STRATEGY_REGISTRY:
-                logger.warning(f"Unknown strategy '{s_name}'; skipping")
-                continue
-
-            cls, _ = FAST_STRATEGY_REGISTRY[s_name].load()
-
-            # Group tickers that resolve to identical parameter dicts -> 1 batch call per group
-            # Uses O(1) in-memory lookup index instead of N+1 SQLite queries (#84).
-            param_groups: Dict[str, Tuple[Dict[str, Any], List[str]]] = {}
-            ticker_val_weights: Dict[str, float] = {}
-            for tk in liquid_tickers:
-                rec = StrategyParamsRepository.resolve_from_index(
-                    params_lookup,
-                    s_name,
-                    ticker=tk,
-                    market_cap_tier=tiers_map.get(tk),
-                    sector=sectors_map.get(tk),
-                )
-                resolved = rec["params"] if rec else {}
-                if rec is not None:
-                    if legacy_val_only:
-                        raw_val = rec.get("val_score")
-                        if raw_val is None:
-                            raw_val = strategy_weights.get(s_name, 0.0)
-                    else:
-                        raw_val = rec.get("val_excess_composite")
-                        if raw_val is None:
-                            raw_val = 0.0
-                else:
-                    raw_val = (
-                        strategy_weights.get(s_name, 0.0)
-                        if legacy_val_only
-                        else 0.0
-                    )
-                try:
-                    ticker_val_weights[tk] = (
-                        max(0.0, float(raw_val)) if pd.notna(raw_val) else 0.0
-                    )
-                except (TypeError, ValueError):
-                    ticker_val_weights[tk] = 0.0
-                key = json.dumps(resolved, sort_keys=True, default=str)
-                if key not in param_groups:
-                    param_groups[key] = (resolved, [])
-                param_groups[key][1].append(tk)
-
-            strat_frames: List[pd.DataFrame] = []
-            for param_dict, group_tickers in param_groups.values():
-                try:
-                    strat = instantiate_strategy(
-                        cls,
-                        param_dict,
-                        db_config=db_config,
-                        price_repo=strategy_price_repo,
-                        fundamentals_repo=fundamentals_repo,
-                        signal_repo=signal_repo,
-                    )
-                    raw = strat.generate_signals(
-                        ticker=group_tickers,
-                        start_date=from_date,
-                        end_date=to_date,
-                        latest_only=False,
-                    )
-                    latest = _extract_latest_rows(
-                        raw,
-                        s_name,
-                        max_signal_age_days=max_signal_age_days,
-                        reference_date=latest_market_date,
-                    )
-                    if not latest.empty:
-                        latest["strategy_weight"] = (
-                            latest["ticker"].map(ticker_val_weights).fillna(0.0)
-                        )
-                        strat_frames.append(latest)
-                        if "close" in latest.columns:
-                            for _, r in latest.iterrows():
-                                if pd.notna(r["close"]):
-                                    closes_map[str(r["ticker"])] = float(r["close"])
-                except Exception as e:
-                    logger.error(
-                        f"Strategy {s_name} failed for batch of {len(group_tickers)} tickers: {e}"
-                    )
-
-            if strat_frames:
-                strat_df = pd.concat(strat_frames, ignore_index=True)
-                all_frames.append(strat_df)
-                if persist_signals:
-                    conf = max(0.0, float(strategy_weights.get(s_name, 0.0)))
-                    signal_repo.save_signals(
-                        strat_df[["ticker", "date", "signal", "signal_strength"]],
-                        strategy_name=s_name,
-                        confidence=conf,
-                    )
-
-        # Optional cross-sectional alpha factors (zero lookahead, cap-tier neutral)
-        if include_factors:
-            selected_factors = list(factor_names) if factor_names else list(PRODUCTION_FACTORS)
-            f_prices = strategy_price_repo.get_historical_prices(
-                liquid_tickers, from_date=factor_from, to_date=to_date
+            # Pull validated quality weights per strategy from strategy_params (fallback 0.0; #57)
+            # Prefer benchmark-excess composite; only legacy DBs with no populated excess column
+            # fall back to raw val_score. Once the column is populated, missing/non-positive rows
+            # contribute weight 0.0 (fail closed).
+            active_params_df = params_repo.list_active_params()
+            params_lookup = StrategyParamsRepository.build_lookup_index(active_params_df)
+            legacy_val_only = (
+                active_params_df.empty
+                or "val_excess_composite" not in active_params_df.columns
+                or bool(active_params_df["val_excess_composite"].isna().all())
             )
-            if not f_prices.empty:
-                f_engine = CrossSectionalFactorEngine(filing_lag_days=60)
-                price_factors = [f for f in selected_factors if f != "fundamental_quality_value"]
-                panels = f_engine.compute_price_factors(
-                    f_prices, tiers=tiers_map, sectors=sectors_map, factors=price_factors
+            if legacy_val_only and not active_params_df.empty:
+                logger.warning(
+                    "strategy_params has no populated val_excess_composite values; "
+                    "falling back to legacy val_score weights (#57)."
                 )
-                pivoted = f_engine._pivot_ohlcv(f_prices)
-                close_wide = pivoted.get("close", pd.DataFrame())
-                if "fundamental_quality_value" in selected_factors and not close_wide.empty:
-                    qv = f_engine.compute_fundamental_quality_value(
-                        db_engine, close_wide, tiers=tiers_map, sectors=sectors_map
+            strategy_weights: Dict[str, float] = {}
+            for s_name in strategy_names:
+                sub = (
+                    active_params_df[active_params_df["strategy_name"] == s_name]
+                    if not active_params_df.empty
+                    else pd.DataFrame()
+                )
+                if not sub.empty:
+                    if legacy_val_only:
+                        vals = pd.to_numeric(
+                            sub["val_score"] if "val_score" in sub.columns else pd.Series(dtype=float),
+                            errors="coerce",
+                        ).dropna()
+                        strategy_weights[s_name] = (
+                            max(0.0, float(vals.mean())) if not vals.empty else 0.0
+                        )
+                    else:
+                        vals = pd.to_numeric(
+                            sub["val_excess_composite"], errors="coerce"
+                        ).fillna(0.0).clip(lower=0.0)
+                        strategy_weights[s_name] = (
+                            float(vals.mean()) if len(vals) else 0.0
+                        )
+                else:
+                    strategy_weights[s_name] = 0.0
+
+            all_frames: List[pd.DataFrame] = []
+            closes_map: Dict[str, float] = {}
+
+            for s_name in strategy_names:
+                if s_name not in FAST_STRATEGY_REGISTRY:
+                    logger.warning(f"Unknown strategy '{s_name}'; skipping")
+                    continue
+
+                cls, _ = FAST_STRATEGY_REGISTRY[s_name].load()
+
+                # Group tickers that resolve to identical parameter dicts -> 1 batch call per group
+                # Uses O(1) in-memory lookup index instead of N+1 SQLite queries (#84).
+                param_groups: Dict[str, Tuple[Dict[str, Any], List[str]]] = {}
+                ticker_val_weights: Dict[str, float] = {}
+                for tk in liquid_tickers:
+                    rec = StrategyParamsRepository.resolve_from_index(
+                        params_lookup,
+                        s_name,
+                        ticker=tk,
+                        market_cap_tier=tiers_map.get(tk),
+                        sector=sectors_map.get(tk),
                     )
-                    if not qv.empty and qv.notna().any().any():
-                        panels["fundamental_quality_value"] = qv
+                    resolved = rec["params"] if rec else {}
+                    if rec is not None:
+                        if legacy_val_only:
+                            raw_val = rec.get("val_score")
+                            if raw_val is None:
+                                raw_val = strategy_weights.get(s_name, 0.0)
+                        else:
+                            raw_val = rec.get("val_excess_composite")
+                            if raw_val is None:
+                                raw_val = 0.0
+                    else:
+                        raw_val = (
+                            strategy_weights.get(s_name, 0.0)
+                            if legacy_val_only
+                            else 0.0
+                        )
+                    try:
+                        ticker_val_weights[tk] = (
+                            max(0.0, float(raw_val)) if pd.notna(raw_val) else 0.0
+                        )
+                    except (TypeError, ValueError):
+                        ticker_val_weights[tk] = 0.0
+                    key = json.dumps(resolved, sort_keys=True, default=str)
+                    if key not in param_groups:
+                        param_groups[key] = (resolved, [])
+                    param_groups[key][1].append(tk)
 
-                # Capture latest closes from wide panel
-                if not close_wide.empty:
-                    last_closes = close_wide.ffill().iloc[-1].dropna()
-                    for tk, px in last_closes.items():
-                        closes_map.setdefault(str(tk), float(px))
-
-                f_weights_map = {f: float(factor_weight) for f in panels}
-                factor_df = f_engine.latest_signals_frame(
-                    panels, factor_weights=f_weights_map, top_pct=0.10
-                )
-                if not factor_df.empty:
-                    all_frames.append(factor_df)
-                    for f_key, f_grp in factor_df.groupby("strategy_name"):
-                        strategy_weights[str(f_key)] = float(factor_weight)
-                        if persist_signals:
-                            signal_repo.save_signals(
-                                f_grp[["ticker", "date", "signal", "signal_strength"]],
-                                strategy_name=str(f_key),
-                                confidence=float(factor_weight),
+                strat_frames: List[pd.DataFrame] = []
+                for param_dict, group_tickers in param_groups.values():
+                    try:
+                        strat = instantiate_strategy(
+                            cls,
+                            param_dict,
+                            db_config=db_config,
+                            price_repo=strategy_price_repo,
+                            fundamentals_repo=fundamentals_repo,
+                            signal_repo=signal_repo,
+                        )
+                        raw = strat.generate_signals(
+                            ticker=group_tickers,
+                            start_date=from_date,
+                            end_date=to_date,
+                            latest_only=False,
+                        )
+                        latest = _extract_latest_rows(
+                            raw,
+                            s_name,
+                            max_signal_age_days=max_signal_age_days,
+                            reference_date=latest_market_date,
+                        )
+                        if not latest.empty:
+                            latest["strategy_weight"] = (
+                                latest["ticker"].map(ticker_val_weights).fillna(0.0)
                             )
+                            strat_frames.append(latest)
+                            if "close" in latest.columns:
+                                for _, r in latest.iterrows():
+                                    if pd.notna(r["close"]):
+                                        closes_map[str(r["ticker"])] = float(r["close"])
+                    except Exception as e:
+                        logger.error(
+                            f"Strategy {s_name} failed for batch of {len(group_tickers)} tickers: {e}"
+                        )
 
-        combined = pd.concat(all_frames, ignore_index=True) if all_frames else pd.DataFrame()
-        return combined, strategy_weights, sectors_map, closes_map
+                if strat_frames:
+                    strat_df = pd.concat(strat_frames, ignore_index=True)
+                    all_frames.append(strat_df)
+                    if persist_signals:
+                        conf = max(0.0, float(strategy_weights.get(s_name, 0.0)))
+                        signal_repo.save_signals(
+                            strat_df[["ticker", "date", "signal", "signal_strength"]],
+                            strategy_name=s_name,
+                            confidence=conf,
+                            run_id=run_tracker.run_id,
+                        )
+
+            # Optional cross-sectional alpha factors (zero lookahead, cap-tier neutral)
+            if include_factors:
+                selected_factors = list(factor_names) if factor_names else list(PRODUCTION_FACTORS)
+                f_prices = strategy_price_repo.get_historical_prices(
+                    liquid_tickers, from_date=factor_from, to_date=to_date
+                )
+                if not f_prices.empty:
+                    f_engine = CrossSectionalFactorEngine(filing_lag_days=60)
+                    price_factors = [f for f in selected_factors if f != "fundamental_quality_value"]
+                    panels = f_engine.compute_price_factors(
+                        f_prices, tiers=tiers_map, sectors=sectors_map, factors=price_factors
+                    )
+                    pivoted = f_engine._pivot_ohlcv(f_prices)
+                    close_wide = pivoted.get("close", pd.DataFrame())
+                    if "fundamental_quality_value" in selected_factors and not close_wide.empty:
+                        qv = f_engine.compute_fundamental_quality_value(
+                            db_engine, close_wide, tiers=tiers_map, sectors=sectors_map
+                        )
+                        if not qv.empty and qv.notna().any().any():
+                            panels["fundamental_quality_value"] = qv
+
+                    # Capture latest closes from wide panel
+                    if not close_wide.empty:
+                        last_closes = close_wide.ffill().iloc[-1].dropna()
+                        for tk, px in last_closes.items():
+                            closes_map.setdefault(str(tk), float(px))
+
+                    f_weights_map = {f: float(factor_weight) for f in panels}
+                    factor_df = f_engine.latest_signals_frame(
+                        panels, factor_weights=f_weights_map, top_pct=0.10
+                    )
+                    if not factor_df.empty:
+                        all_frames.append(factor_df)
+                        for f_key, f_grp in factor_df.groupby("strategy_name"):
+                            strategy_weights[str(f_key)] = float(factor_weight)
+                            if persist_signals:
+                                signal_repo.save_signals(
+                                    f_grp[["ticker", "date", "signal", "signal_strength"]],
+                                    strategy_name=str(f_key),
+                                    confidence=float(factor_weight),
+                                    run_id=run_tracker.run_id,
+                                )
+
+            combined = pd.concat(all_frames, ignore_index=True) if all_frames else pd.DataFrame()
+            run_tracker.summary.update(
+                {
+                    "signals": int(len(combined)),
+                    "strategies": list(strategy_names),
+                    "include_factors": bool(include_factors),
+                    "persist_signals": bool(persist_signals),
+                    "sectors_mapped": int(len(sectors_map)),
+                }
+            )
+            return combined, strategy_weights, sectors_map, closes_map
     finally:
         if owns_engine:
             db_engine.dispose()

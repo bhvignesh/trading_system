@@ -17,6 +17,7 @@ Key rigor safeguards:
 import argparse
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -33,7 +34,13 @@ from src.config.settings import (
     VAL_END,
     VAL_START,
 )
-from src.data import PriceRepository, QueryExecutor, StrategyParamsRepository, TTLCache
+from src.data import (
+    PipelineRunTracker,
+    PriceRepository,
+    QueryExecutor,
+    StrategyParamsRepository,
+    TTLCache,
+)
 from src.data.returns import compute_buy_and_hold_returns, compute_safe_returns
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
@@ -57,7 +64,12 @@ from src.optimizer.hypothesis_testing import (
 )
 from src.optimizer.strategy_factory import instantiate_strategy
 from src.pipelines.daily_signals import _load_ticker_metadata
-from src.pipelines.optimize import FAST_STRATEGY_REGISTRY, resolve_scope_tickers
+from src.pipelines.optimize import (
+    FAST_STRATEGY_REGISTRY,
+    _get_current_code_sha,
+    get_data_snapshot,
+    resolve_scope_tickers,
+)
 from src.pipelines.validate_significance import _extract_signals_dict
 
 logger = logging.getLogger(__name__)
@@ -581,85 +593,130 @@ def main(argv: Optional[List[str]] = None) -> None:
     eval_end = OOS_END if args.evaluate_oos else args.end_date
     warmup_start = VAL_START if args.evaluate_oos else "2014-10-01"
 
-    logger.info(f"=== CROSS-SECTIONAL FACTOR & REGIME VALIDATION ({eval_start} .. {eval_end}) ===")
-    summary_df, factor_rets, _, regime_df, _ = evaluate_cross_sectional_factors(
-        db_config,
-        start_date=eval_start,
-        end_date=eval_end,
-        warmup_start=warmup_start,
-        top_pct=args.top_pct,
-        rebalance_freq=args.rebalance_freq,
-        cost_bps_one_way=args.cost_bps,
-    )
-
-    if not summary_df.empty:
-        out_name = (
-            "oos_factor_validation.csv" if args.evaluate_oos else "factor_validation_2016_2025.csv"
-        )
-        out_path = DEFAULT_ARTIFACTS_DIR / out_name
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        summary_df.to_csv(out_path, index=False)
-        cols = [
-            "factor",
-            "start",
-            "n_days",
-            "ann_return",
-            "bnh_ann",
-            "sharpe",
-            "sortino",
-            "calmar",
-            "max_dd",
-            "alpha_ann",
-            "beta",
-            "t_alpha_hac",
-            "p_alpha_hac",
-            "q_alpha_fdr",
-            "p_timing",
-        ]
-        logger.info("\n" + summary_df[cols].to_string(index=False))
-
-        ind_rets = pd.DataFrame(
-            {k: v for k, v in factor_rets.items() if not k.startswith("ENSEMBLE_")}
-        ).dropna()
-        neff_factors = effective_number_of_bets(ind_rets)
-        logger.info(
-            f"Cross-Sectional Factors N_eff: {neff_factors['n_eff']:.2f} / "
-            f"{neff_factors['n_strategies']:.0f} "
-            f"(avg pairwise corr = {neff_factors['avg_pairwise_corr']:.3f})"
-        )
-        logger.info("Regime distribution:\n" + regime_df["regime"].value_counts().to_string())
-
-    if not args.skip_tech_neff and not args.evaluate_oos:
-        logger.info(
-            f"=== TECHNICAL 27-STRATEGY N_eff & ENSEMBLE AUDIT ({VAL_START} .. {VAL_END}) ==="
-        )
-        neff_tech, tech_ens, _ = audit_technical_ensemble_and_neff(db_config)
-        logger.info(
-            f"Technical Train-Positive Strategies N_eff: {neff_tech['n_eff']:.2f} / "
-            f"{neff_tech['n_strategies']:.0f} "
-            f"(avg pairwise corr = {neff_tech['avg_pairwise_corr']:.3f})"
-        )
-        if tech_ens:
-            ens_df = pd.DataFrame.from_dict(tech_ens, orient="index")
+    run_engine = create_db_engine(db_config)
+    try:
+        data_snapshot = get_data_snapshot(run_engine)
+        with PipelineRunTracker(
+            run_engine,
+            "validate_ensemble",
+            code_sha=_get_current_code_sha(),
+            data_as_of=data_snapshot.get("data_as_of"),
+        ) as run:
             logger.info(
-                "\n"
-                + ens_df[
-                    [
-                        "ann_return",
-                        "bnh_ann_return",
-                        "sharpe",
-                        "sortino",
-                        "calmar",
-                        "max_drawdown",
-                        "alpha_ann",
-                        "beta",
-                        "t_alpha_hac",
-                        "p_alpha_hac",
-                        "dsr",
-                    ]
-                ].to_string()
+                f"=== CROSS-SECTIONAL FACTOR & REGIME VALIDATION ({eval_start} .. {eval_end}) ==="
             )
+            summary_df, factor_rets, _, regime_df, _ = evaluate_cross_sectional_factors(
+                db_config,
+                start_date=eval_start,
+                end_date=eval_end,
+                warmup_start=warmup_start,
+                top_pct=args.top_pct,
+                rebalance_freq=args.rebalance_freq,
+                cost_bps_one_way=args.cost_bps,
+            )
+
+            artifact_paths: List[str] = []
+            if not summary_df.empty:
+                out_name = (
+                    "oos_factor_validation.csv"
+                    if args.evaluate_oos
+                    else "factor_validation_2016_2025.csv"
+                )
+                out_path = DEFAULT_ARTIFACTS_DIR / out_name
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                summary_df.to_csv(out_path, index=False)
+                # Keep stable latest output and a run-scoped copy (#90).
+                run_out_path = (
+                    DEFAULT_ARTIFACTS_DIR / "runs" / run.run_id / out_name
+                )
+                run_out_path.parent.mkdir(parents=True, exist_ok=True)
+                summary_df.to_csv(run_out_path, index=False)
+                artifact_paths.extend([str(out_path), str(run_out_path)])
+                cols = [
+                    "factor",
+                    "start",
+                    "n_days",
+                    "ann_return",
+                    "bnh_ann",
+                    "sharpe",
+                    "sortino",
+                    "calmar",
+                    "max_dd",
+                    "alpha_ann",
+                    "beta",
+                    "t_alpha_hac",
+                    "p_alpha_hac",
+                    "q_alpha_fdr",
+                    "p_timing",
+                ]
+                logger.info("\n" + summary_df[cols].to_string(index=False))
+
+                ind_rets = pd.DataFrame(
+                    {
+                        k: v
+                        for k, v in factor_rets.items()
+                        if not k.startswith("ENSEMBLE_")
+                    }
+                ).dropna()
+                neff_factors = effective_number_of_bets(ind_rets)
+                logger.info(
+                    f"Cross-Sectional Factors N_eff: {neff_factors['n_eff']:.2f} / "
+                    f"{neff_factors['n_strategies']:.0f} "
+                    f"(avg pairwise corr = {neff_factors['avg_pairwise_corr']:.3f})"
+                )
+                logger.info(
+                    "Regime distribution:\n"
+                    + regime_df["regime"].value_counts().to_string()
+                )
+
+            if not args.skip_tech_neff and not args.evaluate_oos:
+                logger.info(
+                    f"=== TECHNICAL 27-STRATEGY N_eff & ENSEMBLE AUDIT ({VAL_START} .. {VAL_END}) ==="
+                )
+                neff_tech, tech_ens, _ = audit_technical_ensemble_and_neff(db_config)
+                logger.info(
+                    f"Technical Train-Positive Strategies N_eff: {neff_tech['n_eff']:.2f} / "
+                    f"{neff_tech['n_strategies']:.0f} "
+                    f"(avg pairwise corr = {neff_tech['avg_pairwise_corr']:.3f})"
+                )
+                if tech_ens:
+                    ens_df = pd.DataFrame.from_dict(tech_ens, orient="index")
+                    logger.info(
+                        "\n"
+                        + ens_df[
+                            [
+                                "ann_return",
+                                "bnh_ann_return",
+                                "sharpe",
+                                "sortino",
+                                "calmar",
+                                "max_drawdown",
+                                "alpha_ann",
+                                "beta",
+                                "t_alpha_hac",
+                                "p_alpha_hac",
+                                "dsr",
+                            ]
+                        ].to_string()
+                    )
+
+            run.summary.update(
+                {
+                    "start_date": eval_start,
+                    "end_date": eval_end,
+                    "evaluate_oos": bool(args.evaluate_oos),
+                    "factor_rows": int(len(summary_df)),
+                    "skip_tech_neff": bool(args.skip_tech_neff),
+                    "artifacts": artifact_paths,
+                }
+            )
+    finally:
+        run_engine.dispose()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        logger.exception("Ensemble validation pipeline failed")
+        sys.exit(1)

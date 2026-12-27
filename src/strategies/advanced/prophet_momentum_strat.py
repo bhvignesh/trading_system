@@ -3,13 +3,14 @@
 import os
 from pathlib import Path
 import re
-import joblib
+import hashlib
 import logging
 import numpy as np
 import pandas as pd
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from prophet import Prophet
+from prophet.serialize import model_from_json, model_to_json
 from hyperopt import hp, fmin, tpe, Trials, STATUS_OK, space_eval
 from scipy import stats
 from hmmlearn.hmm import GaussianHMM
@@ -54,7 +55,7 @@ def _calculate_rsi(series: pd.Series, period: int) -> pd.Series:
 
 def _get_ticker_model_path(ticker: str) -> str:
     """Returns the sanitized file path for a ticker's Prophet model."""
-    return _safe_cache_path(MODEL_CACHE_DIR, ticker, "_prophet_model.pkl")
+    return _safe_cache_path(MODEL_CACHE_DIR, ticker, "_prophet_model.json")
 
 def _get_ticker_prophet_params_path(ticker: str) -> str:
     """Returns the sanitized file path for a ticker's tuned Prophet hyperparameters."""
@@ -251,6 +252,18 @@ class ProphetMomentumStrategy(BaseStrategy):
             self.logger.info(f"Saved Prophet params for {ticker} to {params_path}")
         except Exception as e:
             self.logger.error(f"Failed to save Prophet params for {ticker} to {params_path}: {e}")
+
+    @staticmethod
+    def _compute_prophet_model_hash(
+        prophet_params: Dict[str, Any], regressors: List[str]
+    ) -> str:
+        """Hash effective Prophet params + regressors for model cache validation (#89)."""
+        payload = {
+            "prophet_params": prophet_params,
+            "regressors": sorted(regressors),
+        }
+        encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
     def _load_strategy_params(self) -> Dict[str, Any]:
         """Loads tuned strategy parameters."""
@@ -485,20 +498,42 @@ class ProphetMomentumStrategy(BaseStrategy):
         return best_params
 
     def _train_prophet_model(self, ticker: str, df_train: pd.DataFrame) -> Optional[Prophet]:
-        """Trains or loads the final Prophet model for a ticker."""
+        """Trains or loads the final Prophet model for a ticker using JSON serialization (#89)."""
         model_path = _get_ticker_model_path(ticker)
         prophet_params = self._load_prophet_params(ticker) # Load best/default params
+        regressors = []
+        if self.params['use_regressors']:
+            regressors = [col for col in ['open', 'high', 'low', 'volume', 'rsi'] if col in df_train.columns]
 
+        save_model = False
         # In 'train' mode, always retrain and save
         if self.mode == 'train':
             self.logger.info(f"Training final Prophet model for {ticker}...")
+            save_model = True
         # In 'forecast' mode, try to load first
         elif self.mode == 'forecast':
+            save_model = True
             if os.path.exists(model_path):
                 try:
-                    model = joblib.load(model_path)
+                    with open(model_path, 'r') as f:
+                        envelope = json.load(f)
+                    if not isinstance(envelope, dict) or envelope.get("format") != "prophet_json_v1":
+                        raise ValueError("Unsupported or missing Prophet model envelope format")
+                    trained_at_raw = envelope.get("trained_at")
+                    if not isinstance(trained_at_raw, str) or not trained_at_raw:
+                        raise ValueError("Missing or invalid trained_at")
+                    if pd.isna(pd.Timestamp(trained_at_raw)):
+                        raise ValueError("Missing or invalid trained_at")
+                    expected_hash = self._compute_prophet_model_hash(
+                        prophet_params, regressors
+                    )
+                    if envelope.get("params_hash") != expected_hash:
+                        raise ValueError("Prophet model params_hash mismatch")
+                    model_json = envelope.get("model_json")
+                    if not isinstance(model_json, str) or not model_json:
+                        raise ValueError("Missing model_json payload")
+                    model = model_from_json(model_json)
                     self.logger.info(f"Loaded Prophet model for {ticker} from {model_path}")
-                    # Optional: Check if model params match current best params?
                     return model
                 except Exception as e:
                     self.logger.warning(f"Failed to load Prophet model for {ticker} from {model_path}: {e}. Retraining...")
@@ -517,19 +552,25 @@ class ProphetMomentumStrategy(BaseStrategy):
         )
         model.add_seasonality(name='yearly', period=365.25, fourier_order=prophet_params['fourier_order'])
 
-        regressors = []
-        if self.params['use_regressors']:
-            regressors = [col for col in ['open', 'high', 'low', 'volume', 'rsi'] if col in df_train.columns]
-            for reg in regressors:
-                model.add_regressor(reg)
+        for reg in regressors:
+            model.add_regressor(reg)
 
         try:
             model.fit(df_train[['ds', 'y'] + regressors])
             # Save model only in 'train' mode or if needed for 'forecast'
-            if self.mode == 'train' or (self.mode == 'forecast' and not os.path.exists(model_path)):
-                 os.makedirs(os.path.dirname(model_path), exist_ok=True)
-                 joblib.dump(model, model_path)
-                 self.logger.info(f"Saved trained Prophet model for {ticker} to {model_path}")
+            if save_model:
+                os.makedirs(os.path.dirname(model_path), exist_ok=True)
+                envelope = {
+                    "format": "prophet_json_v1",
+                    "trained_at": datetime.now(timezone.utc).isoformat(),
+                    "params_hash": self._compute_prophet_model_hash(
+                        prophet_params, regressors
+                    ),
+                    "model_json": model_to_json(model),
+                }
+                with open(model_path, 'w') as f:
+                    json.dump(envelope, f)
+                self.logger.info(f"Saved trained Prophet model for {ticker} to {model_path}")
             return model
         except Exception as e:
             self.logger.error(f"Failed to train Prophet model for {ticker}: {e}")

@@ -42,7 +42,12 @@ from src.config.settings import (
     VAL_END,
     VAL_START,
 )
-from src.data import PriceRepository, QueryExecutor, StrategyParamsRepository
+from src.data import (
+    PipelineRunTracker,
+    PriceRepository,
+    QueryExecutor,
+    StrategyParamsRepository,
+)
 from src.data.returns import compute_buy_and_hold_returns
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
@@ -550,6 +555,7 @@ def optimize_strategy_for_scope(
     seed: int = 42,
     save_to_db: bool = True,
     require_positive_excess: bool = True,
+    run_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run Train CV -> Validation -> optional locked OOS and persist optimal params."""
     if not tickers:
@@ -692,6 +698,7 @@ def optimize_strategy_for_scope(
         "oos_excess_ann_return": oos_excess.get("excess_annualized_return"),
         "is_active": is_active_row,
         "code_sha": code_sha,
+        "run_id": run_id,
         "data_as_of": data_snapshot.get("data_as_of"),
         "n_trials": n_trials_actual,
         "trial_sr_std": trial_sr_std,
@@ -727,6 +734,7 @@ def optimize_strategy_for_scope(
                 oos_score=oos_score,
                 metrics=summary["metrics"],
                 code_sha=code_sha,
+                run_id=run_id,
                 data_as_of=data_snapshot.get("data_as_of"),
                 seed=seed,
                 max_evals=max_evals,
@@ -804,61 +812,81 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
         ]
     )
 
-    engine = create_db_engine(db_config)
+    run_engine = create_db_engine(db_config)
     try:
-        scope_tickers = {
-            (st, sv): resolve_scope_tickers(engine, st, sv, max_tickers=args.max_tickers)
-            for st, sv in scopes
-        }
-    finally:
-        engine.dispose()
+        data_snapshot = get_data_snapshot(run_engine)
+        with PipelineRunTracker(
+            run_engine,
+            "optimize",
+            code_sha=_get_current_code_sha(),
+            data_as_of=data_snapshot.get("data_as_of"),
+        ) as run:
+            scope_tickers = {
+                (st, sv): resolve_scope_tickers(
+                    run_engine, st, sv, max_tickers=args.max_tickers
+                )
+                for st, sv in scopes
+            }
 
-    rows = []
-    for strat_name in strategy_names:
-        spec = FAST_STRATEGY_REGISTRY[strat_name]
-        cls, space = spec.load()
-        for scope_type, scope_value in scopes:
-            tickers = scope_tickers[(scope_type, scope_value)]
-            if not tickers:
-                logger.warning(f"Skipping {strat_name} for {scope_type}:{scope_value} (0 tickers)")
-                continue
-            res = optimize_strategy_for_scope(
-                strategy_name=strat_name,
-                strategy_class=cls,
-                search_space=space,
-                db_config=db_config,
-                tickers=tickers,
-                scope_type=scope_type,
-                scope_value=scope_value,
-                train_start=args.train_start,
-                train_end=args.train_end,
-                val_start=args.val_start,
-                val_end=args.val_end,
-                oos_start=args.oos_start if args.evaluate_oos else None,
-                oos_end=args.oos_end if args.evaluate_oos else None,
-                optimization_metric=args.metric,
-                cv_folds=args.cv_folds,
-                max_evals=args.max_evals,
-                min_trades=args.min_trades,
-                n_jobs=args.n_jobs,
-            )
-            rows.append(
+            rows = []
+            for strat_name in strategy_names:
+                spec = FAST_STRATEGY_REGISTRY[strat_name]
+                cls, space = spec.load()
+                for scope_type, scope_value in scopes:
+                    tickers = scope_tickers[(scope_type, scope_value)]
+                    if not tickers:
+                        logger.warning(
+                            f"Skipping {strat_name} for {scope_type}:{scope_value} (0 tickers)"
+                        )
+                        continue
+                    res = optimize_strategy_for_scope(
+                        strategy_name=strat_name,
+                        strategy_class=cls,
+                        search_space=space,
+                        db_config=db_config,
+                        tickers=tickers,
+                        scope_type=scope_type,
+                        scope_value=scope_value,
+                        train_start=args.train_start,
+                        train_end=args.train_end,
+                        val_start=args.val_start,
+                        val_end=args.val_end,
+                        oos_start=args.oos_start if args.evaluate_oos else None,
+                        oos_end=args.oos_end if args.evaluate_oos else None,
+                        optimization_metric=args.metric,
+                        cv_folds=args.cv_folds,
+                        max_evals=args.max_evals,
+                        min_trades=args.min_trades,
+                        n_jobs=args.n_jobs,
+                        run_id=run.run_id,
+                    )
+                    rows.append(
+                        {
+                            "strategy": strat_name,
+                            "scope": f"{scope_type}:{scope_value}",
+                            "tickers": len(tickers),
+                            "train_score": res.get("train_score"),
+                            "val_score": res.get("val_score"),
+                            "val_excess_ann": res.get("val_excess_ann_return"),
+                            "oos_score": res.get("oos_score"),
+                            "status": res.get("status"),
+                        }
+                    )
+
+            summary_df = pd.DataFrame(rows)
+            if not summary_df.empty:
+                logger.info("\n" + summary_df.to_string(index=False))
+            run.summary.update(
                 {
-                    "strategy": strat_name,
-                    "scope": f"{scope_type}:{scope_value}",
-                    "tickers": len(tickers),
-                    "train_score": res.get("train_score"),
-                    "val_score": res.get("val_score"),
-                    "val_excess_ann": res.get("val_excess_ann_return"),
-                    "oos_score": res.get("oos_score"),
-                    "status": res.get("status"),
+                    "strategies": list(strategy_names),
+                    "scopes": [f"{st}:{sv}" for st, sv in scopes],
+                    "completed_rows": len(rows),
+                    "results": rows,
                 }
             )
-
-    summary_df = pd.DataFrame(rows)
-    if not summary_df.empty:
-        logger.info("\n" + summary_df.to_string(index=False))
-    return summary_df
+            return summary_df
+    finally:
+        run_engine.dispose()
 
 
 if __name__ == "__main__":

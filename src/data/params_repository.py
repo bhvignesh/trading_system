@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS strategy_params (
     metrics_json TEXT,
     code_sha VARCHAR(40),
     data_as_of DATE,
+    run_id TEXT,
     seed INTEGER,
     max_evals INTEGER,
     n_trials INTEGER,
@@ -53,6 +54,7 @@ _EXTRA_COLUMNS = (
     ("val_excess_composite", "FLOAT"),
     ("code_sha", "VARCHAR(40)"),
     ("data_as_of", "DATE"),
+    ("run_id", "TEXT"),
     ("seed", "INTEGER"),
     ("max_evals", "INTEGER"),
     ("n_trials", "INTEGER"),
@@ -109,6 +111,7 @@ class StrategyParamsRepository:
         metrics: Optional[Dict[str, Any]] = None,
         code_sha: Optional[str] = None,
         data_as_of: Optional[str] = None,
+        run_id: Optional[str] = None,
         seed: Optional[int] = None,
         max_evals: Optional[int] = None,
         n_trials: Optional[int] = None,
@@ -135,13 +138,13 @@ class StrategyParamsRepository:
             (strategy_name, scope_type, scope_value, params_json,
              train_start, train_end, val_start, val_end,
              train_score, val_score, val_excess_composite, oos_score,
-             metrics_json, code_sha, data_as_of, seed, max_evals,
+             metrics_json, code_sha, data_as_of, run_id, seed, max_evals,
              n_trials, trial_sr_std, is_active, created_at)
             VALUES
             (:strategy_name, :scope_type, :scope_value, :params_json,
              :train_start, :train_end, :val_start, :val_end,
              :train_score, :val_score, :val_excess_composite, :oos_score,
-             :metrics_json, :code_sha, :data_as_of, :seed, :max_evals,
+             :metrics_json, :code_sha, :data_as_of, :run_id, :seed, :max_evals,
              :n_trials, :trial_sr_std, :is_active, :created_at)
         """)
 
@@ -165,6 +168,7 @@ class StrategyParamsRepository:
             else None,
             "code_sha": str(code_sha)[:40] if code_sha else None,
             "data_as_of": str(data_as_of) if data_as_of else None,
+            "run_id": str(run_id) if run_id else None,
             "seed": int(seed) if seed is not None else None,
             "max_evals": int(max_evals) if max_evals is not None else None,
             "n_trials": int(n_trials) if n_trials is not None else None,
@@ -214,7 +218,8 @@ class StrategyParamsRepository:
 
         query = text("""
             SELECT scope_type, scope_value, params_json, train_score, val_score,
-                   val_excess_composite, oos_score, code_sha, n_trials, trial_sr_std
+                   val_excess_composite, oos_score, code_sha, n_trials, trial_sr_std,
+                   run_id
             FROM strategy_params
             WHERE strategy_name = :strategy_name
               AND scope_type = :scope_type
@@ -246,6 +251,7 @@ class StrategyParamsRepository:
                         "code_sha": row[7],
                         "n_trials": row[8],
                         "trial_sr_std": row[9],
+                        "run_id": row[10],
                     }
         return None
 
@@ -275,7 +281,7 @@ class StrategyParamsRepository:
                 SELECT strategy_name, scope_type, scope_value, params_json,
                        train_start, train_end, val_start, val_end,
                        train_score, val_score, val_excess_composite, oos_score,
-                       code_sha, data_as_of, seed, max_evals, n_trials, trial_sr_std,
+                       code_sha, data_as_of, run_id, seed, max_evals, n_trials, trial_sr_std,
                        created_at
                 FROM strategy_params
                 WHERE is_active = 1 AND strategy_name = :strategy_name
@@ -287,7 +293,7 @@ class StrategyParamsRepository:
                 SELECT strategy_name, scope_type, scope_value, params_json,
                        train_start, train_end, val_start, val_end,
                        train_score, val_score, val_excess_composite, oos_score,
-                       code_sha, data_as_of, seed, max_evals, n_trials, trial_sr_std,
+                       code_sha, data_as_of, run_id, seed, max_evals, n_trials, trial_sr_std,
                        created_at
                 FROM strategy_params
                 WHERE is_active = 1
@@ -330,6 +336,7 @@ class StrategyParamsRepository:
                 "code_sha": row.get("code_sha"),
                 "n_trials": row.get("n_trials"),
                 "trial_sr_std": row.get("trial_sr_std"),
+                "run_id": row.get("run_id"),
             }
         return index
 

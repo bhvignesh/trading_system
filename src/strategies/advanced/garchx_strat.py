@@ -7,18 +7,20 @@ and strategy parameter optimization phases.
 
 import os
 from pathlib import Path
+import re
 import numpy as np
 import pandas as pd
 import logging
 import pickle
 import hashlib
+import hmac
 import json
 import warnings
 import gc
 from typing import Dict, Optional, Union, List, Tuple, Any
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from functools import lru_cache, wraps
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from arch import arch_model
 from sklearn.decomposition import PCA
@@ -965,10 +967,17 @@ class GarchXStrategyStrategy(BaseStrategy):
 
         return best_result
 
+    @staticmethod
+    def _safe_model_ticker(ticker: str) -> str:
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", str(ticker)).strip("_")
+        return safe or "unknown"
+
     def _save_ticker_model_optimized(self, ticker: str, model_info: Dict[str, Any]) -> bool:
         try:
-            safe_ticker = ticker.replace('.', '_').replace('/', '_')
+            safe_ticker = self._safe_model_ticker(ticker)
             model_file = os.path.join(self.model_cache_folder, f"{safe_ticker}_model.pkl")
+            trained_at = datetime.now(timezone.utc).isoformat()
+            params_hash = self._get_model_params_hash()
 
             model_data = {
                 'model': model_info['model'],
@@ -982,13 +991,29 @@ class GarchXStrategyStrategy(BaseStrategy):
                 'winsorize_params': model_info['winsorize_params'],
                 'n_components': model_info.get('n_components', 0),
                 'explained_variance_ratio': model_info.get('explained_variance_ratio', 0.0),
-                'trained_at': pd.Timestamp.now(),
-                'params_hash': self._get_model_params_hash(),
+                'trained_at': trained_at,
+                'params_hash': params_hash,
                 'is_backup': model_info.get('is_backup', False),
                 'model_type': model_info.get('model_type', 'EGARCH-X')
             }
 
             dump(model_data, model_file, compress=3)
+
+            with open(model_file, "rb") as model_fh:
+                model_bytes = model_fh.read()
+            manifest = {
+                "sha256": hashlib.sha256(model_bytes).hexdigest(),
+                "params_hash": params_hash,
+                "trained_at": trained_at,
+            }
+            model_hmac = self._compute_model_hmac(model_bytes)
+            if model_hmac is not None:
+                manifest["hmac_sha256"] = model_hmac
+            manifest_file = os.path.join(
+                self.model_cache_folder, f"{safe_ticker}_model.manifest.json"
+            )
+            with open(manifest_file, "w") as manifest_fh:
+                json.dump(manifest, manifest_fh, indent=2)
 
             config_file = os.path.join(self.model_config_folder, f"{safe_ticker}_config.json")
             config_data = {
@@ -1002,8 +1027,8 @@ class GarchXStrategyStrategy(BaseStrategy):
                 'directional_accuracy': float(model_info['directional_accuracy']),
                 'vol_ratio': float(model_info.get('vol_ratio', 1.0)),
                 'n_components': model_info.get('n_components', 0),
-                'trained_at': pd.Timestamp.now().isoformat(),
-                'params_hash': self._get_model_params_hash()
+                'trained_at': trained_at,
+                'params_hash': params_hash
             }
 
             with open(config_file, 'w') as f:
@@ -1028,45 +1053,147 @@ class GarchXStrategyStrategy(BaseStrategy):
         param_str = json.dumps(model_params, sort_keys=True)
         return hashlib.md5(param_str.encode()).hexdigest()
 
+    @staticmethod
+    def _parse_model_trained_at(value: Any) -> Optional[pd.Timestamp]:
+        if value is None:
+            return None
+        try:
+            ts = pd.Timestamp(value)
+        except Exception:
+            return None
+        if pd.isna(ts):
+            return None
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+        return ts
+
+    @staticmethod
+    def _compute_model_hmac(model_bytes: bytes) -> Optional[str]:
+        key = os.environ.get("TRADING_SYSTEM_MODEL_HMAC_KEY")
+        if not key:
+            return None
+        return hmac.new(key.encode("utf-8"), model_bytes, hashlib.sha256).hexdigest()
+
     def _load_ticker_model_optimized(
         self,
         ticker: str,
         as_of_date: Optional[pd.Timestamp] = None,
     ) -> Optional[Dict[str, Any]]:
         try:
+            as_of_ts = (
+                self._parse_model_trained_at(as_of_date)
+                if as_of_date is not None
+                else None
+            )
             cache_entry = self._model_cache.get(ticker)
             if cache_entry is not None:
-                trained_at = cache_entry.get("trained_at")
-                if as_of_date is not None and trained_at is not None and pd.Timestamp(trained_at) > pd.Timestamp(as_of_date):
-                    self.logger.warning(
-                        f"Rejecting cached model for {ticker}: trained_at ({trained_at}) > as_of_date ({as_of_date}) (#76)"
-                    )
-                    return None
+                trained_at = self._parse_model_trained_at(cache_entry.get("trained_at"))
+                if as_of_ts is not None:
+                    if trained_at is None:
+                        self.logger.warning(
+                            f"Rejecting cached model for {ticker}: missing/invalid trained_at (#89)"
+                        )
+                        return None
+                    if trained_at > as_of_ts:
+                        self.logger.warning(
+                            f"Rejecting cached model for {ticker}: trained_at ({trained_at}) > as_of_date ({as_of_date}) (#76)"
+                        )
+                        return None
                 self._cache_hits += 1
                 return cache_entry
 
             self._cache_misses += 1
 
-            import re
-            safe_ticker = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(ticker)).strip("._")
-            if not safe_ticker:
-                return None
+            safe_ticker = self._safe_model_ticker(ticker)
             root = Path(self.model_cache_folder).resolve()
             model_path = (root / f"{safe_ticker}_model.pkl").resolve()
+            manifest_path = (root / f"{safe_ticker}_model.manifest.json").resolve()
             if model_path.parent != root or not model_path.exists():
+                return None
+            if manifest_path.parent != root or not manifest_path.exists():
+                self.logger.warning(
+                    f"Refusing model load for {ticker}: missing integrity manifest (#89)"
+                )
+                return None
+
+            try:
+                with open(manifest_path, "r") as manifest_fh:
+                    manifest = json.load(manifest_fh)
+            except Exception as manifest_err:
+                self.logger.warning(
+                    f"Refusing model load for {ticker}: malformed manifest ({manifest_err})"
+                )
+                return None
+            if not isinstance(manifest, dict):
+                self.logger.warning(f"Refusing model load for {ticker}: invalid manifest (#89)")
+                return None
+
+            model_bytes = model_path.read_bytes()
+            expected_sha = manifest.get("sha256")
+            actual_sha = hashlib.sha256(model_bytes).hexdigest()
+            if not isinstance(expected_sha, str) or not hmac.compare_digest(
+                actual_sha, expected_sha
+            ):
+                self.logger.warning(
+                    f"Refusing model load for {ticker}: SHA-256 digest mismatch (#89)"
+                )
+                return None
+
+            hmac_key = os.environ.get("TRADING_SYSTEM_MODEL_HMAC_KEY")
+            if hmac_key:
+                expected_hmac = hmac.new(
+                    hmac_key.encode("utf-8"), model_bytes, hashlib.sha256
+                ).hexdigest()
+                manifest_hmac = manifest.get("hmac_sha256")
+                if not isinstance(manifest_hmac, str) or not hmac.compare_digest(
+                    expected_hmac, manifest_hmac
+                ):
+                    self.logger.warning(
+                        f"Refusing model load for {ticker}: HMAC-SHA256 mismatch (#89)"
+                    )
+                    return None
+
+            current_hash = self._get_model_params_hash()
+            if manifest.get("params_hash") != current_hash:
+                self.logger.warning(f"Model parameters changed for {ticker}")
+                return None
+            manifest_trained_at = self._parse_model_trained_at(
+                manifest.get("trained_at")
+            )
+            if manifest_trained_at is None:
+                self.logger.warning(
+                    f"Refusing model load for {ticker}: missing/invalid trained_at (#89)"
+                )
+                return None
+            if as_of_ts is not None and manifest_trained_at > as_of_ts:
+                self.logger.warning(
+                    f"Rejecting cached model for {ticker}: trained_at ({manifest_trained_at}) > as_of_date ({as_of_date}) (#76)"
+                )
                 return None
 
             model_data = load(str(model_path))
+            if not isinstance(model_data, dict):
+                self.logger.warning(f"Refusing model load for {ticker}: invalid payload (#89)")
+                return None
 
-            current_hash = self._get_model_params_hash()
             saved_hash = model_data.get('params_hash', '')
 
             if saved_hash != current_hash:
                 self.logger.warning(f"Model parameters changed for {ticker}")
                 return None
 
-            trained_at = model_data.get("trained_at")
-            if as_of_date is not None and trained_at is not None and pd.Timestamp(trained_at) > pd.Timestamp(as_of_date):
+            trained_at = self._parse_model_trained_at(model_data.get("trained_at"))
+            if trained_at is None:
+                self.logger.warning(
+                    f"Refusing model load for {ticker}: missing/invalid trained_at (#89)"
+                )
+                return None
+            if str(model_data.get("trained_at")) != str(manifest.get("trained_at")):
+                self.logger.warning(
+                    f"Refusing model load for {ticker}: manifest/model trained_at mismatch (#89)"
+                )
+                return None
+            if as_of_ts is not None and trained_at > as_of_ts:
                 self.logger.warning(
                     f"Rejecting cached model for {ticker}: trained_at ({trained_at}) > as_of_date ({as_of_date}) (#76)"
                 )
@@ -1760,7 +1887,7 @@ class GarchXStrategyStrategy(BaseStrategy):
         current_hash = self._get_model_params_hash()
 
         for ticker in tickers:
-            safe_ticker = ticker.replace('.', '_').replace('/', '_')
+            safe_ticker = self._safe_model_ticker(ticker)
             model_file = os.path.join(self.model_cache_folder, f"{safe_ticker}_model.pkl")
             config_file = os.path.join(self.model_config_folder, f"{safe_ticker}_config.json")
 

@@ -16,6 +16,7 @@ from scipy.stats import spearmanr
 from tqdm.auto import tqdm
 
 from src.config.settings import DEFAULT_ARTIFACTS_DIR
+from src.data.run_provenance import configure_mlflow_tracking
 from .strategy_optimizer import StrategyOptimizer
 
 logger = logging.getLogger(__name__)
@@ -166,6 +167,7 @@ class SensitivityAnalyzer:
 
     def run(self) -> Tuple[pd.DataFrame, pd.DataFrame]:
         """Run sensitivity analysis, write artifacts into ``self.artifacts_dir``, and return reports."""
+        configure_mlflow_tracking()
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         analysis_run_name = (
             f"SensitivityAnalysis_{self.optimizer.strategy_class.__name__}_{ts}"

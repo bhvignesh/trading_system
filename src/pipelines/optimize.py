@@ -23,12 +23,13 @@ import hashlib
 import importlib
 import logging
 import subprocess
+import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import inspect, text
+from sqlalchemy import bindparam, inspect, text
 
 import src.optimizer.search_space as search_spaces
 from src.collectors.universe_collector import UniverseCollector
@@ -246,6 +247,28 @@ FAST_STRATEGY_REGISTRY: Dict[str, StrategySpec] = {
 }
 
 
+def _lookup_db_tickers_for_universe(conn, universe_tickers: List[str]) -> List[str]:
+    """Look up DB tickers via indexed chunked IN query for universe candidates (#84)."""
+    candidates = set()
+    for ticker in universe_tickers:
+        ticker_str = str(ticker)
+        candidates.add(ticker_str)
+        base = ticker_str.rsplit(".", 1)[0]
+        candidates.add(f"{base}.NS")
+        candidates.add(f"{base}.BO")
+
+    ordered = sorted(candidates)
+    found = set()
+    for start in range(0, len(ordered), 900):
+        chunk = ordered[start : start + 900]
+        query = text(
+            "SELECT DISTINCT ticker FROM daily_prices WHERE ticker IN :tickers"
+        ).bindparams(bindparam("tickers", expanding=True))
+        rows = conn.execute(query, {"tickers": chunk}).fetchall()
+        found.update(str(r[0]) for r in rows)
+    return sorted(found)
+
+
 def resolve_scope_tickers(
     db_engine,
     scope_type: str,
@@ -258,15 +281,46 @@ def resolve_scope_tickers(
     on base symbol (e.g., ``RELIANCE.NS`` -> ``RELIANCE.BO``) so Nifty 500 cap
     tiers work seamlessly even on mixed BSE/NSE historical tables.
     """
+    if scope_type == "ticker":
+        with db_engine.connect() as conn:
+            if not inspect(conn).has_table("daily_prices"):
+                return []
+            row = conn.execute(
+                text("SELECT 1 FROM daily_prices WHERE ticker = :ticker LIMIT 1"),
+                {"ticker": scope_value},
+            ).fetchone()
+        selected = [scope_value] if row is not None else []
+        if max_tickers is not None and max_tickers > 0:
+            selected = selected[:max_tickers]
+        return selected
+
+    if scope_type == "global":
+        uc = UniverseCollector(db_engine)
+        universe_tickers = uc.get_latest_tickers()
+    elif scope_type in {"market_cap", "sector"}:
+        uc = UniverseCollector(db_engine)
+        universe_tickers = (
+            uc.get_latest_tickers(market_cap_tier=scope_value)
+            if scope_type == "market_cap"
+            else uc.get_latest_tickers(industry=scope_value)
+        )
+    else:
+        raise ValueError(f"Unsupported scope_type for ticker resolution: {scope_type}")
+
     with db_engine.connect() as conn:
         if not inspect(conn).has_table("daily_prices"):
             return []
-        db_tickers = [
-            r[0]
-            for r in conn.execute(
-                text("SELECT DISTINCT ticker FROM daily_prices ORDER BY ticker")
-            ).fetchall()
-        ]
+        if universe_tickers:
+            db_tickers = _lookup_db_tickers_for_universe(conn, universe_tickers)
+        elif scope_type == "global":
+            db_tickers = [
+                r[0]
+                for r in conn.execute(
+                    text("SELECT DISTINCT ticker FROM daily_prices ORDER BY ticker")
+                ).fetchall()
+            ]
+        else:
+            return []
 
     if not db_tickers:
         return []
@@ -280,8 +334,6 @@ def resolve_scope_tickers(
             base_to_db[base] = tk
 
     if scope_type == "global":
-        uc = UniverseCollector(db_engine)
-        universe_tickers = uc.get_latest_tickers()
         if universe_tickers:
             matched = []
             seen = set()
@@ -293,15 +345,7 @@ def resolve_scope_tickers(
             selected = sorted(matched)
         else:
             selected = sorted(base_to_db.values())
-    elif scope_type == "ticker":
-        selected = [scope_value] if scope_value in db_set else []
-    elif scope_type in {"market_cap", "sector"}:
-        uc = UniverseCollector(db_engine)
-        universe_tickers = (
-            uc.get_latest_tickers(market_cap_tier=scope_value)
-            if scope_type == "market_cap"
-            else uc.get_latest_tickers(industry=scope_value)
-        )
+    else:
         matched = []
         seen = set()
         for ut in universe_tickers:
@@ -310,8 +354,6 @@ def resolve_scope_tickers(
                 matched.append(resolved)
                 seen.add(resolved)
         selected = matched
-    else:
-        raise ValueError(f"Unsupported scope_type for ticker resolution: {scope_type}")
 
     if max_tickers is not None and max_tickers > 0:
         selected = selected[:max_tickers]
@@ -820,4 +862,8 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        logger.exception("Optimization pipeline failed")
+        sys.exit(1)

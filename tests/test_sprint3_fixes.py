@@ -266,10 +266,14 @@ def test_issue_86_and_87_excel_nse_preference_atomic_universe_and_cycle(tmp_path
             [{"Symbol": "AAA", "Company Name": "A", "Industry": "IT", "ISIN Code": "IN1", "Series": "EQ"}]
         )
         with patch.object(uc, "fetch_index_csv", return_value=raw1):
-            uc.sync_nifty500(as_of_date=pd.Timestamp("2026-12-25").date())
+            uc.sync_nifty500(
+                as_of_date=pd.Timestamp("2026-12-25").date(), min_completeness=0.0
+            )
         # Same-date resync drops OLD cleanly!
         with patch.object(uc, "fetch_index_csv", return_value=raw2):
-            uc.sync_nifty500(as_of_date=pd.Timestamp("2026-12-25").date())
+            uc.sync_nifty500(
+                as_of_date=pd.Timestamp("2026-12-25").date(), min_completeness=0.0
+            )
         latest = uc.get_latest_universe()
         assert "OLD.NS" not in set(latest["ticker"])
         assert "AAA.NS" in set(latest["ticker"])

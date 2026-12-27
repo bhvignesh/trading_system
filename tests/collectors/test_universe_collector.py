@@ -47,11 +47,17 @@ def test_universe_collector_sync_filters_dummy_and_tracks_dated_snapshots():
     try:
         collector = UniverseCollector(engine)
         with patch("src.collectors.universe_collector.requests.get", side_effect=fake_get):
-            df1 = collector.sync_nifty500(as_of_date=date(2026, 6, 1))
+            df1 = collector.sync_nifty500(
+                as_of_date=date(2026, 6, 1), min_completeness=0.0
+            )
             # Re-running same date is idempotent
-            collector.sync_nifty500(as_of_date=date(2026, 6, 1))
+            collector.sync_nifty500(
+                as_of_date=date(2026, 6, 1), min_completeness=0.0
+            )
             # Later snapshot preserves prior date for point-in-time history
-            collector.sync_nifty500(as_of_date=date(2026, 12, 25))
+            collector.sync_nifty500(
+                as_of_date=date(2026, 12, 25), min_completeness=0.0
+            )
 
         assert len(df1) == 3
         assert set(df1["ticker"]) == {"RELIANCE.NS", "APLAPOLLO.NS", "RAYMOND.NS"}

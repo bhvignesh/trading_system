@@ -63,6 +63,44 @@ from src.pipelines.validate_significance import _extract_signals_dict
 logger = logging.getLogger(__name__)
 
 
+def _daily_excess_sharpe(
+    returns: pd.Series,
+    rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
+    annualization_factor: int = 252,
+) -> float:
+    """Compute daily excess-over-rf Sharpe for empirical DSR trial dispersion (#69)."""
+    r = pd.to_numeric(returns, errors="coerce").dropna().to_numpy(dtype=float)
+    if len(r) < 2:
+        return 0.0
+    rf_daily = (
+        float((1.0 + rf_annual) ** (1.0 / annualization_factor) - 1.0)
+        if rf_annual != 0.0
+        else 0.0
+    )
+    excess = r - rf_daily
+    std = float(np.std(excess, ddof=1))
+    if not np.isfinite(std) or std <= 1e-12:
+        return 0.0
+    return float(np.mean(excess) / std)
+
+
+def _empirical_trial_sr_std(
+    return_streams: List[pd.Series],
+    rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
+    annualization_factor: int = 252,
+) -> Optional[float]:
+    """Return cross-trial std of daily excess Sharpes (``None`` if < 2 trials)."""
+    daily_srs = [
+        _daily_excess_sharpe(
+            returns, rf_annual=rf_annual, annualization_factor=annualization_factor
+        )
+        for returns in return_streams
+    ]
+    if len(daily_srs) < 2:
+        return None
+    return float(np.std(daily_srs, ddof=1))
+
+
 def simulate_factor_portfolio(
     factor_panel: pd.DataFrame,
     close_wide: pd.DataFrame,
@@ -245,7 +283,7 @@ def evaluate_cross_sectional_factors(
 
     factor_returns: Dict[str, pd.Series] = {}
     summary_rows: List[Dict] = []
-    n_factor_trials = len(CROSS_SECTIONAL_FACTORS)
+    factor_inputs: Dict[str, Tuple[pd.DataFrame, pd.Series, pd.Timestamp, pd.DataFrame, pd.Series]] = {}
 
     for f_name in CROSS_SECTIONAL_FACTORS:
         panel = panels.get(f_name)
@@ -275,8 +313,23 @@ def evaluate_cross_sectional_factors(
         if r_net.empty:
             continue
 
+        factor_inputs[f_name] = (w_df, r_net, first_valid, c_sub, b_sub)
+
+    tested_factors = list(factor_inputs.keys())
+    n_factor_trials = len(tested_factors)
+    factor_sr_std = _empirical_trial_sr_std(
+        [factor_inputs[f_name][1] for f_name in tested_factors]
+    )
+
+    for f_name in tested_factors:
+        w_df, r_net, first_valid, c_sub, b_sub = factor_inputs[f_name]
         factor_returns[f_name] = r_net
-        stats_res = evaluate_ensemble_significance(r_net, b_sub, n_trials=n_factor_trials)
+        stats_res = evaluate_ensemble_significance(
+            r_net,
+            b_sub,
+            n_trials=n_factor_trials,
+            trial_sr_std=factor_sr_std,
+        )
         timing = circular_shift_timing_test(
             w_df, compute_safe_returns(c_sub).loc[w_df.index], metric="sharpe"
         )
@@ -303,7 +356,7 @@ def evaluate_cross_sectional_factors(
             }
         )
 
-    # Pre-registered 6-factor orthogonal composite (accounted for with n_trials=len(CROSS_SECTIONAL_FACTORS))
+    # Pre-registered 6-factor orthogonal composite (accounted for with tested factor trials)
     core_factors = [
         f
         for f in (
@@ -368,7 +421,10 @@ def evaluate_cross_sectional_factors(
                 continue
             factor_returns[label] = r_net
             stats_res = evaluate_ensemble_significance(
-                r_net, bnh_eval, n_trials=n_factor_trials
+                r_net,
+                bnh_eval,
+                n_trials=n_factor_trials,
+                trial_sr_std=factor_sr_std,
             )
             timing = circular_shift_timing_test(
                 w_df, rets_eval.loc[w_df.index], metric="sharpe"
@@ -478,18 +534,21 @@ def audit_technical_ensemble_and_neff(
     ensembles: Dict[str, Dict[str, float]] = {}
     if not ret_matrix.empty:
         n_candidates = max(1, len(ret_matrix.columns))
+        tech_sr_std = _empirical_trial_sr_std(
+            [ret_matrix[col] for col in ret_matrix.columns]
+        )
         # 1. Train-score weighted blend (strictly out-of-sample on [start_date, end_date])
         w_train = pd.Series({k: strat_train_scores[k] for k in ret_matrix.columns})
         w_train = w_train / w_train.sum()
         r_train_w = ret_matrix.mul(w_train, axis=1).sum(axis=1)
         ensembles["TECH_TRAIN_WEIGHTED_OOS"] = evaluate_ensemble_significance(
-            r_train_w, bnh_rets, n_trials=n_candidates
+            r_train_w, bnh_rets, n_trials=n_candidates, trial_sr_std=tech_sr_std
         )
 
         # 2. Equal-weight blend across all Train-positive strategies
         r_eq = ret_matrix.mean(axis=1)
         ensembles["TECH_EQUAL_WEIGHT_OOS"] = evaluate_ensemble_significance(
-            r_eq, bnh_rets, n_trials=n_candidates
+            r_eq, bnh_rets, n_trials=n_candidates, trial_sr_std=tech_sr_std
         )
 
     return neff_all, ensembles, ret_matrix

@@ -3,6 +3,7 @@
 import argparse
 import logging
 from pathlib import Path
+import sys
 from typing import List, Optional
 
 import pandas as pd
@@ -62,7 +63,7 @@ def main(
     full_refresh: bool = False,
     batch_size: int = 25,
     max_workers: int = 5,
-    universe_source: str = "excel",
+    universe_source: str = "nifty500",
     sync_universe: bool = False,
 ):
     """Run a data collection cycle (daily incremental by default, or full refresh)."""
@@ -84,6 +85,7 @@ def main(
         full_refresh=full_refresh,
         batch_size=batch_size,
         max_workers=max_workers,
+        raise_on_critical=True,
     )
 
 
@@ -97,8 +99,8 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--universe-source",
         choices=["excel", "nifty500"],
-        default="excel",
-        help="Source of tickers: legacy Excel workbook or official NSE Nifty 500 table.",
+        default="nifty500",
+        help="Source of tickers: official NSE Nifty 500 table (default) or legacy Excel workbook.",
     )
     parser.add_argument(
         "--sync-universe",
@@ -117,12 +119,16 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    args = _parse_args()
-    main(
-        excel_path=args.tickers_file,
-        full_refresh=args.full_refresh,
-        batch_size=args.batch_size,
-        max_workers=args.max_workers,
-        universe_source=args.universe_source,
-        sync_universe=args.sync_universe,
-    )
+    try:
+        args = _parse_args()
+        main(
+            excel_path=args.tickers_file,
+            full_refresh=args.full_refresh,
+            batch_size=args.batch_size,
+            max_workers=args.max_workers,
+            universe_source=args.universe_source,
+            sync_universe=args.sync_universe,
+        )
+    except Exception:
+        logger.exception("Data collection failed")
+        sys.exit(1)

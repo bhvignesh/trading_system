@@ -43,6 +43,12 @@ NSE_TIER_INDEX_URLS: Dict[str, tuple[str, str]] = {
     ),
 }
 
+EXPECTED_TIER_COUNTS: Dict[str, int] = {
+    "large_cap": 100,
+    "mid_cap": 150,
+    "small_cap": 250,
+}
+
 UNIVERSE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS universe_membership (
     as_of_date DATE NOT NULL,
@@ -157,15 +163,31 @@ class UniverseCollector:
             }
         )
 
-    def sync_nifty500(self, as_of_date: Optional[date] = None) -> pd.DataFrame:
+    def sync_nifty500(
+        self,
+        as_of_date: Optional[date] = None,
+        min_completeness: float = 0.90,
+        expected_counts: Optional[Dict[str, int]] = None,
+    ) -> pd.DataFrame:
         """Fetch Nifty 100 + Midcap 150 + Smallcap 250 and upsert into universe_membership."""
         snap_date = as_of_date or date.today()
+        expected = dict(EXPECTED_TIER_COUNTS)
+        if expected_counts:
+            expected.update(expected_counts)
         frames: List[pd.DataFrame] = []
 
         for tier, (index_name, url) in NSE_TIER_INDEX_URLS.items():
             raw = self.fetch_index_csv(url)
             cleaned = self._clean_constituents(raw, index_name, tier, snap_date)
             logger.info(f"Fetched {len(cleaned)} tickers for {index_name} ({tier})")
+            tier_expected = int(expected.get(tier, 0))
+            min_required = int(tier_expected * float(min_completeness))
+            if len(cleaned) < min_required:
+                raise ValueError(
+                    f"Incomplete universe snapshot for {index_name} ({tier}): "
+                    f"got {len(cleaned)} tickers, expected at least {min_required} "
+                    f"({min_completeness:.0%} of {tier_expected})"
+                )
             frames.append(cleaned)
 
         combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()

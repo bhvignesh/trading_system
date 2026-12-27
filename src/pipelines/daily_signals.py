@@ -21,6 +21,7 @@ Usage examples:
 import argparse
 import json
 import logging
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -41,6 +42,8 @@ from src.data import (
     StrategyParamsRepository,
     TTLCache,
 )
+from src.data._sql_utils import normalize_tickers
+from src.data.price_repository import DEFAULT_PRICE_COLUMNS
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
 from src.factors import CrossSectionalFactorEngine, RegimeConfig, compute_market_regime
@@ -59,6 +62,134 @@ PRODUCTION_FACTORS: Tuple[str, ...] = (
     "amihud_liquidity_trend",
     "peer_industry_momentum",
 )
+
+
+class _PrefetchedPricePanel:
+    """Read-only slicing view over one prefetched multi-ticker price panel (#84)."""
+
+    def __init__(
+        self,
+        panel: pd.DataFrame,
+        fallback_repo: PriceRepository,
+        *,
+        start_date: str,
+        end_date: str,
+        prefetched_tickers: Optional[List[str]] = None,
+        data_source: str = "yfinance",
+    ) -> None:
+        self._panel = panel
+        self._fallback_repo = fallback_repo
+        self._start_date = pd.Timestamp(start_date)
+        self._end_date = pd.Timestamp(end_date)
+        self._data_source = data_source
+        if prefetched_tickers is not None:
+            self._tickers = {str(tk) for tk in prefetched_tickers}
+        elif isinstance(panel.index, pd.MultiIndex) and not panel.empty:
+            ticker_level = "ticker" if "ticker" in panel.index.names else 0
+            self._tickers = {str(tk) for tk in panel.index.get_level_values(ticker_level).unique()}
+        else:
+            self._tickers = set()
+
+    def _fallback_get(
+        self,
+        tickers: Any,
+        lookback: Optional[int],
+        data_source: str,
+        from_date: Optional[str],
+        to_date: Optional[str],
+        columns: Optional[List[str]],
+    ) -> pd.DataFrame:
+        return self._fallback_repo.get_historical_prices(
+            tickers,
+            lookback=lookback,
+            data_source=data_source,
+            from_date=from_date,
+            to_date=to_date,
+            columns=columns,
+        )
+
+    def get_historical_prices(
+        self,
+        tickers: Any,
+        lookback: Optional[int] = None,
+        data_source: str = "yfinance",
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+        columns: Optional[List[str]] = None,
+    ) -> pd.DataFrame:
+        """Slice the in-memory panel, delegating outside bounds/sources to SQLite."""
+        if (
+            self._panel.empty
+            or data_source != self._data_source
+            or not isinstance(self._panel.index, pd.MultiIndex)
+        ):
+            return self._fallback_get(
+                tickers, lookback, data_source, from_date, to_date, columns
+            )
+        if from_date is not None and pd.Timestamp(from_date) < self._start_date:
+            return self._fallback_get(
+                tickers, lookback, data_source, from_date, to_date, columns
+            )
+        if to_date is not None and pd.Timestamp(to_date) > self._end_date:
+            return self._fallback_get(
+                tickers, lookback, data_source, from_date, to_date, columns
+            )
+
+        is_multi, ticker_list = normalize_tickers(tickers)
+        if not ticker_list:
+            return pd.DataFrame()
+        if any(tk not in self._tickers for tk in ticker_list):
+            return self._fallback_get(
+                tickers, lookback, data_source, from_date, to_date, columns
+            )
+
+        ticker_level = "ticker" if "ticker" in self._panel.index.names else 0
+        date_level = "date" if "date" in self._panel.index.names else 1
+        df = self._panel[
+            self._panel.index.get_level_values(ticker_level).isin(ticker_list)
+        ]
+        if df.empty:
+            return pd.DataFrame()
+        date_values = pd.to_datetime(df.index.get_level_values(date_level))
+
+        mask = np.ones(len(df), dtype=bool)
+        if from_date is not None:
+            mask &= np.asarray(date_values >= pd.Timestamp(from_date))
+        if to_date is not None:
+            mask &= np.asarray(date_values <= pd.Timestamp(to_date))
+        df = df.loc[mask]
+        if df.empty:
+            return df.copy()
+        df = df.sort_index()
+
+        if not is_multi and isinstance(df.index, pd.MultiIndex):
+            ticker_level = "ticker" if "ticker" in df.index.names else 0
+            if ticker_list[0] not in df.index.get_level_values(ticker_level):
+                return pd.DataFrame()
+            df = df.xs(ticker_list[0], level=ticker_level)
+
+        if lookback is not None and int(lookback) > 0:
+            if isinstance(df.index, pd.MultiIndex):
+                ticker_level = "ticker" if "ticker" in df.index.names else 0
+                df = df.groupby(level=ticker_level, group_keys=False).tail(
+                    int(lookback)
+                )
+            else:
+                df = df.tail(int(lookback))
+
+        requested_cols = (
+            list(columns) if columns is not None else list(DEFAULT_PRICE_COLUMNS)
+        )
+        keep_cols = [
+            col
+            for col in requested_cols
+            if col not in ("ticker", "date") and col in df.columns
+        ]
+        if keep_cols:
+            df = df[keep_cols]
+        else:
+            df = df[[]]
+        return df.copy()
 
 
 def filter_liquid_tickers(
@@ -132,7 +263,12 @@ def compute_trailing_volatility_and_close(
     return vols, closes
 
 
-def _load_ticker_metadata(db_engine, tickers: List[str]) -> Tuple[Dict[str, str], Dict[str, str]]:
+def _load_ticker_metadata(
+    db_engine,
+    tickers: List[str],
+    *,
+    strict_metadata: bool = True,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Map tickers to (market_cap_tier, sector/industry) from latest universe_membership."""
     tiers: Dict[str, str] = {}
     sectors: Dict[str, str] = {}
@@ -140,6 +276,8 @@ def _load_ticker_metadata(db_engine, tickers: List[str]) -> Tuple[Dict[str, str]
         uc = UniverseCollector(db_engine)
         uni = uc.get_latest_universe()
     except Exception as exc:
+        if strict_metadata:
+            raise
         logger.warning(f"Failed to load universe_membership metadata (caps/sectors may be empty): {exc}")
         return tiers, sectors
 
@@ -342,6 +480,7 @@ def generate_daily_signals(
     max_signal_age_days: int = 7,
     engine: Optional[Any] = None,
     cache: Optional[TTLCache] = None,
+    strict_metadata: bool = True,
 ) -> Tuple[pd.DataFrame, Dict[str, float], Dict[str, str], Dict[str, float]]:
     """Run strategies with resolved optimal params and persist latest signals to SQLite.
 
@@ -364,10 +503,15 @@ def generate_daily_signals(
         if not liquid_tickers:
             return pd.DataFrame(), {}, {}, {}
 
-        tiers_map, sectors_map = _load_ticker_metadata(db_engine, liquid_tickers)
         now = datetime.now()
         from_date = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
         to_date = now.strftime("%Y-%m-%d")
+        factor_lookback = max(lookback_days, 420)
+        factor_from = (now - timedelta(days=factor_lookback)).strftime("%Y-%m-%d")
+
+        tiers_map, sectors_map = _load_ticker_metadata(
+            db_engine, liquid_tickers, strict_metadata=strict_metadata
+        )
 
         # Determine the freshest market date available across liquid tickers for staleness gating
         latest_market_date: Optional[pd.Timestamp] = None
@@ -394,6 +538,27 @@ def generate_daily_signals(
                     f"{now.date()}, threshold={max_signal_age_days}d). "
                     f"Run with --update-prices before acting on live orders."
                 )
+
+        # Prefetch ONE maximal price panel and expose it through a read-only
+        # slicing view so all strategies/factors avoid redundant SQLite scans (#84).
+        max_warmup_days = max(730, int(lookback_days))
+        panel_start = (
+            min(pd.Timestamp(from_date), pd.Timestamp(factor_from))
+            - pd.Timedelta(days=max_warmup_days)
+        ).strftime("%Y-%m-%d")
+        panel_prices = price_repo.get_historical_prices(
+            liquid_tickers, from_date=panel_start, to_date=to_date
+        )
+        if not panel_prices.empty:
+            strategy_price_repo: Any = _PrefetchedPricePanel(
+                panel_prices,
+                price_repo,
+                start_date=panel_start,
+                end_date=to_date,
+                prefetched_tickers=liquid_tickers,
+            )
+        else:
+            strategy_price_repo = price_repo
 
         # Pull validated quality weights per strategy from strategy_params (fallback 0.0; #57)
         # Prefer benchmark-excess composite; only legacy DBs with no populated excess column
@@ -493,7 +658,7 @@ def generate_daily_signals(
                         cls,
                         param_dict,
                         db_config=db_config,
-                        price_repo=price_repo,
+                        price_repo=strategy_price_repo,
                         fundamentals_repo=fundamentals_repo,
                         signal_repo=signal_repo,
                     )
@@ -537,10 +702,8 @@ def generate_daily_signals(
         # Optional cross-sectional alpha factors (zero lookahead, cap-tier neutral)
         if include_factors:
             selected_factors = list(factor_names) if factor_names else list(PRODUCTION_FACTORS)
-            factor_lookback = max(lookback_days, 420)
-            f_from = (now - timedelta(days=factor_lookback)).strftime("%Y-%m-%d")
-            f_prices = price_repo.get_historical_prices(
-                liquid_tickers, from_date=f_from, to_date=to_date
+            f_prices = strategy_price_repo.get_historical_prices(
+                liquid_tickers, from_date=factor_from, to_date=to_date
             )
             if not f_prices.empty:
                 f_engine = CrossSectionalFactorEngine(filing_lag_days=60)
@@ -659,6 +822,11 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Persist resulting target allocations to SQLite portfolio_holdings table (#82).",
     )
     parser.add_argument("--output-csv", type=Path, default=None)
+    parser.add_argument(
+        "--allow-degraded-metadata",
+        action="store_true",
+        help="Allow signals/allocation to continue when universe_membership metadata is unavailable or empty (#85).",
+    )
     return parser.parse_args(argv)
 
 
@@ -724,7 +892,14 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
             max_signal_age_days=args.max_signal_age_days,
             engine=engine,
             cache=shared_cache,
+            strict_metadata=not args.allow_degraded_metadata,
         )
+
+        if args.allocate and not args.allow_degraded_metadata and not sectors_map:
+            raise RuntimeError(
+                "Allocation requires universe_membership metadata; "
+                "pass --allow-degraded-metadata to proceed with empty sector caps."
+            )
 
         if signals_df.empty:
             logger.warning("No daily signals generated.")
@@ -804,4 +979,8 @@ def main(argv: Optional[List[str]] = None) -> pd.DataFrame:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        logger.exception("Daily signal pipeline failed")
+        sys.exit(1)

@@ -489,6 +489,7 @@ def evaluate_ensemble_significance(
     benchmark_returns: pd.Series,
     *,
     n_trials: int = 1,
+    trial_sr_std: Optional[float] = None,
     rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
     block_size: int = 5,
     n_bootstrap: int = 2000,
@@ -517,11 +518,14 @@ def evaluate_ensemble_significance(
     else:
         ann_ens = float((1.0 + cum_ens) ** (annualization_factor / n) - 1.0)
     vol_ens = float(r_ens.std(ddof=1) * np.sqrt(annualization_factor))
-    down_rms = float(
-        np.sqrt(np.mean(np.minimum(r_ens.to_numpy(dtype=float) - rf_d, 0.0) ** 2))
-        * np.sqrt(annualization_factor)
+    mean_excess = float((r_ens - rf_d).mean())
+    downside_diff = np.minimum(r_ens.to_numpy(dtype=float) - rf_d, 0.0)
+    downside_std = float(np.sqrt(np.mean(downside_diff ** 2)))
+    sortino = (
+        float(mean_excess / downside_std * np.sqrt(annualization_factor))
+        if downside_std > 1e-12
+        else 0.0
     )
-    sortino = float((ann_ens - rf_annual) / down_rms) if down_rms > 1e-12 else 0.0
     wealth = (1.0 + r_ens).cumprod()
     max_dd = float((wealth / wealth.cummax() - 1.0).min())
     calmar = float(ann_ens / abs(max_dd)) if abs(max_dd) > 1e-12 else 0.0
@@ -542,6 +546,7 @@ def evaluate_ensemble_significance(
     dsr_res = deflated_sharpe_ratio(
         r_ens,
         n_trials=n_trials,
+        trial_sr_std=trial_sr_std,
         rf_annual=rf_annual,
         annualization_factor=annualization_factor,
     )

@@ -114,8 +114,11 @@ class TTLCache:
             # Clamp eviction so evict_count > max_size never wipes the cache empty (#91).
             if len(self._entries) > self.max_size:
                 overflow = len(self._entries) - self.max_size
-                max_removable = max(overflow, len(self._entries) - 1)
-                to_remove = min(max(self.evict_count, overflow), max_removable)
+                to_remove = (
+                    overflow
+                    if self.evict_count >= self.max_size
+                    else min(max(self.evict_count, overflow), len(self._entries) - 1)
+                )
                 for _ in range(to_remove):
                     _, (_, _, old_size) = self._entries.popitem(last=False)
                     self._total_bytes -= old_size

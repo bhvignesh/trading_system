@@ -363,13 +363,17 @@ class StrategyOptimizer:
                 strategy_instance, fold_start, fold_end, raise_on_error=True
             )
 
-            if not signals_dict:
+            has_non_empty_signals = bool(signals_dict) and any(
+                isinstance(df, pd.DataFrame) and not df.empty
+                for df in signals_dict.values()
+            )
+            if not has_non_empty_signals:
                 zero_portfolio_metrics = {
                     **{k: 0.0 for k in PerformanceEvaluator._get_metric_names()},
                     "signal_accuracy": 0.0,
                 }
                 return {
-                    "status": "ok",
+                    "status": "empty",
                     "fold": fold_idx,
                     "portfolio_metrics": zero_portfolio_metrics,
                     "portfolio_returns": pd.Series(dtype=float),

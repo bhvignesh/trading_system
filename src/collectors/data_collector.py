@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import logging
 import threading
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src.collectors.info_collector import InfoCollector
 from src.collectors.price_collector import PriceCollector
@@ -64,10 +64,57 @@ class DataCollectionOrchestrator:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
+    def _get_overdue_tickers(
+        self,
+        all_tickers: List[str],
+        refresh_cycle_days: int = 30,
+    ) -> List[str]:
+        """Return tickers whose full refresh is missing or older than the cycle (#87)."""
+        if not all_tickers:
+            return []
+        today = datetime.now(timezone.utc).date()
+        overdue: List[str] = []
+        for ticker in all_tickers:
+            try:
+                state = self.price_collector.get_refresh_state(ticker)
+            except Exception as exc:
+                logger.debug(f"Could not read refresh_state for {ticker}: {exc}")
+                continue
+            # Treat explicit None (never refreshed in refresh_state) as overdue,
+            # while ignoring MagicMock / non-dict test stubs.
+            if state is None:
+                overdue.append(ticker)
+                continue
+            if not isinstance(state, dict):
+                continue
+            last_full_refresh = state.get("last_full_refresh")
+            if last_full_refresh is None:
+                overdue.append(ticker)
+                continue
+            try:
+                if isinstance(last_full_refresh, datetime):
+                    last_date = last_full_refresh.date()
+                elif (
+                    hasattr(last_full_refresh, "year")
+                    and hasattr(last_full_refresh, "month")
+                    and hasattr(last_full_refresh, "day")
+                ):
+                    last_date = last_full_refresh
+                else:
+                    last_date = datetime.fromisoformat(
+                        str(last_full_refresh)[:10]
+                    ).date()
+                if (today - last_date).days >= int(refresh_cycle_days):
+                    overdue.append(ticker)
+            except (TypeError, ValueError):
+                continue
+        return overdue
+
     def run_collection_cycle(
         self,
         all_tickers: List[str],
         full_refresh: bool = False,
+        raise_on_critical: bool = False,
     ) -> Dict[str, Any]:
         """Execute a complete data collection cycle."""
         start_time = time.monotonic()
@@ -79,11 +126,17 @@ class DataCollectionOrchestrator:
         mode = "FULL REFRESH" if full_refresh else f"DAILY INCREMENTAL (cycle day {cycle_day})"
         logger.info(f"Starting data collection cycle: {mode}")
 
-        refresh_tickers = (
-            list(all_tickers)
-            if full_refresh
-            else self.price_collector.get_tickers_for_refresh_cycle(all_tickers, cycle_day)
-        )
+        if full_refresh:
+            refresh_tickers = list(all_tickers)
+        else:
+            refresh_tickers = list(
+                self.price_collector.get_tickers_for_refresh_cycle(all_tickers, cycle_day)
+            )
+            seen_refresh = set(refresh_tickers)
+            for ticker in self._get_overdue_tickers(all_tickers):
+                if ticker not in seen_refresh:
+                    refresh_tickers.append(ticker)
+                    seen_refresh.add(ticker)
 
         logger.info(
             f"Processing {len(all_tickers)} tickers: {len(refresh_tickers)} for refresh, "
@@ -93,6 +146,7 @@ class DataCollectionOrchestrator:
         results = {
             "start_time": today,
             "cycle_day": cycle_day,
+            "status": "ok",
             "total_tickers": len(all_tickers),
             "refresh_tickers": len(refresh_tickers),
             "incremental_tickers": len(all_tickers) - len(refresh_tickers),
@@ -101,13 +155,14 @@ class DataCollectionOrchestrator:
             "errors": [],
         }
 
+        critical_error: Optional[Exception] = None
         try:
             refreshed_prices = set()
             refreshed_info = set()
             if refresh_tickers:
                 logger.info("Phase 1: Full refresh operations")
                 refreshed_prices, refreshed_info = self._process_full_refresh(
-                    refresh_tickers, results
+                    refresh_tickers, results, cycle_day
                 )
 
             incremental_price_tickers = [
@@ -130,14 +185,23 @@ class DataCollectionOrchestrator:
         except Exception as e:
             logger.error(f"Critical error in collection cycle: {e}")
             results["errors"].append(f"Critical error: {str(e)}")
+            results["status"] = "error"
+            critical_error = e
 
         results["duration"] = time.monotonic() - start_time
         results["end_time"] = datetime.now(timezone.utc)
 
         self._log_collection_summary(results)
+        if critical_error is not None and raise_on_critical:
+            raise critical_error
         return results
 
-    def _process_full_refresh(self, tickers: List[str], results: Dict):
+    def _process_full_refresh(
+        self,
+        tickers: List[str],
+        results: Dict,
+        cycle_day: Optional[int] = None,
+    ):
         """Process full refresh for selected tickers using batched price downloads."""
         refreshed_prices = set()
         refreshed_info = set()
@@ -149,11 +213,18 @@ class DataCollectionOrchestrator:
                 pause_seconds=self.batch_delay,
             )
             now = datetime.now(timezone.utc)
+            refresh_cycle = (
+                int(cycle_day)
+                if cycle_day is not None
+                else (now.toordinal() % 30) + 1
+            )
             for ticker in succeeded_prices:
                 refreshed_prices.add(ticker)
                 results["success_counts"]["price"] += 1
                 try:
-                    self.price_collector.update_refresh_state(ticker, now, now.day)
+                    self.price_collector.update_refresh_state(
+                        ticker, now, refresh_cycle
+                    )
                 except Exception as state_err:
                     logger.warning(f"Failed to update refresh_state for {ticker}: {state_err}")
 
@@ -324,6 +395,7 @@ def main(
     batch_size: int = 25,
     batch_delay: float = 1.0,
     request_delay: float = 0.2,
+    raise_on_critical: bool = False,
 ):
     """Main entry point for data collection."""
     with DataCollectionOrchestrator(
@@ -332,6 +404,10 @@ def main(
         batch_delay=batch_delay,
         request_delay=request_delay,
     ) as orchestrator:
-        results = orchestrator.run_collection_cycle(all_tickers, full_refresh=full_refresh)
+        results = orchestrator.run_collection_cycle(
+            all_tickers,
+            full_refresh=full_refresh,
+            raise_on_critical=raise_on_critical,
+        )
 
     return results

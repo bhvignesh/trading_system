@@ -528,7 +528,14 @@ def evaluate_ensemble_significance(
     )
     wealth = (1.0 + r_ens).cumprod()
     max_dd = float((wealth / wealth.cummax() - 1.0).min())
-    calmar = float(ann_ens / abs(max_dd)) if abs(max_dd) > 1e-12 else 0.0
+    rf_for_calmar = (
+        rf_annual if n >= min_ann else float((1.0 + rf_d) ** n - 1.0)
+    )
+    calmar = (
+        float((ann_ens - rf_for_calmar) / abs(max_dd))
+        if abs(max_dd) > 1e-12
+        else 0.0
+    )
 
     cum_bnh = float((1.0 + r_bnh).prod() - 1.0)
     if (1.0 + cum_bnh) <= 0:

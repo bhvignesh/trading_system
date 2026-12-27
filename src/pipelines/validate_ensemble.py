@@ -661,7 +661,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
             if not args.skip_tech_neff and not args.evaluate_oos:
                 logger.info(
-                    f"=== TECHNICAL 27-STRATEGY N_eff & ENSEMBLE AUDIT ({VAL_START} .. {VAL_END}) ==="
+                    f"=== TECHNICAL STRATEGY N_eff & ENSEMBLE AUDIT ({VAL_START} .. {VAL_END}) ==="
                 )
                 neff_tech, tech_ens, _ = audit_technical_ensemble_and_neff(db_config)
                 logger.info(

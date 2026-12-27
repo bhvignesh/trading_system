@@ -29,17 +29,17 @@ The system follows a clean layered architecture with explicit dependency injecti
    - `base_strat.py`: Lightweight `BaseStrategy` abstract base class receiving injected repositories (no god-object DB coupling).
    - `risk_management.py`: Vectorized `RiskManager` applying stop-loss, take-profit, per-trade trailing stop-loss, slippage, and transaction costs.
    - `buy_and_hold_baseline.py`: Buy-and-hold benchmark strategy.
-   - **49 strategies across 6 families**: `momentum/`, `mean_reversion/`, `trend_following/`, `volatility/`, `breakout/`, `value/`, and `advanced/` (`garchx`, `prophet_momentum`, `pairs_trading`, `enhanced_market_pressure`).
+   - **49 strategies across 7 families** (`28` fast Tier-1 vectorized strategies including `tsmom`, `16` PIT fundamental `value/` strategies, `4` `advanced/` models, and `garch`): `momentum/`, `mean_reversion/`, `trend_following/`, `volatility/`, `breakout/`, `value/`, and `advanced/` (`garchx`, `prophet_momentum`, `pairs_trading`, `enhanced_market_pressure`). See [docs/SIGNAL_EVALUATION_REPORT.md](docs/SIGNAL_EVALUATION_REPORT.md) for full Train/Val/Locked-OOS tiers and pruning recommendations.
 
 5. **Optimization & Sensitivity (`src/optimizer/`)**
    - `strategy_factory.py`: Dependency-injecting factory for instantiating strategies cleanly across optimizers and pipelines.
-   - `performance_evaluator.py`: Portfolio and single-asset metrics including Sortino (MAR=0 RMS downside deviation), Calmar, Sharpe, Max Drawdown, trade count, and `composite_risk_adjusted` (`0.5 * clip(Sortino, -5, 5) + 0.5 * clip(Calmar, -5, 5)`).
-   - `strategy_optimizer.py` & `ticker_level/`: Walk-forward cross-validation using Hyperopt TPE and MLflow tracking, saving CSV/JSON reports into `optimization_artifacts/`.
+   - `performance_evaluator.py`: Portfolio and single-asset metrics using India's 6.5% 91-day T-bill risk-free benchmark (`INDIA_RISK_FREE_RATE_ANNUAL = 0.065`) across Sharpe, Sortino (MAR=Rf), excess-over-Rf Calmar (`(annualized_return - rf_annual) / |max_drawdown|`), Max Drawdown, trade count, and `composite_risk_adjusted` (`0.5 * clip(Sortino, -5, 5) + 0.5 * clip(Calmar, -5, 5)`).
+   - `strategy_optimizer.py`: Walk-forward cross-validation using Hyperopt TPE and MLflow tracking, saving CSV/JSON reports into `optimization_artifacts/`.
    - `search_space.py`, `sensitivity_analyzer.py`: Hyperparameter search spaces and parameter perturbation analysis.
 
 6. **Cross-Sectional Factors & Market Regime (`src/factors/`)**
-   - `cross_sectional.py`: Zero-lookahead, cap-tier-neutral cross-sectional factors (`residual_momentum`, `momentum_12_1`, `low_volatility_bab`, `overnight_drift`, `high_52w_proximity`, `reversal_5d_sector_neutral`, and `+60`-day SEBI-lagged `fundamental_quality_value`).
-   - `market_regime.py`: Breadth (50/200-DMA), volatility ratio (`vol_20d / vol_120d`), and cross-sectional dispersion classifier (`BULL_CALM` 100%, `CHOPPY_CAUTION` 60%, `CRISIS_DEFENSIVE` 25% exposure throttle).
+   - `cross_sectional.py`: 12 zero-lookahead, cap-tier-neutral cross-sectional factors (`residual_momentum`, `momentum_12_1`, `overnight_drift`, `upside_downside_vol`, `amihud_liquidity_trend`, `pca_idiosyncratic_momentum`, `high_52w_proximity`, `peer_industry_momentum`, `low_downside_beta`, `low_volatility_bab`, `reversal_5d_sector_neutral`, and `+60`-day SEBI-lagged split-only `fundamental_quality_value`). Frozen production suite (`PRODUCTION_FACTORS`): `("residual_momentum", "overnight_drift", "upside_downside_vol", "amihud_liquidity_trend")`.
+   - `market_regime.py`: Breadth (50/200-DMA), volatility ratio (`vol_20d / vol_120d`), and cross-sectional dispersion classifier (`BULL_CALM` 100%, `CHOPPY_CAUTION` 60%, `CRISIS_DEFENSIVE` 25% exposure throttle) plus vol-managed exposure scaling.
 
 7. **Pipelines, Hypothesis Testing & Fund Allocator (`src/pipelines/`, `src/allocator/`)**
    - `src/pipelines/optimize.py`: Strict `Train (2016-2023 CV) -> Validation (2024-2025-06) -> Locked OOS (2025-07+)` optimization pipeline with equal-weight Buy-and-Hold benchmark comparison and `strategy_params` persistence.
@@ -88,8 +88,8 @@ uv run python -m src.pipelines.optimize --strategies sma_crossover rsi --scope g
 # Optimize per market-cap tier (large_cap / mid_cap / small_cap)
 uv run python -m src.pipelines.optimize --strategies macd supertrend --scope market_cap --max-evals 25
 
-# Optimize all 27 Tier-1 fast vectorized strategies
-uv run python -m src.pipelines.optimize --all-fast --scope global --max-evals 30
+# Optimize all 28 Tier-1 fast vectorized strategies (including tsmom)
+uv run python -m src.pipelines.optimize --all-fast --scope market_cap --max-evals 30
 ```
 
 ### 3. Daily EOD Signals & Fund Allocation
@@ -115,8 +115,8 @@ uv run python -m src.pipelines.validate_ensemble
 
 ### 5. Testing
 ```bash
-# Run full unit & integration test suite (offline, fast)
-uv run pytest -q
+# Run full unit & integration test suite with CI branch-coverage gate (>= 70%)
+uv run pytest -q --cov=src --cov=main --cov-branch --cov-fail-under=70
 
 # Opt-in live network collector E2E test
 RUN_LIVE_E2E=1 uv run pytest tests/collectors/e2e_test.py
@@ -132,7 +132,8 @@ trading_system/
 ├── pyproject.toml                  # Project metadata and dependencies (PEP 621 / uv)
 ├── uv.lock                         # Locked dependency graph
 ├── data/                           # Local SQLite database (gitignored)
-├── models/                         # Cached statistical/ML model artifacts (garchx, prophet)
+├── docs/                           # Empirical signal evaluation & architecture reports
+├── models/                         # Cached statistical/ML model artifacts (gitignored)
 ├── optimization_artifacts/         # Optimizer CSV/JSON reports (new runs gitignored)
 ├── src/
 │   ├── allocator/
@@ -169,8 +170,7 @@ trading_system/
 │   │   ├── search_space.py
 │   │   ├── sensitivity_analyzer.py
 │   │   ├── strategy_factory.py
-│   │   ├── strategy_optimizer.py
-│   │   └── ticker_level/           # Per-ticker optimization & sensitivity modules
+│   │   └── strategy_optimizer.py
 │   ├── pipelines/
 │   │   ├── daily_signals.py        # Daily EOD signal, regime throttle & allocation CLI
 │   │   ├── optimize.py             # Train/Val/OOS optimization + benchmark CLI

@@ -11,6 +11,7 @@ and rebalancing turnover costs across multi-ticker portfolios.
 """
 
 import logging
+import re
 from typing import Dict, List, Optional, Tuple
 
 import mlflow
@@ -117,8 +118,15 @@ class PerformanceEvaluator:
         )
         drawdown_duration = float(drawdown_streaks.max())
 
+        rf_for_calmar = (
+            rf_annual
+            if n_periods >= max(1, int(min_annualize_days))
+            else float((1.0 + rf_daily) ** n_periods - 1.0)
+        )
         calmar_ratio = (
-            (annualized_return / abs(max_drawdown)) if max_drawdown < -1e-9 else 0.0
+            ((annualized_return - rf_for_calmar) / abs(max_drawdown))
+            if max_drawdown < -1e-9
+            else 0.0
         )
 
         gain = float(excess_returns[excess_returns > 0].sum())
@@ -564,8 +572,9 @@ class PerformanceEvaluator:
 
         if mlflow.active_run():
             resolved_name = ticker_name or getattr(df, "name", None) or "single_asset"
+            safe_name = re.sub(r"[^A-Za-z0-9_.\- /]", "_", str(resolved_name))
             mlflow.log_metrics(
-                {f"asset_{resolved_name}_{k}": v for k, v in metrics.items() if np.isfinite(v)}
+                {f"asset_{safe_name}_{k}": v for k, v in metrics.items() if np.isfinite(v)}
             )
 
         return metrics

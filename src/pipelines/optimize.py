@@ -35,6 +35,7 @@ import src.optimizer.search_space as search_spaces
 from src.collectors.universe_collector import UniverseCollector
 from src.config.logging_config import configure_logging
 from src.config.settings import (
+    INDIA_RISK_FREE_RATE_ANNUAL,
     OOS_END,
     OOS_START,
     TRAIN_END,
@@ -551,6 +552,8 @@ def optimize_strategy_for_scope(
     cv_folds: int = 4,
     max_evals: int = 30,
     min_trades: int = 10,
+    min_val_active_days: int = 60,
+    min_val_trades: int = 20,
     n_jobs: int = 1,
     seed: int = 42,
     save_to_db: bool = True,
@@ -654,17 +657,29 @@ def optimize_strategy_for_scope(
                 )
 
     val_excess_comp = val_excess.get("excess_composite_risk_adjusted")
-    # Activation gate (#57): never activate failed/NULL validations, and require
-    # beating the equal-weight benchmark when require_positive_excess=True.
+    # Activation gate (#57 + Calmar cash-Rf guard): never activate failed/NULL
+    # validations, and when require_positive_excess=True require beating B&H on
+    # excess composite, positive Sharpe & annualized return > Rf, plus minimum
+    # validation active days and trade counts to block cash-hiding artifacts.
     has_valid_val = bool(val_metrics) and val_score is not None and np.isfinite(val_score)
     if not has_valid_val:
         is_active_row = False
     elif require_positive_excess:
+        val_sharpe = float((val_metrics or {}).get("sharpe_ratio", 0.0))
+        val_ann = float((val_metrics or {}).get("annualized_return", 0.0))
+        val_active_days = float((val_metrics or {}).get("active_days", 0.0))
+        val_num_trades = float((val_metrics or {}).get("num_trades", 0.0))
         is_active_row = bool(
             val_excess_comp is not None
             and np.isfinite(val_excess_comp)
             and val_score > 0.0
             and val_excess_comp > 0.0
+            and np.isfinite(val_sharpe)
+            and val_sharpe > 0.0
+            and np.isfinite(val_ann)
+            and val_ann > INDIA_RISK_FREE_RATE_ANNUAL
+            and val_active_days >= max(0, int(min_val_active_days))
+            and val_num_trades >= max(0, int(min_val_trades))
         )
     else:
         is_active_row = bool(val_score > 0.0) if val_score is not None else False

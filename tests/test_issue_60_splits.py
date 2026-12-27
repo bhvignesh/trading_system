@@ -705,6 +705,58 @@ def test_fundamentals_repository_reconciles_statement_split_basis(tmp_path):
         engine.dispose()
 
 
+def test_fundamentals_repository_uses_company_info_reference_for_post_fy_splits(tmp_path):
+    engine = create_db_engine(
+        DatabaseConfig(url=f"sqlite:///{tmp_path / 'fundrepo60_postfy.db'}")
+    )
+    try:
+        with engine.begin() as conn:
+            pd.DataFrame(
+                [
+                    {
+                        "ticker": "POSTFY.NS",
+                        "date": "2026-03-31",
+                        "ordinary_shares_number": 100_000_000.0,
+                        "total_assets": 500.0,
+                        "data_source": "yfinance",
+                    },
+                ]
+            ).to_sql("balance_sheet", conn, index=False)
+            pd.DataFrame(
+                [
+                    {
+                        "ticker": "POSTFY.NS",
+                        "ex_date": "2026-06-15",
+                        "action_type": "split",
+                        "value": 2.0,
+                        "data_source": "yfinance",
+                        "updated_at": "2026-06-15",
+                    }
+                ]
+            ).to_sql("corporate_actions", conn, index=False)
+            pd.DataFrame(
+                [
+                    {
+                        "ticker": "POSTFY.NS",
+                        "sharesoutstanding": 200_000_000.0,
+                        "updated_at": "2026-12-24",
+                    }
+                ]
+            ).to_sql("company_info", conn, index=False)
+
+        repo = FundamentalsRepository(QueryExecutor(engine), filing_lag_days=0)
+        out = repo.get_financials("POSTFY.NS", "balance_sheet")
+        assert np.isclose(
+            out.loc[pd.Timestamp("2026-03-31"), "ordinary_shares_number"],
+            200_000_000.0,
+        )
+        assert not out.loc[
+            pd.Timestamp("2026-03-31"), "split_basis_quarantined"
+        ]
+    finally:
+        engine.dispose()
+
+
 def test_prepare_valuation_prices_uses_raw_close_without_double_adjusting(tmp_path):
     prices = pd.DataFrame(
         {

@@ -1625,3 +1625,51 @@ def test_price_collector_fetch_refresh_and_backfill_branches(tmp_path, monkeypat
             legacy_engine.dispose()
     finally:
         engine.dispose()
+
+
+def test_calmar_excess_over_rf_blocks_cash_hiding_exploit():
+    """Cash-hiding strategy earning < 6.5% T-bill Rf with tiny DD must have negative Calmar."""
+    from src.config.settings import INDIA_RISK_FREE_RATE_ANNUAL
+    from src.optimizer.hypothesis_testing import evaluate_ensemble_significance
+    from src.optimizer.performance_evaluator import PerformanceEvaluator
+
+    dates = pd.bdate_range("2024-01-01", periods=368)
+    rf_daily = (1.0 + INDIA_RISK_FREE_RATE_ANNUAL) ** (1.0 / 252.0) - 1.0
+    # 99% idle cash earning Rf, plus one -0.54% losing trade (replicates volume_breakout mid_cap)
+    rets = pd.Series(rf_daily, index=dates, dtype=float)
+    rets.iloc[100] = -0.0054
+    bnh = pd.Series(0.001, index=dates, dtype=float)
+
+    m = PerformanceEvaluator._calculate_metrics_from_returns(rets)
+    assert m["annualized_return"] < INDIA_RISK_FREE_RATE_ANNUAL
+    assert m["sharpe_ratio"] < 0.0
+    assert m["calmar_ratio"] < 0.0
+    assert m["composite_risk_adjusted"] < 0.0
+
+    ens = evaluate_ensemble_significance(rets, bnh, n_trials=1, n_bootstrap=50)
+    assert ens["calmar"] < 0.0
+
+
+def test_mlflow_metric_name_sanitizes_ampersand_tickers(tmp_path):
+    """Tickers containing '&' (e.g., M&M.NS) must not fail MLflow metric logging."""
+    import mlflow
+    from src.optimizer.performance_evaluator import PerformanceEvaluator
+
+    mlflow.set_tracking_uri(f"sqlite:///{tmp_path / 'mlflow_amp.db'}")
+    dates = pd.bdate_range("2024-01-01", periods=90)
+    df = pd.DataFrame(
+        {
+            "close": np.linspace(100.0, 120.0, len(dates)),
+            "position": np.ones(len(dates)),
+        },
+        index=dates,
+    )
+    with mlflow.start_run() as run:
+        metrics = PerformanceEvaluator.compute_single_asset_metrics(
+            df, ticker_name="M&M.NS"
+        )
+    assert metrics["cumulative_return"] > 0.0
+    client = mlflow.tracking.MlflowClient()
+    logged_keys = set(client.get_run(run.info.run_id).data.metrics.keys())
+    assert "asset_M_M.NS_sharpe_ratio" in logged_keys
+

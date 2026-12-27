@@ -65,13 +65,17 @@ CROSS_SECTIONAL_FACTORS: Tuple[str, ...] = (
 )
 
 # Validated production multi-factor suite (single source of truth for pipelines).
+# Selected a priori from Train-validated factors (2016-2023: all 4 pass q_FDR <= 0.020,
+# DSR >= 0.957, p_boot <= 0.007) across four distinct economic mechanisms with the lowest
+# pairwise active-return correlation (mean 0.221) and lower beta than raw momentum_12_1:
+# beta-stripped trend, overnight institutional auction drift, volatility asymmetry, and
+# rupee liquidity acceleration. Defensive risk control belongs in RegimeConfig/vol targeting
+# rather than diluting alpha with zero-alpha low-beta factors (low_volatility_bab t=-0.03).
 PRODUCTION_FACTORS: Tuple[str, ...] = (
     "residual_momentum",
-    "low_volatility_bab",
     "overnight_drift",
     "upside_downside_vol",
     "amihud_liquidity_trend",
-    "peer_industry_momentum",
 )
 
 

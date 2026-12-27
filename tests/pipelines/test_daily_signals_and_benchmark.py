@@ -199,6 +199,10 @@ def test_daily_signals_factors_and_market_regime_throttle(tmp_path):
         include_factors=True,
         factor_weight=3.0,
     )
+    from src.factors.cross_sectional import PRODUCTION_FACTORS
+
     assert not sig_df.empty
-    assert "factor_low_volatility_bab" in set(sig_df["strategy_name"])
-    assert weights["factor_low_volatility_bab"] == 3.0
+    expected_factor_strats = {f"factor_{f}" for f in PRODUCTION_FACTORS}
+    assert expected_factor_strats <= set(sig_df["strategy_name"])
+    for fname in expected_factor_strats:
+        assert weights[fname] == 3.0

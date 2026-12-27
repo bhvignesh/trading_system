@@ -6,7 +6,7 @@ depend solely on PriceRepository (Interface Segregation Principle).
 
 from collections.abc import Iterable
 import logging
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 import pandas as pd
 from sqlalchemy import bindparam, inspect, text
@@ -284,7 +284,48 @@ class FundamentalsRepository:
         splits = self._get_split_actions(tickers)
         if splits is None or splits.empty:
             return df
-        return reconcile_split_adjusted_shares(df, splits)
+        ref_shares = self._get_reference_shares(tickers)
+        return reconcile_split_adjusted_shares(
+            df, splits, reference_shares=ref_shares or None
+        )
+
+    def _get_reference_shares(self, tickers: List[str]) -> Dict[str, float]:
+        """Load latest ``company_info.sharesoutstanding`` as post-split reference."""
+        ref: Dict[str, float] = {}
+        try:
+            with self.executor.engine.connect() as conn:
+                if not inspect(conn).has_table("company_info"):
+                    return ref
+                cols = {c["name"] for c in inspect(conn).get_columns("company_info")}
+        except Exception:
+            return ref
+        if "sharesoutstanding" not in cols or "ticker" not in cols:
+            return ref
+        sel = "ticker, sharesoutstanding" + (", updated_at" if "updated_at" in cols else "")
+        unique_tickers = list(dict.fromkeys(tickers))
+        parts: List[pd.DataFrame] = []
+        try:
+            for i in range(0, len(unique_tickers), 100):
+                batch = unique_tickers[i : i + 100]
+                q = text(
+                    f"SELECT {sel} FROM company_info WHERE ticker IN :tickers"
+                ).bindparams(bindparam("tickers", expanding=True))
+                part = self.executor.execute(q, {"tickers": batch})
+                if not part.empty:
+                    parts.append(part)
+        except DataRetrievalError:
+            return ref
+        if not parts:
+            return ref
+        ci = pd.concat(parts, ignore_index=True)
+        if "updated_at" in ci.columns:
+            ci = ci.sort_values(["ticker", "updated_at"], ascending=[True, False])
+        ci = ci.drop_duplicates(subset=["ticker"], keep="first")
+        for _, row in ci[["ticker", "sharesoutstanding"]].dropna().iterrows():
+            val = pd.to_numeric(row["sharesoutstanding"], errors="coerce")
+            if pd.notna(val) and float(val) > 0:
+                ref[str(row["ticker"])] = float(val)
+        return ref
 
     def _get_split_actions(self, tickers: List[str]) -> Optional[pd.DataFrame]:
         try:

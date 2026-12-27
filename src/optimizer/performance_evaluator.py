@@ -29,6 +29,24 @@ class PerformanceEvaluator:
     """Calculates portfolio-level and single-asset performance metrics."""
 
     @staticmethod
+    def _accuracy_returns(
+        close: pd.Series,
+        open_prices: Optional[pd.Series] = None,
+    ) -> pd.Series:
+        """Return open->close return when a valid open exists, else close-to-close (#72)."""
+        close_numeric = pd.to_numeric(close, errors="coerce")
+        close_returns = compute_safe_returns(close_numeric)
+        if open_prices is None:
+            return close_returns
+        open_numeric = pd.to_numeric(open_prices, errors="coerce")
+        valid_open = open_numeric > 0
+        if not bool(valid_open.any()):
+            return close_returns
+        intraday = (close_numeric - open_numeric) / open_numeric.where(valid_open)
+        intraday = intraday.where(valid_open & close_numeric.notna())
+        return intraday.combine_first(close_returns)
+
+    @staticmethod
     def _calculate_metrics_from_returns(
         returns: pd.Series,
         annualization_factor: int = 252,
@@ -107,7 +125,12 @@ class PerformanceEvaluator:
         loss = float(abs(excess_returns[excess_returns < 0].sum()))
         omega_ratio = (gain / loss) if loss > 1e-9 else (10.0 if gain > 1e-9 else 1.0)
 
-        win_rate = float((returns > 1e-9).mean())
+        active_mask = excess_returns.abs() > 1e-12
+        win_rate = (
+            float((returns[active_mask] > 1e-9).mean())
+            if bool(active_mask.any())
+            else 0.0
+        )
         recovery_factor = (
             (cumulative_return / abs(max_drawdown)) if max_drawdown < -1e-9 else 0.0
         )
@@ -131,7 +154,7 @@ class PerformanceEvaluator:
 
         metrics["harmonic_mean"] = PerformanceEvaluator.harmonic_mean(metrics)
         metrics["composite_risk_adjusted"] = PerformanceEvaluator.composite_risk_adjusted(metrics)
-        metrics["active_days"] = float((excess_returns.abs() > 1e-12).sum())
+        metrics["active_days"] = float(active_mask.sum())
 
         for k, v in metrics.items():
             if not np.isfinite(v):
@@ -323,7 +346,11 @@ class PerformanceEvaluator:
         rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
         credit_cash_rf: bool = True,
     ) -> MetricsDict:
-        """Calculate performance metrics for a single- or multi-asset portfolio."""
+        """Calculate performance metrics for a single- or multi-asset portfolio.
+
+        ``num_trades`` counts per-ticker non-zero position-entry/change events
+        (not completed round trips); walk-forward CV sums it across folds.
+        """
         if not signals_dict:
             logger.warning("Signals dictionary is empty. Cannot compute portfolio metrics.")
             return {
@@ -381,19 +408,47 @@ class PerformanceEvaluator:
         )
 
         filled_exp_curr = exposure_df.fillna(0.0)
+        # num_trades = per-ticker non-zero position-entry/change events (not round trips).
         trade_entries = (filled_exp_curr != filled_exp_curr.shift(1).fillna(0.0)) & (
             filled_exp_curr != 0.0
         )
         metrics["num_trades"] = float(trade_entries.to_numpy().sum())
 
+        accuracy_returns_df = returns_df.copy()
+        open_returns = {}
+        for ticker_key, df in signals_dict.items():
+            if (
+                isinstance(df, pd.DataFrame)
+                and not df.empty
+                and "open" in df.columns
+                and "close" in df.columns
+            ):
+                open_returns[ticker_key] = PerformanceEvaluator._accuracy_returns(
+                    df["close"], df["open"]
+                )
+        if open_returns:
+            try:
+                open_df = pd.DataFrame(open_returns).reindex(
+                    index=returns_df.index, columns=returns_df.columns
+                )
+                accuracy_returns_df = open_df.combine_first(returns_df)
+            except Exception as e_acc:
+                logger.warning(
+                    f"Could not align open-to-close accuracy returns: {e_acc}"
+                )
+
         signals_prev_df = signal_df.shift(1).reindex(returns_df.index)
-        valid_mask = signals_prev_df.notna() & returns_df.notna() & (signals_prev_df != 0)
+        valid_mask = (
+            signals_prev_df.notna()
+            & accuracy_returns_df.notna()
+            & (signals_prev_df != 0)
+        )
         total_non_zero_signals = int(valid_mask.to_numpy().sum())
         if total_non_zero_signals > 0:
             correct_mask = (
                 valid_mask
-                & (np.sign(signals_prev_df) == np.sign(returns_df))
-                & (returns_df != 0)
+                & (np.sign(signals_prev_df) == np.sign(accuracy_returns_df))
+                & (accuracy_returns_df != 0)
             )
             signal_accuracy = float(correct_mask.to_numpy().sum() / total_non_zero_signals)
         else:
@@ -411,24 +466,61 @@ class PerformanceEvaluator:
     def _single_signal_accuracy(df_single: pd.DataFrame) -> float:
         try:
             if "signal" in df_single.columns and "close" in df_single.columns:
-                df_copy = df_single[["signal", "close"]].copy()
-                df_copy["return"] = compute_safe_returns(df_copy["close"])
-                df_copy["signal_prev"] = df_copy["signal"].shift(1)
-                df_copy = df_copy.dropna()
+                open_prices = (
+                    df_single["open"] if "open" in df_single.columns else None
+                )
+                accuracy_returns = PerformanceEvaluator._accuracy_returns(
+                    df_single["close"], open_prices
+                )
+                signal_prev = pd.to_numeric(
+                    df_single["signal"], errors="coerce"
+                ).shift(1)
+                valid = (
+                    signal_prev.notna() & (signal_prev != 0) & accuracy_returns.notna()
+                )
+                if not bool(valid.any()):
+                    return 0.0
                 correct = (
-                    (np.sign(df_copy["signal_prev"]) == np.sign(df_copy["return"]))
-                    & (df_copy["signal_prev"] != 0)
-                    & (df_copy["return"] != 0)
+                    valid
+                    & (np.sign(signal_prev) == np.sign(accuracy_returns))
+                    & (accuracy_returns != 0)
                 )
-                total_valid = (
-                    (df_copy["signal_prev"] != 0)
-                    & pd.notna(df_copy["signal_prev"])
-                    & pd.notna(df_copy["return"])
-                )
-                return float(correct.sum() / total_valid.sum()) if total_valid.sum() > 0 else 0.0
+                return float(correct.sum() / valid.sum())
         except Exception as e_acc:
             logger.warning(f"Could not calculate signal accuracy: {e_acc}")
         return 0.0
+
+    @staticmethod
+    def build_single_asset_returns(
+        df: pd.DataFrame,
+        annualization_factor: int = 252,
+        rf_annual: float = INDIA_RISK_FREE_RATE_ANNUAL,
+        credit_cash_rf: bool = True,
+    ) -> pd.Series:
+        """Build daily single-asset strategy returns (with optional cash Rf credit)."""
+        pos_series = df["position"].fillna(0.0)
+        pos_prev = pos_series.shift(1).fillna(0.0)
+        rf_daily = (
+            float((1.0 + rf_annual) ** (1.0 / annualization_factor) - 1.0)
+            if (credit_cash_rf and rf_annual != 0.0)
+            else 0.0
+        )
+
+        if "mtm_return" in df.columns:
+            strategy_returns = pd.to_numeric(df["mtm_return"], errors="coerce").fillna(0.0)
+            if rf_daily != 0.0:
+                if "target_position" in df.columns:
+                    tgt_prev = df["target_position"].shift(1).fillna(0.0)
+                    is_flat = (pos_prev == 0.0) & (tgt_prev == 0.0) & (strategy_returns.abs() <= 1e-12)
+                else:
+                    is_flat = (pos_prev == 0.0) & (pos_series == 0.0) & (strategy_returns.abs() <= 1e-12)
+                strategy_returns = strategy_returns.where(~is_flat, rf_daily)
+        else:
+            daily_ret = compute_safe_returns(df["close"])
+            strategy_returns = (daily_ret * pos_prev).fillna(0.0)
+            if rf_daily != 0.0:
+                strategy_returns = strategy_returns.where(pos_prev != 0.0, rf_daily)
+        return strategy_returns
 
     @staticmethod
     def compute_single_asset_metrics(
@@ -456,31 +548,17 @@ class PerformanceEvaluator:
 
         pos_series = df["position"].fillna(0.0)
         pos_prev = pos_series.shift(1).fillna(0.0)
-        rf_daily = (
-            float((1.0 + rf_annual) ** (1.0 / annualization_factor) - 1.0)
-            if (credit_cash_rf and rf_annual != 0.0)
-            else 0.0
+        strategy_returns = PerformanceEvaluator.build_single_asset_returns(
+            df,
+            annualization_factor=annualization_factor,
+            rf_annual=rf_annual,
+            credit_cash_rf=credit_cash_rf,
         )
-
-        if "mtm_return" in df.columns:
-            strategy_returns = pd.to_numeric(df["mtm_return"], errors="coerce").fillna(0.0)
-            if rf_daily != 0.0:
-                if "target_position" in df.columns:
-                    tgt_prev = df["target_position"].shift(1).fillna(0.0)
-                    is_flat = (pos_prev == 0.0) & (tgt_prev == 0.0) & (strategy_returns.abs() <= 1e-12)
-                else:
-                    is_flat = (pos_prev == 0.0) & (pos_series == 0.0) & (strategy_returns.abs() <= 1e-12)
-                strategy_returns = strategy_returns.where(~is_flat, rf_daily)
-        else:
-            daily_ret = compute_safe_returns(df["close"])
-            strategy_returns = (daily_ret * pos_prev).fillna(0.0)
-            if rf_daily != 0.0:
-                is_flat = pos_prev == 0.0
-                strategy_returns = strategy_returns.where(~is_flat, rf_daily)
 
         metrics = PerformanceEvaluator._calculate_metrics_from_returns(
             strategy_returns, annualization_factor, rf_annual=rf_annual
         )
+        # num_trades = non-zero position-entry/change events (not completed round trips).
         trade_entries = (pos_series != pos_prev) & (pos_series != 0.0)
         metrics["num_trades"] = float(trade_entries.sum())
 

@@ -396,9 +396,21 @@ def generate_daily_signals(
                 )
 
         # Pull validated quality weights per strategy from strategy_params (fallback 0.0; #57)
-        # Prefer benchmark-excess composite when available, falling back to val_score for legacy rows.
+        # Prefer benchmark-excess composite; only legacy DBs with no populated excess column
+        # fall back to raw val_score. Once the column is populated, missing/non-positive rows
+        # contribute weight 0.0 (fail closed).
         active_params_df = params_repo.list_active_params()
         params_lookup = StrategyParamsRepository.build_lookup_index(active_params_df)
+        legacy_val_only = (
+            active_params_df.empty
+            or "val_excess_composite" not in active_params_df.columns
+            or bool(active_params_df["val_excess_composite"].isna().all())
+        )
+        if legacy_val_only and not active_params_df.empty:
+            logger.warning(
+                "strategy_params has no populated val_excess_composite values; "
+                "falling back to legacy val_score weights (#57)."
+            )
         strategy_weights: Dict[str, float] = {}
         for s_name in strategy_names:
             sub = (
@@ -407,19 +419,21 @@ def generate_daily_signals(
                 else pd.DataFrame()
             )
             if not sub.empty:
-                if (
-                    "val_excess_composite" in sub.columns
-                    and sub["val_excess_composite"].notna().any()
-                ):
-                    strategy_weights[s_name] = max(
-                        0.0, float(sub["val_excess_composite"].dropna().mean())
-                    )
-                elif sub["val_score"].notna().any():
-                    strategy_weights[s_name] = max(
-                        0.0, float(sub["val_score"].dropna().mean())
+                if legacy_val_only:
+                    vals = pd.to_numeric(
+                        sub["val_score"] if "val_score" in sub.columns else pd.Series(dtype=float),
+                        errors="coerce",
+                    ).dropna()
+                    strategy_weights[s_name] = (
+                        max(0.0, float(vals.mean())) if not vals.empty else 0.0
                     )
                 else:
-                    strategy_weights[s_name] = 0.0
+                    vals = pd.to_numeric(
+                        sub["val_excess_composite"], errors="coerce"
+                    ).fillna(0.0).clip(lower=0.0)
+                    strategy_weights[s_name] = (
+                        float(vals.mean()) if len(vals) else 0.0
+                    )
             else:
                 strategy_weights[s_name] = 0.0
 
@@ -446,13 +460,27 @@ def generate_daily_signals(
                     sector=sectors_map.get(tk),
                 )
                 resolved = rec["params"] if rec else {}
-                if rec and rec.get("val_excess_composite") is not None:
-                    raw_val = rec["val_excess_composite"]
-                elif rec and rec.get("val_score") is not None:
-                    raw_val = rec["val_score"]
+                if rec is not None:
+                    if legacy_val_only:
+                        raw_val = rec.get("val_score")
+                        if raw_val is None:
+                            raw_val = strategy_weights.get(s_name, 0.0)
+                    else:
+                        raw_val = rec.get("val_excess_composite")
+                        if raw_val is None:
+                            raw_val = 0.0
                 else:
-                    raw_val = strategy_weights.get(s_name, 0.0)
-                ticker_val_weights[tk] = max(0.0, float(raw_val))
+                    raw_val = (
+                        strategy_weights.get(s_name, 0.0)
+                        if legacy_val_only
+                        else 0.0
+                    )
+                try:
+                    ticker_val_weights[tk] = (
+                        max(0.0, float(raw_val)) if pd.notna(raw_val) else 0.0
+                    )
+                except (TypeError, ValueError):
+                    ticker_val_weights[tk] = 0.0
                 key = json.dumps(resolved, sort_keys=True, default=str)
                 if key not in param_groups:
                     param_groups[key] = (resolved, [])
@@ -499,7 +527,7 @@ def generate_daily_signals(
                 strat_df = pd.concat(strat_frames, ignore_index=True)
                 all_frames.append(strat_df)
                 if persist_signals:
-                    conf = max(0.0, float(strategy_weights.get(s_name, 1.0)))
+                    conf = max(0.0, float(strategy_weights.get(s_name, 0.0)))
                     signal_repo.save_signals(
                         strat_df[["ticker", "date", "signal", "signal_strength"]],
                         strategy_name=s_name,

@@ -666,9 +666,16 @@ class ProphetMomentumStrategy(BaseStrategy):
         if self.params['regime_override']:
             high_vol_regime = self._detect_market_regime(df_hist)
 
-        # Prepare future dataframe for forecasting
+        current_price_info = df_hist.iloc[-1]
+        current_ds = pd.Timestamp(current_price_info['ds'])
+
+        # Prepare future dataframe for forecasting anchored to the latest known date (#77)
         horizon_long = self.params['horizon_long']
-        future = model.make_future_dataframe(periods=horizon_long, freq='D') # 'D' for daily
+        model_hist_max = pd.Timestamp(model.history['ds'].max())
+        extra_periods = max(0, (current_ds - model_hist_max).days)
+        future = model.make_future_dataframe(
+            periods=extra_periods + int(horizon_long), freq='D'
+        ) # 'D' for daily
 
         # Populate future regressors
         regressors = []
@@ -694,7 +701,6 @@ class ProphetMomentumStrategy(BaseStrategy):
             return {}
 
         # --- Extract Forecasts and Apply Logic ---
-        current_price_info = df_hist.iloc[-1]
         current_price = current_price_info['y']
 
         # Find forecast rows closest to target horizons AFTER the current date

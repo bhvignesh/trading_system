@@ -492,6 +492,7 @@ class PairsTradingStrategy(BaseStrategy):
         tickers = ticker
         t0 = perf_counter()
         warmup_bars = max(int(self.params["lookback_window"]) * 2, int(self.params["min_data_points"]))
+        selection_cutoff: Optional[pd.Timestamp] = None
         if isinstance(tickers, tuple) and len(tickers) == 2:
             ticker1, ticker2 = tickers
             pairs_to_process = [(ticker1, ticker2, None)]
@@ -530,13 +531,23 @@ class PairsTradingStrategy(BaseStrategy):
                     # Fall back to strictly causal initial min_data_points prefix
                     sorted_dates = sorted(date_vals.unique())
                     cut_idx = min(len(sorted_dates), max(int(self.params["min_data_points"]), len(sorted_dates) // 2))
-                    if cut_idx > 0:
-                        selection_data = price_data.loc[date_vals <= sorted_dates[cut_idx - 1]]
+                    if cut_idx <= 0 or cut_idx >= len(sorted_dates):
+                        self.logger.warning(
+                            "Insufficient post-selection data for causal pair signals"
+                        )
+                        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+                    selection_cutoff = pd.Timestamp(sorted_dates[cut_idx - 1])
+                    selection_data = price_data.loc[date_vals <= selection_cutoff]
             else:
                 sorted_dates = sorted(date_vals.unique())
                 cut_idx = min(len(sorted_dates), max(int(self.params["min_data_points"]), len(sorted_dates) // 2))
-                if cut_idx > 0:
-                    selection_data = price_data.loc[date_vals <= sorted_dates[cut_idx - 1]]
+                if cut_idx <= 0 or cut_idx >= len(sorted_dates):
+                    self.logger.warning(
+                        "Insufficient post-selection data for causal pair signals"
+                    )
+                    return pd.DataFrame(columns=OUTPUT_COLUMNS)
+                selection_cutoff = pd.Timestamp(sorted_dates[cut_idx - 1])
+                selection_data = price_data.loc[date_vals <= selection_cutoff]
 
             cointegrated_pairs = self.find_cointegrated_pairs(selection_data, tickers)
             if not cointegrated_pairs:
@@ -578,6 +589,14 @@ class PairsTradingStrategy(BaseStrategy):
                 pair_result = self._slice_to_requested_dates(
                     pair_result, start_date=start_date, end_date=end_date, latest_only=latest_only
                 )
+                if selection_cutoff is not None and not pair_result.empty:
+                    if isinstance(pair_result.index, pd.MultiIndex):
+                        result_dates = pd.to_datetime(
+                            pair_result.index.get_level_values(-1)
+                        )
+                    else:
+                        result_dates = pd.to_datetime(pair_result.index)
+                    pair_result = pair_result.loc[result_dates > selection_cutoff]
                 if not pair_result.empty:
                     result_dfs.append(pair_result)
 

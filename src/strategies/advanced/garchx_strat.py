@@ -310,12 +310,14 @@ class GarchXStrategyStrategy(BaseStrategy):
         try:
             lookback_buffer = max(self.forecast_lookback, self.forecast_horizon) + 50
 
-            if start_date and end_date:
-                _ = self.price_repo.get_historical_prices(
-                    tickers, from_date=start_date, to_date=end_date, lookback=lookback_buffer
-                )
-            else:
-                _ = self.price_repo.get_historical_prices(tickers, lookback=lookback_buffer)
+            _ = self._fetch_prices_with_warmup(
+                tickers,
+                warmup_bars=lookback_buffer,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=lookback_buffer,
+                latest_only=False,
+            )
 
             self.logger.info(f"Pre-fetched data for {len(tickers)} tickers")
 
@@ -333,12 +335,14 @@ class GarchXStrategyStrategy(BaseStrategy):
 
             lookback_buffer = max(self.forecast_lookback, self.forecast_horizon) + 50
 
-            if start_date and end_date:
-                data = self.price_repo.get_historical_prices(
-                    ticker, from_date=start_date, to_date=end_date, lookback=lookback_buffer
-                )
-            else:
-                data = self.price_repo.get_historical_prices(ticker, lookback=lookback_buffer)
+            data = self._fetch_prices_with_warmup(
+                ticker,
+                warmup_bars=lookback_buffer,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=lookback_buffer,
+                latest_only=False,
+            )
 
             if data.empty or len(data) < self.forecast_lookback:
                 self.logger.warning(f"Insufficient data for {ticker}: {len(data)} records")
@@ -829,17 +833,21 @@ class GarchXStrategyStrategy(BaseStrategy):
                             reindex=False
                         )
                 else:
-                    X_test = test_data[exog_cols].to_numpy(dtype=np.float64)[:horizon_len]
+                    # Use the last training exog row frozen across the horizon,
+                    # matching production forecasting and avoiding realized test
+                    # features (look-ahead) (#76).
+                    X_test = train_data[exog_cols].iloc[-1:].to_numpy(dtype=np.float64)
 
                     for i, col in enumerate(exog_cols):
                         lower, upper = train_winsorize_params[col]
                         X_test[:, i] = np.clip(X_test[:, i], lower, upper)
 
                     if pca is not None:
-                        X_test_pca = pca.transform(X_test)
+                        X_last_pca = pca.transform(X_test)
                     else:
-                        X_test_pca = X_test[:, :X_train_pca.shape[1]]
+                        X_last_pca = X_test[:, :X_train_pca.shape[1]]
 
+                    X_test_pca = np.repeat(X_last_pca, horizon_len, axis=0)
                     X_test_pca_df = pd.DataFrame(
                         X_test_pca,
                         index=test_data.index[:horizon_len],
@@ -1100,12 +1108,14 @@ class GarchXStrategyStrategy(BaseStrategy):
             self.logger.info(f"Running in {self.mode} mode")
             lookback_buffer = max(self.forecast_lookback, self.forecast_horizon) + 50
 
-            if start_date and end_date:
-                data = self.price_repo.get_historical_prices(
-                    tickers_list, from_date=start_date, to_date=end_date, lookback=lookback_buffer
-                )
-            else:
-                data = self.price_repo.get_historical_prices(tickers_list, lookback=lookback_buffer)
+            data = self._fetch_prices_with_warmup(
+                tickers_list,
+                warmup_bars=lookback_buffer,
+                start_date=start_date,
+                end_date=end_date,
+                default_lookback=lookback_buffer,
+                latest_only=latest_only and not (start_date or end_date),
+            )
 
             if data.empty:
                 self.logger.warning(f"No data retrieved for {tickers_list}")
@@ -1156,8 +1166,12 @@ class GarchXStrategyStrategy(BaseStrategy):
                 return pd.DataFrame(index=empty_index)
 
             signals = pd.concat(all_signals, keys=all_keys, names=['ticker', 'date']).sort_index()
-            if latest_only:
-                signals = signals.groupby(level='ticker', group_keys=False).tail(1)
+            signals = self._slice_to_requested_dates(
+                signals,
+                start_date=start_date,
+                end_date=end_date,
+                latest_only=latest_only,
+            )
             return signals
 
         except Exception as e:
@@ -1172,13 +1186,28 @@ class GarchXStrategyStrategy(BaseStrategy):
         ticker_name: Optional[str] = None
     ) -> pd.DataFrame:
         try:
+            data_index = data.index
+            if isinstance(data_index, pd.MultiIndex):
+                date_index = (
+                    data_index.get_level_values("date")
+                    if "date" in data_index.names
+                    else data_index.get_level_values(-1)
+                )
+            else:
+                date_index = data_index
+            first_dt = str(date_index.min()) if len(date_index) else ""
+            last_dt = str(date_index.max()) if len(date_index) else ""
             if self.enable_forecast_cache and latest_only:
-                cache_key = f"{ticker_name}_{len(data)}_{self.forecast_horizon}"
+                cache_key = (
+                    f"{ticker_name}_{len(data)}_{first_dt}_{last_dt}_{self.forecast_horizon}"
+                )
                 if cache_key in self._forecast_cache:
                     self._cache_hits += 1
                     return self._forecast_cache[cache_key]
 
-            feature_cache_key = f"{ticker_name}_{len(data)}_{self.vol_window}"
+            feature_cache_key = (
+                f"{ticker_name}_{len(data)}_{first_dt}_{last_dt}_{self.vol_window}"
+            )
             if self.enable_feature_cache and feature_cache_key in self._feature_cache:
                 df = self._feature_cache[feature_cache_key]
             else:

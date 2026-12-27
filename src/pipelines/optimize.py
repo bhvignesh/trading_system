@@ -19,6 +19,7 @@ Usage examples:
 """
 
 import argparse
+import hashlib
 import importlib
 import logging
 import subprocess
@@ -317,21 +318,65 @@ def resolve_scope_tickers(
     return selected
 
 
-def compute_equal_weight_benchmark(
+def get_data_snapshot(db_engine) -> Dict[str, Any]:
+    """Return a real provenance snapshot of ``daily_prices`` used for optimization (#58)."""
+    snapshot: Dict[str, Any] = {
+        "data_as_of": None,
+        "row_count": 0,
+        "ticker_count": 0,
+        "fingerprint": None,
+    }
+    if db_engine is None:
+        return snapshot
+    with db_engine.connect() as conn:
+        if not inspect(conn).has_table("daily_prices"):
+            return snapshot
+        row = conn.execute(
+            text(
+                "SELECT MAX(date), COUNT(*), COUNT(DISTINCT ticker) FROM daily_prices"
+            )
+        ).fetchone()
+        if row is None or row[1] is None or int(row[1]) == 0:
+            return snapshot
+
+        max_date_raw, row_count, ticker_count = row
+        data_as_of = None
+        if max_date_raw is not None:
+            try:
+                data_as_of = pd.to_datetime(max_date_raw).strftime("%Y-%m-%d")
+            except Exception:
+                data_as_of = str(max_date_raw)[:10]
+
+        digest = hashlib.sha256()
+        grouped = conn.execute(
+            text(
+                "SELECT ticker, MAX(date), COUNT(*) FROM daily_prices "
+                "GROUP BY ticker ORDER BY ticker"
+            )
+        ).fetchall()
+        for tk, tk_max_date, tk_row_count in grouped:
+            digest.update(f"{tk}|{tk_max_date}|{tk_row_count}\n".encode("utf-8"))
+
+        snapshot.update(
+            {
+                "data_as_of": data_as_of,
+                "row_count": int(row_count),
+                "ticker_count": int(ticker_count),
+                "fingerprint": digest.hexdigest()[:16],
+            }
+        )
+    return snapshot
+
+
+def _compute_equal_weight_benchmark_returns(
     price_repo: PriceRepository,
     tickers: List[str],
     start_date: str,
     end_date: str,
-) -> Optional[Dict[str, float]]:
-    """Compute equal-weight buy-and-hold benchmark metrics over [start_date, end_date].
-
-    Comparing strategy validation/OOS metrics against an equal-weight buy-and-hold
-    of the exact same ticker universe isolates true strategy alpha from bull-market
-    beta and survivor-universe drift.
-    """
+) -> Optional[pd.Series]:
+    """Return daily equal-weight buy-and-hold returns over the requested window."""
     if not tickers:
         return None
-
     try:
         prices = price_repo.get_historical_prices(
             tickers, from_date=start_date, to_date=end_date
@@ -350,14 +395,56 @@ def compute_equal_weight_benchmark(
     daily_rets = compute_buy_and_hold_returns(close_wide)
     if daily_rets.empty:
         return None
+    return daily_rets
+
+
+def compute_equal_weight_benchmark(
+    price_repo: PriceRepository,
+    tickers: List[str],
+    start_date: str,
+    end_date: str,
+) -> Optional[Dict[str, float]]:
+    """Compute equal-weight buy-and-hold benchmark metrics over [start_date, end_date].
+
+    Comparing strategy validation/OOS metrics against an equal-weight buy-and-hold
+    of the exact same ticker universe isolates true strategy alpha from bull-market
+    beta and survivor-universe drift.
+    """
+    daily_rets = _compute_equal_weight_benchmark_returns(
+        price_repo, tickers, start_date, end_date
+    )
+    if daily_rets is None or daily_rets.empty:
+        return None
 
     return PerformanceEvaluator._calculate_metrics_from_returns(daily_rets)
+
+
+def _compute_information_ratio(
+    strategy_returns: Optional[pd.Series],
+    benchmark_returns: Optional[pd.Series],
+) -> Optional[float]:
+    """Compute annualized information ratio from aligned daily ``r_strat - r_bnh``."""
+    if strategy_returns is None or benchmark_returns is None:
+        return None
+    aligned = pd.concat(
+        [strategy_returns.rename("strat"), benchmark_returns.rename("bnh")], axis=1
+    ).dropna()
+    if len(aligned) < 2:
+        return None
+    active_returns = aligned["strat"] - aligned["bnh"]
+    tracking_error = float(active_returns.std())
+    if not np.isfinite(tracking_error) or tracking_error <= 1e-12:
+        return 0.0
+    return float(active_returns.mean() / tracking_error * np.sqrt(252.0))
 
 
 def _compute_excess_metrics(
     strategy_metrics: Optional[Dict[str, float]],
     benchmark_metrics: Optional[Dict[str, float]],
-) -> Dict[str, float]:
+    *,
+    strategy_returns: Optional[pd.Series] = None,
+    benchmark_returns: Optional[pd.Series] = None,
+) -> Dict[str, Optional[float]]:
     """Compute strategy minus equal-weight buy-and-hold excess return/ratio deltas."""
     if not strategy_metrics or not benchmark_metrics:
         return {}
@@ -377,6 +464,9 @@ def _compute_excess_metrics(
         "excess_composite_risk_adjusted": float(
             strategy_metrics.get("composite_risk_adjusted", 0.0)
             - benchmark_metrics.get("composite_risk_adjusted", 0.0)
+        ),
+        "information_ratio": _compute_information_ratio(
+            strategy_returns, benchmark_returns
         ),
     }
 
@@ -460,35 +550,59 @@ def optimize_strategy_for_scope(
         )
 
         # Out-of-sample validation (Hyperopt never saw this date range)
-        val_metrics = optimizer.evaluate_period(best_params, val_start, val_end)
+        val_metrics, val_strategy_returns = optimizer.evaluate_period_with_returns(
+            best_params, val_start, val_end
+        )
         val_score = (
             float(val_metrics.get(optimization_metric, 0.0)) if val_metrics else None
         )
 
         # Equal-weight Buy-and-Hold benchmark over exact same tickers & dates
         price_repo, _, _ = optimizer._get_repos()
-        val_benchmark = (
-            compute_equal_weight_benchmark(price_repo, tickers, val_start, val_end)
-            if price_repo is not None
-            else None
+        val_benchmark_returns = None
+        val_benchmark = None
+        if price_repo is not None:
+            val_benchmark_returns = _compute_equal_weight_benchmark_returns(
+                price_repo, tickers, val_start, val_end
+            )
+            if val_benchmark_returns is not None and not val_benchmark_returns.empty:
+                val_benchmark = PerformanceEvaluator._calculate_metrics_from_returns(
+                    val_benchmark_returns
+                )
+        val_excess = _compute_excess_metrics(
+            val_metrics,
+            val_benchmark,
+            strategy_returns=val_strategy_returns,
+            benchmark_returns=val_benchmark_returns,
         )
-        val_excess = _compute_excess_metrics(val_metrics, val_benchmark)
 
         # Optional locked holdout evaluation
         oos_metrics = None
         oos_score = None
         oos_benchmark = None
+        oos_benchmark_returns = None
         oos_excess: Dict[str, float] = {}
         if oos_start and oos_end:
-            oos_metrics = optimizer.evaluate_period(best_params, oos_start, oos_end)
+            oos_metrics, oos_strategy_returns = optimizer.evaluate_period_with_returns(
+                best_params, oos_start, oos_end
+            )
             oos_score = (
                 float(oos_metrics.get(optimization_metric, 0.0)) if oos_metrics else None
             )
             if price_repo is not None:
-                oos_benchmark = compute_equal_weight_benchmark(
+                oos_benchmark_returns = _compute_equal_weight_benchmark_returns(
                     price_repo, tickers, oos_start, oos_end
                 )
-                oos_excess = _compute_excess_metrics(oos_metrics, oos_benchmark)
+                if oos_benchmark_returns is not None and not oos_benchmark_returns.empty:
+                    oos_benchmark = PerformanceEvaluator._calculate_metrics_from_returns(
+                        oos_benchmark_returns
+                    )
+                oos_excess = _compute_excess_metrics(
+                    oos_metrics,
+                    oos_benchmark,
+                    strategy_returns=oos_strategy_returns,
+                    benchmark_returns=oos_benchmark_returns,
+                )
 
     val_excess_comp = val_excess.get("excess_composite_risk_adjusted")
     # Activation gate (#57): never activate failed/NULL validations, and require
@@ -496,12 +610,31 @@ def optimize_strategy_for_scope(
     has_valid_val = bool(val_metrics) and val_score is not None and np.isfinite(val_score)
     if not has_valid_val:
         is_active_row = False
-    elif require_positive_excess and val_excess_comp is not None:
-        is_active_row = bool(val_score > 0.0 and val_excess_comp > 0.0)
+    elif require_positive_excess:
+        is_active_row = bool(
+            val_excess_comp is not None
+            and np.isfinite(val_excess_comp)
+            and val_score > 0.0
+            and val_excess_comp > 0.0
+        )
     else:
         is_active_row = bool(val_score > 0.0) if val_score is not None else False
 
     code_sha = _get_current_code_sha()
+    data_snapshot = {
+        "data_as_of": None,
+        "row_count": 0,
+        "ticker_count": 0,
+        "fingerprint": None,
+    }
+    try:
+        snapshot_engine = create_db_engine(db_config)
+        try:
+            data_snapshot = get_data_snapshot(snapshot_engine)
+        finally:
+            snapshot_engine.dispose()
+    except Exception as e:
+        logger.warning(f"Failed to compute daily_prices snapshot for provenance: {e}")
 
     summary = {
         "strategy_name": strategy_name,
@@ -517,6 +650,7 @@ def optimize_strategy_for_scope(
         "oos_excess_ann_return": oos_excess.get("excess_annualized_return"),
         "is_active": is_active_row,
         "code_sha": code_sha,
+        "data_as_of": data_snapshot.get("data_as_of"),
         "n_trials": n_trials_actual,
         "trial_sr_std": trial_sr_std,
         "metrics": {
@@ -527,6 +661,7 @@ def optimize_strategy_for_scope(
             "oos": oos_metrics or {},
             "oos_benchmark": oos_benchmark or {},
             "oos_excess": oos_excess,
+            "data_snapshot": data_snapshot,
         },
         "status": "ok",
     }
@@ -550,7 +685,7 @@ def optimize_strategy_for_scope(
                 oos_score=oos_score,
                 metrics=summary["metrics"],
                 code_sha=code_sha,
-                data_as_of=oos_end or val_end,
+                data_as_of=data_snapshot.get("data_as_of"),
                 seed=seed,
                 max_evals=max_evals,
                 n_trials=n_trials_actual,

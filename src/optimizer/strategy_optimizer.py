@@ -576,6 +576,45 @@ class StrategyOptimizer:
             return None
         return PerformanceEvaluator.compute_portfolio_metrics(signals_dict)
 
+    @staticmethod
+    def _extract_portfolio_returns(
+        signals_dict: Dict[str, pd.DataFrame],
+    ) -> Optional[pd.Series]:
+        """Extract the daily portfolio return stream consistent with metric evaluation."""
+        if not signals_dict:
+            return None
+        if len(signals_dict) == 1:
+            _, df_s = next(iter(signals_dict.items()))
+            if df_s.empty or "position" not in df_s.columns or "close" not in df_s.columns:
+                return None
+            return PerformanceEvaluator.build_single_asset_returns(df_s)
+
+        _, _, portfolio_returns, _, _ = PerformanceEvaluator.build_portfolio_series(
+            signals_dict
+        )
+        return portfolio_returns
+
+    def evaluate_period_with_returns(
+        self,
+        params: Dict[str, Any],
+        start_date: str,
+        end_date: str,
+    ) -> Tuple[Optional[MetricsDict], Optional[pd.Series]]:
+        """Evaluate fixed params and return both metrics and daily portfolio returns."""
+        period_start = pd.to_datetime(start_date)
+        period_end = pd.to_datetime(end_date)
+        if period_end <= period_start:
+            raise ValueError("end_date must be after start_date")
+
+        strategy_instance = self._create_strategy(params)
+        signals_dict = self._generate_signals_batch(
+            strategy_instance, period_start, period_end
+        )
+        if not signals_dict:
+            return None, None
+        metrics = PerformanceEvaluator.compute_portfolio_metrics(signals_dict)
+        return metrics, self._extract_portfolio_returns(signals_dict)
+
     def _calculate_risk_penalty(self, portfolio_metrics: MetricsDict) -> float:
         if not portfolio_metrics:
             return 100.0

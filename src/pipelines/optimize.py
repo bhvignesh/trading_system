@@ -99,7 +99,7 @@ FAST_STRATEGY_REGISTRY: Dict[str, StrategySpec] = {
         "macd",
         "src.strategies.momentum.macd_strat",
         "MACDStrategy",
-        "mcad_strat_search_space",
+        "macd_strat_search_space",
     ),
     "rvi": StrategySpec(
         "rvi",
@@ -241,13 +241,13 @@ FAST_STRATEGY_REGISTRY: Dict[str, StrategySpec] = {
         "volatility_breakout",
         "src.strategies.volatility.volatility_breakout_strat",
         "VolatilityBreakout",
-        "volatality_breakout_strat_search_space",
+        "volatility_breakout_strat_search_space",
     ),
     "volatility_squeeze": StrategySpec(
         "volatility_squeeze",
         "src.strategies.volatility.volatility_squeeze_strat",
         "VolatilitySqueezeStrategy",
-        "volatality_squeeze_strat_search_space",
+        "volatility_squeeze_strat_search_space",
     ),
 }
 
@@ -587,7 +587,8 @@ def optimize_strategy_for_scope(
         if not param_history.empty and "portfolio_sharpe_ratio" in param_history.columns:
             sr_vals = pd.to_numeric(param_history["portfolio_sharpe_ratio"], errors="coerce").dropna()
             if len(sr_vals) >= 2:
-                std_val = float(sr_vals.std(ddof=1))
+                # deflated_sharpe_ratio expects daily-unit Sharpe dispersion (#69)
+                std_val = float(sr_vals.std(ddof=1) / np.sqrt(252.0))
                 if np.isfinite(std_val) and std_val > 1e-9:
                     trial_sr_std = std_val
 
@@ -779,7 +780,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--val-start", default="2024-01-01")
     parser.add_argument("--val-end", default="2025-06-30")
     parser.add_argument("--oos-start", default="2025-07-01")
-    parser.add_argument("--oos-end", default="2026-12-24")
+    parser.add_argument("--oos-end", default=OOS_END)
     parser.add_argument(
         "--evaluate-oos",
         action="store_true",

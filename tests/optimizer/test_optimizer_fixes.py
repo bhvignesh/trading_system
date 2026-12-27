@@ -4,7 +4,6 @@ import glob
 import importlib
 import inspect
 import json
-import os
 import pickle
 from unittest.mock import MagicMock
 
@@ -16,15 +15,6 @@ from hyperopt import hp
 from src.optimizer.performance_evaluator import PerformanceEvaluator as PortfolioEvaluator
 from src.optimizer.sensitivity_analyzer import SensitivityAnalyzer as PortfolioSensitivity
 from src.optimizer.strategy_optimizer import StrategyOptimizer as PortfolioOptimizer
-from src.optimizer.ticker_level.performance_evaluator import (
-    PerformanceEvaluator as TickerEvaluator,
-)
-from src.optimizer.ticker_level.sensitivity_analyzer import (
-    SensitivityAnalyzer as TickerSensitivity,
-)
-from src.optimizer.ticker_level.strategy_optimizer import (
-    StrategyOptimizer as TickerOptimizer,
-)
 from src.strategies.base_strat import BaseStrategy
 
 
@@ -63,14 +53,12 @@ def test_sortino_uses_mar_zero_rms_downside_deviation_in_both_evaluators():
     expected_downside = np.sqrt(np.mean(np.minimum(expected_rets, 0.0) ** 2))
     expected_sortino = (expected_rets.mean() / expected_downside) * np.sqrt(252)
 
-    ticker_metrics = TickerEvaluator.compute_metrics(df, rf_annual=0.0)
     portfolio_single = PortfolioEvaluator.compute_single_asset_metrics(df, rf_annual=0.0)
     # Note: single_asset_metrics includes day 0 as 0.0; check _calculate_metrics_from_returns directly too
     direct_metrics = PortfolioEvaluator._calculate_metrics_from_returns(
         pd.Series(expected_rets), rf_annual=0.0
     )
 
-    assert np.isclose(ticker_metrics["sortino_ratio"], expected_sortino, rtol=1e-5)
     assert np.isclose(direct_metrics["sortino_ratio"], expected_sortino, rtol=1e-5)
     assert portfolio_single["sortino_ratio"] > 0.0
 
@@ -112,15 +100,6 @@ def test_portfolio_metrics_uses_risk_managed_position_and_drops_day_zero():
     assert 0.20 < net_metrics["cumulative_return"] < 0.21
 
 
-def test_ticker_evaluator_handles_catastrophic_loss_without_complex_numbers():
-    dates = pd.date_range("2024-01-01", periods=3, freq="D")
-    # Position = 2 (leveraged) on a -60% move -> -120% return
-    df = pd.DataFrame({"close": [100.0, 40.0, 40.0], "position": [2, 0, 0]}, index=dates)
-    metrics = TickerEvaluator.compute_metrics(df)
-    assert metrics["annualized_return"] == -1.0
-    assert all(np.isfinite(v) for v in metrics.values())
-
-
 class _FakeStrategy(BaseStrategy):
     def generate_signals(
         self,
@@ -150,38 +129,37 @@ class _FakeStrategy(BaseStrategy):
 
 
 def test_optimizers_context_manager_and_pickle_drop_engine():
-    for cls in (PortfolioOptimizer, TickerOptimizer):
-        mock_engine = MagicMock()
-        opt = cls(
-            strategy_class=_FakeStrategy,
-            db_config=None,
-            search_space={"window": hp.choice("window", [5])},
-            tickers=["AAA.NS"],
-            start_date="2024-01-01",
-            end_date="2024-01-20",
-            cv_folds=1,
-            max_evals=1,
-            n_jobs=1,
-        )
-        opt._engine = mock_engine
-        opt._price_repo = object()
+    mock_engine = MagicMock()
+    opt = PortfolioOptimizer(
+        strategy_class=_FakeStrategy,
+        db_config=None,
+        search_space={"window": hp.choice("window", [5])},
+        tickers=["AAA.NS"],
+        start_date="2024-01-01",
+        end_date="2024-01-20",
+        cv_folds=1,
+        max_evals=1,
+        n_jobs=1,
+    )
+    opt._engine = mock_engine
+    opt._price_repo = object()
 
-        # Must be picklable for multiprocessing even if _engine was set
-        restored = pickle.loads(pickle.dumps(opt))
-        assert restored._engine is None
-        assert restored._price_repo is None
+    # Must be picklable for multiprocessing even if _engine was set
+    restored = pickle.loads(pickle.dumps(opt))
+    assert restored._engine is None
+    assert restored._price_repo is None
 
-        with opt:
-            mock_engine.dispose.assert_not_called()
-        mock_engine.dispose.assert_called_once()
-        assert opt._engine is None
+    with opt:
+        mock_engine.dispose.assert_not_called()
+    mock_engine.dispose.assert_called_once()
+    assert opt._engine is None
 
 
-def test_ticker_level_optimizer_runs_and_writes_best_params_json(tmp_path, monkeypatch):
+def test_portfolio_optimizer_runs_and_writes_best_params_json(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mlflow.set_tracking_uri(f"sqlite:///{tmp_path / 'mlflow.db'}")
     artifacts_dir = tmp_path / "optimization_artifacts"
-    with TickerOptimizer(
+    with PortfolioOptimizer(
         strategy_class=_FakeStrategy,
         db_config=None,
         search_space={"window": hp.choice("window", [10])},
@@ -216,7 +194,7 @@ def test_ticker_level_optimizer_runs_and_writes_best_params_json(tmp_path, monke
     assert default_opt.artifacts_dir.name == "optimization_artifacts"
 
 
-def test_sensitivity_analyzers_handle_lists_booleans_and_int_types():
+def test_sensitivity_analyzer_handles_lists_booleans_and_int_types():
     opt = PortfolioOptimizer(
         strategy_class=_FakeStrategy,
         db_config=None,
@@ -244,17 +222,3 @@ def test_sensitivity_analyzers_handle_lists_booleans_and_int_types():
     assert len(samples) >= 3
     assert all(s["long_only"] is True for s in samples)
     assert all(isinstance(s["window"], int) for s in samples)
-
-    # Ticker-level sensitivity must exclude bool from numeric_params and keep positive int as int
-    ts = TickerSensitivity(
-        opt,
-        base_params={"window": 20, "long_only": True, "threshold": 0.5},
-        numeric_perturbation=0.1,
-        num_samples=6,
-        parallel=False,
-    )
-    assert "long_only" not in ts.numeric_params
-    assert "long_only" in ts.categorical_params
-    t_samples = ts._generate_perturbations()
-    assert all(s["long_only"] is True for s in t_samples)
-    assert all(isinstance(s["window"], int) for s in t_samples)

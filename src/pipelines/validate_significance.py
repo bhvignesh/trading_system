@@ -13,7 +13,7 @@ exact same scope's equal-weight Buy-and-Hold benchmark, and runs:
   5. Benjamini-Hochberg FDR & Holm-Bonferroni corrections across all tested rows
 
 Usage:
-    uv run python -m src.pipelines.validate_significance --scope-type market_cap --n-trials 12
+    uv run python -m src.pipelines.validate_significance --scope-type market_cap --n-trials 30
 """
 
 import argparse
@@ -90,7 +90,7 @@ def run_significance_audit(
     strategies_filter: Optional[List[str]] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
-    n_trials: int = 12,
+    n_trials: int = 30,
     block_size: int = 5,
     n_bootstrap: int = 2000,
 ) -> pd.DataFrame:
@@ -172,10 +172,14 @@ def run_significance_audit(
                 continue
 
             hac = newey_west_alpha_test(port_rets, bnh_rets)
-            # Use stored Hyperopt trial count & empirical Sharpe dispersion when present (#69)
+            # Use stored Hyperopt trial count & daily-unit Sharpe dispersion when present (#69)
             rec_trials = rec.get("n_trials") or rec.get("max_evals")
-            eff_n_trials = int(rec_trials) if pd.notna(rec_trials) and int(rec_trials) > 0 else int(n_trials)
-            family_trials = max(eff_n_trials, int(len(active)) * eff_n_trials)
+            row_n_trials = (
+                int(rec_trials)
+                if pd.notna(rec_trials) and int(rec_trials) > 0
+                else int(n_trials)
+            )
+            family_trials = max(row_n_trials, int(len(active)) * row_n_trials)
             rec_sr_std = rec.get("trial_sr_std")
             eff_sr_std = (
                 float(rec_sr_std)
@@ -266,7 +270,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--n-trials",
         type=int,
-        default=12,
+        default=30,
         help="Number of Hyperopt trials used per run (for Deflated Sharpe Ratio).",
     )
     parser.add_argument("--block-size", type=int, default=5, help="Block bootstrap length (days).")

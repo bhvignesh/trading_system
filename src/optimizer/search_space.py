@@ -404,7 +404,7 @@ know_sure_thing_strat_search_space = {
     }
 }
 
-mcad_strat_search_space = {
+macd_strat_search_space = {
     # MACD Parameters
     'fast': hp.quniform('fast', 8, 20, 1),       # Fast EMA period
     'slow': hp.quniform('slow', 21, 50, 1),      # Slow EMA period
@@ -693,7 +693,7 @@ supertrend_strat_search_space = {
     ]),
 }
 
-volatality_squeeze_strat_search_space = {
+volatility_squeeze_strat_search_space = {
     # Bollinger Bands parameters
     'bb_period': hp.quniform('bb_period', 15, 40, 1),
     'bb_std': hp.uniform('bb_std', 1.5, 3.0),
@@ -718,7 +718,7 @@ volatality_squeeze_strat_search_space = {
     'long_only': hp.choice('long_only', [True, False])
 }
 
-volatality_breakout_strat_search_space = {
+volatility_breakout_strat_search_space = {
     # Volatility calculation parameters
     'lookback_period': hp.quniform('lookback_period', 10, 50, 1),
     'volatility_multiplier': hp.uniform('volatility_multiplier', 1.0, 3.0),

@@ -993,9 +993,11 @@ class PriceCollector(BaseCollector):
             if adj_close_col is not None and adj_close_col in df.columns:
                 df = df.drop(columns=[adj_close_col])
         else:
-            df["raw_close"] = pd.to_numeric(
+            missing_close = pd.to_numeric(
                 df.get("close", pd.Series(np.nan, index=df.index)), errors="coerce"
             ).astype(float)
+            df["raw_close"] = missing_close
+            df["close"] = missing_close
 
         df = df.drop(
             columns=[

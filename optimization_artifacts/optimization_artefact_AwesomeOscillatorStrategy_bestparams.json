@@ -1,8 +1,0 @@
-{
-    "long_only": true,
-    "long_period": 34.0,
-    "short_period": 4.0,
-    "stop_loss_pct": 0.09696045767371064,
-    "take_profit_pct": 0.1028839056975681,
-    "trailing_stop_pct": 0.07238712392776633
-}

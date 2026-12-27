@@ -41,4 +41,4 @@ jobs:
         run: uv run mypy src/data src/allocator src/factors src/config
 
       - name: Run test suite with coverage gate
-        run: uv run pytest -q --cov=src --cov-report=term-missing --cov-fail-under=65
+        run: uv run pytest -q --cov=src --cov=main --cov-branch --cov-report=term-missing --cov-fail-under=70

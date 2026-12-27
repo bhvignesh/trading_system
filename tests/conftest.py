@@ -12,7 +12,8 @@ import pytest
 import src.config.settings as settings_mod
 import src.optimizer.sensitivity_analyzer as sens_mod
 import src.optimizer.strategy_optimizer as opt_mod
-import src.optimizer.ticker_level.strategy_optimizer as ticker_opt_mod
+import src.pipelines.validate_ensemble as ensemble_mod
+import src.pipelines.validate_significance as significance_mod
 
 
 @pytest.fixture(autouse=True)
@@ -22,8 +23,8 @@ def _isolate_artifacts_and_mlflow(tmp_path, monkeypatch):
     monkeypatch.setattr(settings_mod, "DEFAULT_ARTIFACTS_DIR", isolated_artifacts)
     monkeypatch.setattr(opt_mod, "DEFAULT_ARTIFACTS_DIR", isolated_artifacts)
     monkeypatch.setattr(sens_mod, "DEFAULT_ARTIFACTS_DIR", isolated_artifacts)
-    if hasattr(ticker_opt_mod, "DEFAULT_ARTIFACTS_DIR"):
-        monkeypatch.setattr(ticker_opt_mod, "DEFAULT_ARTIFACTS_DIR", isolated_artifacts)
+    monkeypatch.setattr(ensemble_mod, "DEFAULT_ARTIFACTS_DIR", isolated_artifacts)
+    monkeypatch.setattr(significance_mod, "DEFAULT_ARTIFACTS_DIR", isolated_artifacts)
 
     prev_uri = mlflow.get_tracking_uri()
     mlflow.set_tracking_uri(f"sqlite:///{tmp_path / 'pytest_mlflow.db'}")

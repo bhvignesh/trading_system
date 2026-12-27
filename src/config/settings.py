@@ -35,7 +35,7 @@ TRAIN_END: str = "2023-12-31"
 VAL_START: str = "2024-01-01"
 VAL_END: str = "2025-06-30"
 OOS_START: str = "2025-07-01"
-OOS_END: str = "2026-12-31"
+OOS_END: str = "2026-12-24"
 
 # India 91-day T-bill / MIBOR annualized risk-free benchmark (~6.5%)
 INDIA_RISK_FREE_RATE_ANNUAL: float = 0.065

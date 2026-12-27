@@ -46,6 +46,7 @@ from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
 from src.factors.cross_sectional import (
     CROSS_SECTIONAL_FACTORS,
+    PRODUCTION_FACTORS,
     CrossSectionalFactorEngine,
     _rank_normalize_wide,
 )
@@ -368,19 +369,8 @@ def evaluate_cross_sectional_factors(
             }
         )
 
-    # Pre-registered 6-factor orthogonal composite (accounted for with tested factor trials)
-    core_factors = [
-        f
-        for f in (
-            "residual_momentum",
-            "low_volatility_bab",
-            "overnight_drift",
-            "upside_downside_vol",
-            "amihud_liquidity_trend",
-            "peer_industry_momentum",
-        )
-        if f in panels
-    ]
+    # Production composite factors come from the single source of truth.
+    core_factors = [f for f in PRODUCTION_FACTORS if f in panels]
     if core_factors:
         sum_df = pd.DataFrame(0.0, index=close_eval.index, columns=close_eval.columns)
         cnt_df = pd.DataFrame(0.0, index=close_eval.index, columns=close_eval.columns)

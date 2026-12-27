@@ -4,6 +4,7 @@
 
 from src.factors.cross_sectional import (
     CROSS_SECTIONAL_FACTORS,
+    PRODUCTION_FACTORS,
     CrossSectionalFactorEngine,
 )
 from src.factors.market_regime import (
@@ -14,6 +15,7 @@ from src.factors.market_regime import (
 
 __all__ = [
     "CROSS_SECTIONAL_FACTORS",
+    "PRODUCTION_FACTORS",
     "CrossSectionalFactorEngine",
     "RegimeConfig",
     "compute_market_regime",

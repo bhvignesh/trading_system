@@ -64,6 +64,16 @@ CROSS_SECTIONAL_FACTORS: Tuple[str, ...] = (
     "fundamental_quality_value",
 )
 
+# Validated production multi-factor suite (single source of truth for pipelines).
+PRODUCTION_FACTORS: Tuple[str, ...] = (
+    "residual_momentum",
+    "low_volatility_bab",
+    "overnight_drift",
+    "upside_downside_vol",
+    "amihud_liquidity_trend",
+    "peer_industry_momentum",
+)
+
 
 def _compute_pca_idiosyncratic_momentum(
     rets: pd.DataFrame,

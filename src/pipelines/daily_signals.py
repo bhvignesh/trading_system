@@ -47,7 +47,12 @@ from src.data._sql_utils import normalize_tickers
 from src.data.price_repository import DEFAULT_PRICE_COLUMNS
 from src.database.config import DatabaseConfig
 from src.database.engine import create_db_engine
-from src.factors import CrossSectionalFactorEngine, RegimeConfig, compute_market_regime
+from src.factors import (
+    PRODUCTION_FACTORS,
+    CrossSectionalFactorEngine,
+    RegimeConfig,
+    compute_market_regime,
+)
 from src.optimizer.strategy_factory import instantiate_strategy
 from src.pipelines.optimize import (
     FAST_STRATEGY_REGISTRY,
@@ -56,17 +61,6 @@ from src.pipelines.optimize import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Validated 6-factor orthogonal cross-sectional suite (2016-2025-06 net-of-15bps-cost
-# Sharpe 2.34, Calmar 2.46, Max DD -13.9%, +12.7%/yr CAPM alpha vs India 6.5% Rf, t_HAC=4.07)
-PRODUCTION_FACTORS: Tuple[str, ...] = (
-    "residual_momentum",
-    "low_volatility_bab",
-    "overnight_drift",
-    "upside_downside_vol",
-    "amihud_liquidity_trend",
-    "peer_industry_momentum",
-)
 
 
 class _PrefetchedPricePanel:
